@@ -113,6 +113,7 @@ Auth has two paths: human session cookie (`orgops_session`, in-memory `sessions`
 - Functional style throughout — factory functions returning objects of closures (`createApp`, `createRunnerTools`, `createAccessControl`, `createTurnExecutor`), no classes.
 - Tests are colocated `*.test.ts`. `apps/api/src/app.test.ts` and `apps/agent-runner/src/runner.test.ts` are large and serve as the de facto behavioral spec — check them before changing event or turn semantics.
 - Conventional commits (`feat:`, `fix:`, `chore:`, `docs:`, with a scope), as in existing history.
+- Dependency updates come from Renovate (`renovate.json`): one grouped non-major PR, separate major PRs and lock file maintenance weekly, with security fixes off-schedule. Node 22 / npm 10 majors are held back on purpose. Prefer letting Renovate bump versions over hand edits to `package-lock.json`.
 - `CHANGELOG.md` is intentionally not maintained by hand; release notes are generated per release tag by CI.
 - Runtime state lives in gitignored `.orgops-data/` (SQLite, workspaces, souls) and `files/` (uploads).
 
