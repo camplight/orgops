@@ -1278,7 +1278,7 @@ must configure their own compatible policy at their deployment boundary; see
 routes `/health` to the SPA, and shipping a controller source file does not install
 it on a host.
 
-### Runner restart resilience and request budgets
+### Runner restart resilience and memory maintenance
 
 - `agent.lifecycle.restarted` distinguishes a runner restart (when an agent was
   already `runtime_state=RUNNING`) from an initial/explicit agent start
@@ -1291,14 +1291,3 @@ it on a host.
   passes across agents by default (`ORGOPS_RUNNER_MAX_CONCURRENT_MAINTENANCE`,
   default `1`), and caps summarization output tokens via
   `ORGOPS_MEMORY_SUMMARY_MAX_TOKENS` (default `4096`).
-- `ORGOPS_RUNNER_MAX_CONCURRENT_TURNS` optionally limits concurrent channel turn
-  batches across agents on one runner with FIFO admission (unset/invalid values
-  preserve unlimited concurrency). Waiting channels stay marked busy and slots
-  are released on success and failure. Detached shell processes and external
-  harness subagents are not covered; queues remain in memory.
-- `ORGOPS_LLM_MAX_OUTPUT_TOKENS` is an optional positive-integer ceiling for
-  text requests through `@orgops/llm` (read from the resolved provider env). It
-  supplies missing `maxOutputTokens` and clamps larger explicit limits while
-  preserving smaller ones. Unset/invalid values preserve existing behavior. It
-  does not cap prompt tokens, realtime sessions, external harness calls, or
-  total spend.

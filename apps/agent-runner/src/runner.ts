@@ -213,10 +213,6 @@ const workspacePublicationSync = createWorkspacePublicationSync({
 });
 
 const channelLoopManager = createChannelLoopManager({
-  maxConcurrentBatches: readOptionalPositiveSafeIntEnv(
-    process.env.ORGOPS_RUNNER_MAX_CONCURRENT_TURNS,
-    Infinity,
-  ),
   processBatch: async (agent, channelId, channelEvents) => {
     const key = agentChannelKey(agent.name, channelId);
     const startedAt = Date.now();
