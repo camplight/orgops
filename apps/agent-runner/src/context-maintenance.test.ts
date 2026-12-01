@@ -49,6 +49,29 @@ describe("context-boundary memory maintenance", () => {
     ]);
   });
 
+  it("does not read events for a deleted channel", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path.startsWith("/api/channels/")) {
+        return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+      }
+      throw new Error(`Unexpected API call GET ${path}`);
+    });
+
+    await expect(refreshChannelRecentMemory({
+      agent,
+      channelId: "deleted-channel",
+      apiFetch,
+      getEnv: async () => ({}),
+    })).resolves.toBeNull();
+    await expect(refreshChannelFullMemory({
+      agent,
+      channelId: "deleted-channel",
+      apiFetch,
+      getEnv: async () => ({}),
+    })).resolves.toBeNull();
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("chunks the entire current recent window and excludes future delivery", async () => {
     const now = Date.now();
     const events: Event[] = Array.from({ length: 121 }, (_, index) => ({
@@ -73,6 +96,9 @@ describe("context-boundary memory maintenance", () => {
       .mockResolvedValueOnce({ text: "complete current window" });
     let writtenBody: Record<string, unknown> | null = null;
     const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) {
+        return Response.json({ id: "channel", archivedAt: null });
+      }
       if (path.startsWith("/api/memory/channel/recent?")) {
         return Response.json({ record: null });
       }
@@ -108,6 +134,9 @@ describe("context-boundary memory maintenance", () => {
     generateMock.mockResolvedValue({ text: "   " });
     let wrote = false;
     const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) {
+        return Response.json({ id: "channel", archivedAt: null });
+      }
       if (path.startsWith("/api/memory/channel/full?")) return Response.json({ record: null });
       if (path.includes("typePrefix=agent.context.")) return Response.json([]);
       if (path.startsWith("/api/events?")) {
@@ -146,6 +175,9 @@ describe("context-boundary memory maintenance", () => {
     });
     let writtenBody: Record<string, unknown> | null = null;
     const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) {
+        return Response.json({ id: "channel", archivedAt: null });
+      }
       if (path.startsWith("/api/memory/channel/full?")) {
         return Response.json({ record: null });
       }
@@ -212,6 +244,9 @@ describe("context-boundary memory maintenance", () => {
     let channelReadCount = 0;
     let wrote = false;
     const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) {
+        return Response.json({ id: "channel", archivedAt: null });
+      }
       if (path.startsWith("/api/memory/cross/full?")) {
         return Response.json({ record: null });
       }
@@ -258,6 +293,9 @@ describe("context-boundary memory maintenance", () => {
     generateMock.mockResolvedValue({ text: "summarized due prefix" });
     let writtenBody: Record<string, unknown> | null = null;
     const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) {
+        return Response.json({ id: "channel", archivedAt: null });
+      }
       if (path.startsWith("/api/memory/channel/full?")) return Response.json({ record: null });
       if (path.includes("typePrefix=agent.context.")) return Response.json([]);
       if (path.startsWith("/api/events?")) {
@@ -319,6 +357,9 @@ describe("context-boundary memory maintenance", () => {
   it("uses CAS expectedVersion when seeding empty full memory", async () => {
     let writtenBody: Record<string, unknown> | null = null;
     const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) {
+        return Response.json({ id: "channel", archivedAt: null });
+      }
       if (path.startsWith("/api/memory/channel/full?")) {
         return Response.json({
           record: {
@@ -372,5 +413,142 @@ describe("context-boundary memory maintenance", () => {
       lastProcessedEventId: "cutoff",
       summaryText: "boundary summary",
     });
+  });
+
+  it("bounds memory summarization maxTokens by default and via ORGOPS_MEMORY_SUMMARY_MAX_TOKENS", async () => {
+    const now = Date.now();
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/memory/channel/recent?")) return Response.json({ record: null });
+      if (path.startsWith("/api/channels/")) return Response.json({ id: "channel" });
+      if (path.includes("type=agent.context.")) return Response.json([]);
+      if (path.startsWith("/api/events?")) {
+        return Response.json([
+          {
+            id: "msg-1",
+            type: "message.created",
+            source: "human:admin",
+            channelId: "channel",
+            payload: { text: "hello" },
+            createdAt: now,
+          },
+        ]);
+      }
+      if (path === "/api/memory/channel/recent" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return Response.json({ record: { ...body, version: 1, createdAt: now, updatedAt: now } });
+      }
+      if (path === "/api/billing/llm-usage" && init?.method === "POST") {
+        return Response.json({ ok: true });
+      }
+      throw new Error(`Unexpected API call ${init?.method ?? "GET"} ${path}`);
+    });
+    generateMock.mockResolvedValue({ text: "concise summary" });
+
+    delete process.env.ORGOPS_MEMORY_SUMMARY_MAX_TOKENS;
+    await refreshChannelRecentMemory({
+      agent,
+      channelId: "channel",
+      apiFetch,
+      getEnv: async () => ({}),
+    });
+    expect(generateMock.mock.calls[0]?.[2]).toMatchObject({ maxTokens: 4096 });
+
+    vi.stubEnv("ORGOPS_MEMORY_SUMMARY_MAX_TOKENS", "2048");
+    try {
+      await refreshChannelRecentMemory({
+        agent,
+        channelId: "channel",
+        apiFetch,
+        getEnv: async () => ({}),
+      });
+      expect(generateMock.mock.calls[1]?.[2]).toMatchObject({ maxTokens: 2048 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("skips redundant channel.recent LLM calls when window events are unchanged, and refreshes when events enter or age out", async () => {
+    const now = Date.now();
+    const channelId = "dedupe-recent-channel";
+    let stored: Record<string, unknown> | null = null;
+    let version = 0;
+    let windowEvents: Event[] = [
+      {
+        id: "e1",
+        type: "message.created",
+        source: "human:admin",
+        channelId,
+        payload: { text: "first" },
+        createdAt: now - 5_000,
+      },
+      {
+        id: "e2",
+        type: "message.created",
+        source: "human:admin",
+        channelId,
+        payload: { text: "second" },
+        createdAt: now - 1_000,
+      },
+    ];
+    let putCount = 0;
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/memory/channel/recent?")) {
+        return Response.json({ record: stored });
+      }
+      if (path.startsWith("/api/channels/")) return Response.json({ id: channelId });
+      if (path.includes("type=agent.context.")) return Response.json([]);
+      if (path.startsWith("/api/events?")) return Response.json(windowEvents);
+      if (path === "/api/memory/channel/recent" && init?.method === "PUT") {
+        putCount += 1;
+        version += 1;
+        const body = JSON.parse(String(init.body));
+        stored = { ...body, version, createdAt: now, updatedAt: now + version };
+        return Response.json({ record: stored });
+      }
+      if (path === "/api/billing/llm-usage" && init?.method === "POST") {
+        return Response.json({ ok: true });
+      }
+      throw new Error(`Unexpected API call ${init?.method ?? "GET"} ${path}`);
+    });
+    generateMock.mockResolvedValue({ text: "window summary" });
+
+    // First pass summarizes [e1, e2]
+    await refreshChannelRecentMemory({ agent, channelId, apiFetch, getEnv: async () => ({}) });
+    expect(generateMock).toHaveBeenCalledTimes(1);
+    expect(putCount).toBe(1);
+
+    // Second pass with identical window skips both LLM and PUT
+    await refreshChannelRecentMemory({ agent, channelId, apiFetch, getEnv: async () => ({}) });
+    expect(generateMock).toHaveBeenCalledTimes(1);
+    expect(putCount).toBe(1);
+
+    // Older event e1 ages out of the 10-minute window (lastProcessedEventId e2 unchanged) -> must re-summarize
+    windowEvents = [windowEvents[1]!];
+    await refreshChannelRecentMemory({ agent, channelId, apiFetch, getEnv: async () => ({}) });
+    expect(generateMock).toHaveBeenCalledTimes(2);
+    expect(putCount).toBe(2);
+
+    // New event e3 enters -> must re-summarize
+    windowEvents = [
+      ...windowEvents,
+      {
+        id: "e3",
+        type: "message.created",
+        source: "human:admin",
+        channelId,
+        payload: { text: "third" },
+        createdAt: now,
+      },
+    ];
+    await refreshChannelRecentMemory({ agent, channelId, apiFetch, getEnv: async () => ({}) });
+    expect(generateMock).toHaveBeenCalledTimes(3);
+    expect(putCount).toBe(3);
+
+    // Window empties -> clears once, then skips subsequent empty passes
+    windowEvents = [];
+    await refreshChannelRecentMemory({ agent, channelId, apiFetch, getEnv: async () => ({}) });
+    expect(putCount).toBe(4);
+    await refreshChannelRecentMemory({ agent, channelId, apiFetch, getEnv: async () => ({}) });
+    expect(putCount).toBe(4);
   });
 });

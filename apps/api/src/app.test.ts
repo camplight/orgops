@@ -259,6 +259,59 @@ describe("api app", () => {
     }
   });
 
+  it("seeds a Gemini 4 Neon system agent from GEMINI_API_KEY", async () => {
+    const masterKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    const previousMasterKey = process.env.ORGOPS_MASTER_KEY;
+    const previousGoogleKey = process.env.GOOGLE_API_KEY;
+    const previousGeminiKey = process.env.GEMINI_API_KEY;
+    process.env.ORGOPS_MASTER_KEY = masterKey;
+    delete process.env.GOOGLE_API_KEY;
+    process.env.GEMINI_API_KEY = "gemini-test-key";
+    const dataDir = mkdtempSync(join(tmpdir(), "orgops-api-"));
+    try {
+      const db = openDb(":memory:");
+      createApp({
+        db,
+        dataDir,
+        adminUser: "admin",
+        adminPass: "admin",
+        systemAgentModel: "gemini",
+      });
+      const orm = createDrizzleDb(db);
+      const agent = orm
+        .select({ modelId: schema.agents.model_id })
+        .from(schema.agents)
+        .where(eq(schema.agents.name, "system"))
+        .get() as { modelId: string } | undefined;
+      expect(agent?.modelId).toBe("google:gemini-4-neon");
+      const secret = orm
+        .select({ ciphertext: schema.secrets.ciphertext_b64 })
+        .from(schema.secrets)
+        .where(eq(schema.secrets.name, "GOOGLE_API_KEY"))
+        .get() as { ciphertext: string } | undefined;
+      expect(decryptSecret(parseMasterKey(masterKey), secret?.ciphertext ?? "")).toBe(
+        "gemini-test-key",
+      );
+      const model = orm
+        .select({ defaultsJson: schema.models.defaults_json })
+        .from(schema.models)
+        .where(eq(schema.models.id, "google:gemini-4-neon"))
+        .get() as { defaultsJson: string } | undefined;
+      expect(JSON.parse(model?.defaultsJson ?? "{}").capabilities).toMatchObject({
+        contextWindowTokens: 1_000_000,
+        toolCalling: true,
+      });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+      if (previousMasterKey === undefined) delete process.env.ORGOPS_MASTER_KEY;
+      else process.env.ORGOPS_MASTER_KEY = previousMasterKey;
+      if (previousGoogleKey === undefined) delete process.env.GOOGLE_API_KEY;
+      else process.env.GOOGLE_API_KEY = previousGoogleKey;
+      if (previousGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = previousGeminiKey;
+    }
+  });
+
   it("does not seed a system agent when any agent already exists", async () => {
     const masterKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
     const previousMasterKey = process.env.ORGOPS_MASTER_KEY;
@@ -5461,6 +5514,44 @@ describe("api app", () => {
     expect(chunk.chunk).toBe(legacyPayloadJson.slice(10, 35));
     expect(chunk.nextOffset).toBe(35);
     expect(chunk.done).toBe(false);
+
+    const emojiPayloadJson = JSON.stringify({
+      note: `${"🦞".repeat(12)}tail`,
+    });
+    db.prepare(
+      "INSERT INTO events (id, type, payload_json, source, channel_id, created_at, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "emoji-1",
+      "process.output",
+      emojiPayloadJson,
+      "system:process-runner",
+      null,
+      2,
+      "DELIVERED",
+    );
+    let emojiOffset = 0;
+    let emojiJoined = "";
+    for (let step = 0; step < 20 && emojiOffset < emojiPayloadJson.length; step += 1) {
+      const emojiChunkRes = await app.request(
+        `http://localhost/api/events/emoji-1/payload?offset=${emojiOffset}&limit=8`,
+        { headers: { cookie } },
+      );
+      expect(emojiChunkRes.status).toBe(200);
+      const emojiChunk = (await emojiChunkRes.json()) as {
+        chunk?: string;
+        nextOffset?: number;
+        done?: boolean;
+      };
+      emojiJoined += emojiChunk.chunk ?? "";
+      expect(emojiChunk.nextOffset).toBeGreaterThan(emojiOffset);
+      if ([...(emojiChunk.chunk ?? "")].some((character) => (character.codePointAt(0) ?? 0) > 0xffff)) {
+        expect(emojiChunk.nextOffset).toBeLessThan(emojiOffset + (emojiChunk.chunk ?? "").length);
+      }
+      emojiOffset = emojiChunk.nextOffset ?? emojiOffset;
+      if (emojiChunk.done) break;
+    }
+    expect(emojiJoined).toBe(emojiPayloadJson);
+    expect(JSON.parse(emojiJoined)).toEqual(JSON.parse(emojiPayloadJson));
 
     const postedPayload = { tool: "probe", output: "x".repeat(300_000) };
     const postRes = await app.request("http://localhost/api/events", {

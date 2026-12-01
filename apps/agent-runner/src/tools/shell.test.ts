@@ -320,4 +320,35 @@ describe("shell tool", () => {
 
     expect(result).toEqual({ stdout: "fast", stderr: "", exitCode: 0 });
   });
+
+  it("swallows transient API failures while reporting output chunks and exit status", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
+    createdDirs.push(workspace);
+    const ctx = createTestContext(workspace, {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      ctx.apiFetch = async (path) => {
+        if (path.endsWith("/output") || path.endsWith("/exit")) {
+          throw new TypeError("fetch failed");
+        }
+        return new Response("{}", { status: 200 });
+      };
+
+      const result = (await execute(ctx, "shell_run", {
+        cmd: 'node -e "process.stdout.write(\\"ok\\")"',
+        cwd: workspace,
+      })) as { stdout: string; stderr: string; exitCode: number };
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(result).toEqual({ stdout: "ok", stderr: "", exitCode: 0 });
+      expect(unhandled).toEqual([]);
+    } finally {
+      console.warn = warn;
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

@@ -30,6 +30,10 @@ function lifecycleChannelName(agentName: string): string {
   return `agent.lifecycle.${agentName}`;
 }
 
+function isLifecycleChannel(channel: ChannelRecord): boolean {
+  return String(channel.name ?? "").startsWith("agent.lifecycle.");
+}
+
 export function createMaintenanceLoop(deps: Dependencies) {
   const maintenanceInFlight = new Map<string, Promise<void>>();
   const channelRecentLastRunAtByChannel = new Map<string, number>();
@@ -53,10 +57,16 @@ export function createMaintenanceLoop(deps: Dependencies) {
       injectionEnvByChannel.set(channelId, env);
       return env;
     };
-    const subscribedChannels = channels.filter((channel) =>
-      isAgentSubscribed(channel, agent.name),
+    const subscribedChannels = channels.filter(
+      (channel) =>
+        Boolean(channel.id) &&
+        !channel.archivedAt &&
+        isAgentSubscribed(channel, agent.name),
     );
-    const subscribedChannelIds = subscribedChannels
+    const summarizableChannels = subscribedChannels.filter(
+      (channel) => !isLifecycleChannel(channel),
+    );
+    const subscribedChannelIds = summarizableChannels
       .map((channel) => channel.id)
       .filter((channelId): channelId is string => Boolean(channelId));
     let crossMemoryEnv: Record<string, string> | null = null;
@@ -74,7 +84,7 @@ export function createMaintenanceLoop(deps: Dependencies) {
     const now = Date.now();
     let updatedAnyChannelRecent = false;
     let updatedAnyChannelFull = false;
-    for (const channel of subscribedChannels) {
+    for (const channel of summarizableChannels) {
       if (!channel.id) continue;
       const channelKey = `${agent.name}::${channel.id}`;
       const channelRecentLastRun =

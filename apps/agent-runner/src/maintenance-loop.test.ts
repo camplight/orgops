@@ -125,4 +125,87 @@ describe("maintenance loop", () => {
     expect(refreshMocks.refreshChannelRecentMemory).toHaveBeenCalledTimes(1);
     expect(refreshMocks.refreshChannelFullMemory).toHaveBeenCalledTimes(1);
   });
+
+  it("skips archived channels", async () => {
+    refreshMocks.refreshChannelRecentMemory.mockResolvedValue(null);
+    refreshMocks.refreshChannelFullMemory.mockResolvedValue(null);
+    const loop = createMaintenanceLoop({
+      listChannels: async () => [
+        {
+          id: "gone",
+          name: "archived",
+          archivedAt: Date.now(),
+          participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+        },
+        {
+          id: "live",
+          name: "chat",
+          archivedAt: null,
+          participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+        },
+      ],
+      getPackageSecretsEnv: vi.fn(async () => ({})),
+      apiFetch: vi.fn(),
+      channelRecentMemoryIntervalMs: 60_000,
+      channelFullMemoryIntervalMs: 60_000,
+      crossRecentMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+      crossFullMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+    });
+
+    loop.schedule({ name: "worker" } as Agent);
+    await loop.awaitInFlight();
+
+    expect(refreshMocks.refreshChannelRecentMemory).toHaveBeenCalledTimes(1);
+    expect(refreshMocks.refreshChannelRecentMemory.mock.calls[0]?.[0]).toMatchObject({
+      channelId: "live",
+    });
+    expect(refreshMocks.refreshChannelFullMemory.mock.calls[0]?.[0]).toMatchObject({
+      channelId: "live",
+    });
+  });
+
+  it("skips agent.lifecycle.* channels for summarization while preserving cross-memory secret audit channel", async () => {
+    refreshMocks.refreshChannelRecentMemory.mockResolvedValue(null);
+    refreshMocks.refreshChannelFullMemory.mockResolvedValue(null);
+    refreshMocks.refreshCrossChannelRecentMemory.mockImplementation(
+      async (input: { getEnv: () => Promise<Record<string, string>> }) => {
+        await input.getEnv();
+        return null;
+      },
+    );
+    const getPackageSecretsEnv = vi.fn(async () => ({}));
+    const loop = createMaintenanceLoop({
+      listChannels: async () => [
+        {
+          id: "lifecycle-id",
+          name: "agent.lifecycle.worker",
+          participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+        },
+        {
+          id: "work-id",
+          name: "general",
+          participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+        },
+      ],
+      getPackageSecretsEnv,
+      apiFetch: vi.fn(),
+      channelRecentMemoryIntervalMs: 60_000,
+      channelFullMemoryIntervalMs: 60_000,
+      crossRecentMemoryIntervalMs: 60_000,
+      crossFullMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+    });
+
+    loop.schedule({ name: "worker" } as Agent);
+    await loop.awaitInFlight();
+
+    expect(refreshMocks.refreshChannelRecentMemory).toHaveBeenCalledTimes(1);
+    expect(refreshMocks.refreshChannelRecentMemory.mock.calls[0]?.[0]).toMatchObject({
+      channelId: "work-id",
+    });
+    expect(refreshMocks.refreshCrossChannelRecentMemory).toHaveBeenCalledTimes(1);
+    expect(refreshMocks.refreshCrossChannelRecentMemory.mock.calls[0]?.[0]).toMatchObject({
+      channelIds: ["work-id"],
+    });
+    expect(getPackageSecretsEnv).toHaveBeenCalledWith("worker", "lifecycle-id");
+  });
 });

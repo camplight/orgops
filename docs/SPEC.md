@@ -70,7 +70,7 @@ Stored in `agents`:
 - secret delegation toggle: `allow_owner_human_secrets` (when enabled and owner exists, user-scoped secrets are injected for native turns)
 - wrapped runtime config: `wrapped_config_json` (JSON object; used only by `WRAPPED` mode)
 
-On API startup, when `agents` is empty, OrgOps seeds one public agent named `system` if `ORGOPS_SYSTEM_AGENT_MODEL` is set. The value is a provider (`openai`, `anthropic`/`claude`, `openrouter`/`or`, `mistral`/`mistralai`, `liquid`/`liquidai`) or `provider:model`. A bare provider uses `openai:gpt-5.2`, `anthropic:claude-3-5-sonnet-latest`, `openrouter:openai/gpt-4o-mini`, `mistral:mistral-small-latest`, or `liquid:lfm3`. Seeding also stores the matching provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, or `LIQUID_API_KEY`) as a public secret and inserts an enabled `models` row with inferred capability metadata. The agent is skipped when the model is unset, the provider is unsupported, the API key is empty, `ORGOPS_MASTER_KEY` cannot encrypt the secret, or any agent row already exists. The seeded agent is unassigned; a runner executes it after `assigned_runner_id` is set.
+On API startup, when `agents` is empty, OrgOps seeds one public agent named `system` if `ORGOPS_SYSTEM_AGENT_MODEL` is set. The value is a provider (`openai`, `anthropic`/`claude`, `openrouter`/`or`, `mistral`/`mistralai`, `liquid`/`liquidai`, `google`/`gemini`) or `provider:model`. A bare provider uses `openai:gpt-5.2`, `anthropic:claude-3-5-sonnet-latest`, `openrouter:openai/gpt-4o-mini`, `mistral:mistral-small-latest`, `liquid:lfm3`, or `google:gemini-4-neon`. Seeding also stores the matching provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `LIQUID_API_KEY`, or `GOOGLE_API_KEY`) as a public secret and inserts an enabled `models` row with inferred capability metadata. A Google seed accepts `GEMINI_API_KEY` when `GOOGLE_API_KEY` is empty and stores the value under `GOOGLE_API_KEY`. The agent is skipped when the model is unset, the provider is unsupported, the API key is empty, `ORGOPS_MASTER_KEY` cannot encrypt the secret, or any agent row already exists. The seeded agent is unassigned; a runner executes it after `assigned_runner_id` is set.
 
 `WRAPPED` agents are orgops-owned lifecycle records whose turns are delegated to an external runtime. They do not use orgops memory summaries, prompt composition, skills, model calls, or `allow_outside_workspace` for turn handling. The wrapped runtime owns its own session/memory/tool state and filesystem policy. The runner still injects `ORGOPS_API_URL` and `ORGOPS_RUNNER_TOKEN` into setup/runtime/sidecar processes so the wrapped agent can call the OrgOps HTTP API with `x-orgops-runner-token` (scoped tokens stay limited to that agent and invite-approved channels). `soul_contents` may still be stored on the agent row for humans, opscli, and native management agents; the wrapper runner does not automatically inject it. The creator of the wrapped agent should translate it into the selected harness configuration/setup/runtime behavior when that harness needs a soul or prompt seed.
 
@@ -229,7 +229,8 @@ of truth for ordering and policy.
   window; it is cleared when that window is empty and never carries an older
   recent summary forward. Full and recent maintenance advance only through
   successfully summarized, complete event payloads. Both exclude future
-  `deliverAt` events and runner bookkeeping.
+  `deliverAt` events and runner bookkeeping. A deleted or archived channel is
+  not maintained, and its leftover events are not read.
 - Cross-channel rows store a deterministic `input_signature` over the complete
   subscribed-channel membership and every per-channel memory version. Membership
   changes invalidate cross memory; agent unsubscribe and channel deletion also
@@ -638,7 +639,9 @@ models on Chat Completions, `DO` keeps tools and sets
 reject tools+reasoning together, disables host tools for that turn so the
 model can still reason and emit a final JSON/plain-text event. OpenAI
 realtime-2 text/voice sessions map `DO`→`reasoning.effort=low` and
-`THINK`→`medium` while keeping tools.
+`THINK`→`medium` while keeping tools. Gemini 4 Neon (`google:gemini-4-neon`)
+keeps tools at both styles: `DO` sends thinking level `high` (the model
+default) and `THINK` sends `xhigh`. Its context window is 1,000,000 tokens.
 
 Generic OpenAI-compatible agents can additionally set
 `openai_compatible_reasoning_effort` per agent. The runner sends it as
@@ -926,7 +929,7 @@ Runner loop:
 4. For each `desired_state=RUNNING` agent:
    - ensure workspace exists
    - heartbeat runtime state to API
-   - emit one-time lifecycle bootstrap event (`agent.lifecycle.started`) for native modes, or run wrapped lifecycle setup for `WRAPPED`
+   - emit one-time lifecycle bootstrap event (`agent.lifecycle.started` when transitioning from `STOPPED`/`STARTING`, or `agent.lifecycle.restarted` when the runner restarts while the agent was already `RUNNING`) for native modes, or run wrapped lifecycle setup for `WRAPPED`
    - if the API marks the agent `runtime_state=STARTING`, clear the runner bootstrap marker and re-run startup/setup; wrapped runtimes are stopped first so refreshed secret env is injected into new sidecars/setup
 5. Pull due pending events with per-agent receipt semantics. Polling does not
    mutate the receipt, so a runner crash before acknowledgement leaves the event
@@ -1128,7 +1131,7 @@ Security note: wrapped `source`, `setup.command`, and `runtime.command` are host
 - `ORGOPS_AGENT_INTENT_TIMEOUT_MS`
 - `ORGOPS_AGENT_INTENT_MAX_TIMEOUTS`
 - `ORGOPS_WORKSPACE_PUBLICATION_SYNC_INTERVAL_MS`
-- `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `LIQUID_API_KEY`
+- `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `LIQUID_API_KEY`, `GOOGLE_API_KEY` (`GEMINI_API_KEY` is an alias for Gemini text and Gemini Live)
   - for native/wrapped runtime execution with injected env, provider keys are loaded from resolved secrets and do not fall back to host process env
   - realtime voice runtimes and realtime-model memory maintenance use resolved secrets first, then fall back to runner/API process env provider keys
   - when the default `system` agent is seeded, the matching key is copied into a public secret so the runner can inject it
@@ -1246,13 +1249,14 @@ answer in voice when the human's message carries `payload.voice`.
 ## Durable agent restart boundaries
 
 Agent list/detail responses include nullable `lastStartedAt`, the engine event
-`createdAt` of the latest trusted `agent.lifecycle.started` (`system:runner`) or
+`createdAt` of the latest trusted `agent.lifecycle.started` /
+`agent.lifecycle.restarted` (`system:runner`) or
 `wrapper.lifecycle.started` (`system:runner:wrapper`) record targeting that agent.
 Legacy agents with no readable valid record return null. This is derived from
 durable engine history, never heartbeats, settings updates or caller timestamps.
 The 64 KiB metadata guard ignores malformed/oversized lifecycle payloads; only
-agent names and timestamp aggregates enter JS. Migration 049 adds a partial
-lifecycle index so lookups do not scan accumulated tool output.
+agent names and timestamp aggregates enter JS. Migrations 049 and 057 maintain a
+partial lifecycle index so lookups do not scan accumulated tool output.
 
 Consumers can classify an unclosed turn before this boundary as interrupted,
 with an unknown outcome, while retaining explicit completion/failure evidence.
@@ -1272,7 +1276,10 @@ the prefix that fits. Later inputs stay pending; an omitted individual payload
 cannot trigger work or broaden target selection. Historical DB/file content stays
 unchanged. File payloads are read into bounded buffers; the existing payload
 chunk endpoint, references, single-event/scheduled-event responses, voice events
-and explicit SQLite export remain available. Invalid/negative page limits fall
+and explicit SQLite export remain available. Database payload chunks are indexed
+by Unicode code points, the same unit SQLite `substr`/`length` use, so a chunk
+containing a character outside the basic multilingual plane still rejoins into
+the original JSON. Invalid/negative page limits fall
 back to 100 rather than uncapping SQL reads. Successful void tool results remain
 successful while persisted output is bounded. This forwards the deployed #78
 recovery protections onto the current voice/blob-storage implementation.
@@ -1295,3 +1302,17 @@ must configure their own compatible policy at their deployment boundary; see
 `docs/DEPLOYMENT_SECURITY.md`. An API middleware cannot fix a host nginx rule that
 routes `/health` to the SPA, and shipping a controller source file does not install
 it on a host.
+
+### Runner restart resilience and memory maintenance
+
+- `agent.lifecycle.restarted` distinguishes a runner restart (when an agent was
+  already `runtime_state=RUNNING`) from an initial/explicit agent start
+  (`agent.lifecycle.started`), allowing agents with long-running host processes
+  to recover them while letting idle agents emit `noop`.
+- `tools/shell.ts` catches API transport errors when reporting process output
+  chunks and exit status so transient `/api/processes/*` failures never crash
+  the runner with an unhandled promise rejection.
+- Background memory maintenance skips `agent.lifecycle.*` channels, skips
+  redundant `channel.recent` summarizations when the 10-minute window's
+  meaningful event set is unchanged, and caps summarization output tokens via
+  `ORGOPS_MEMORY_SUMMARY_MAX_TOKENS` (default `4096`).

@@ -300,15 +300,21 @@ export function createRunnerApi(deps: RunnerApiDeps) {
     return resolved.id;
   }
 
-  async function emitStartupEvent(agent: Agent) {
+  async function emitStartupEvent(
+    agent: Agent,
+    options?: { restarted?: boolean },
+  ) {
     const channelId = await ensureLifecycleChannel(agent.name);
+    const restarted = Boolean(options?.restarted);
     await emitEvent({
-      type: "agent.lifecycle.started",
+      type: restarted ? "agent.lifecycle.restarted" : "agent.lifecycle.started",
       source: "system:runner",
       channelId,
       payload: {
         targetAgentName: agent.name,
-        text: "You just started. Review your soul, memory, and current state, then decide your next action.",
+        text: restarted
+          ? "The agent runner restarted while you were running. Check if any of your long-running host processes need to be restarted; otherwise emit noop."
+          : "You just started. Review your soul, memory, and current state, then decide your next action.",
         startedAt: Date.now(),
       },
     });
