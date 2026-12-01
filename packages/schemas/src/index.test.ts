@@ -190,3 +190,99 @@ it("validates message target lists", () => {
     expect(validate(names)).toBe(false);
   }
 });
+
+it("short-circuits oversized arrays on voice.room.started and telemetry.prompt.composed", () => {
+  const shapes = getCoreEventShapes();
+
+  const validVoice = validateEventAgainstShapes(
+    {
+      type: "voice.room.started",
+      source: "human:admin",
+      channelId: "chan-1",
+      payload: {
+        roomId: "room-1",
+        sessionId: "sess-1",
+        broker: "livekit",
+        agentNames: [],
+        startedAt: 1,
+      },
+    },
+    shapes,
+  );
+  expect(validVoice.ok).toBe(true);
+
+  const oversizedVoice = validateEventAgainstShapes(
+    {
+      type: "voice.room.started",
+      source: "human:admin",
+      channelId: "chan-1",
+      payload: {
+        roomId: "room-1",
+        sessionId: "sess-1",
+        broker: "livekit",
+        agentNames: Array(1_001).fill(123),
+        startedAt: 1,
+      },
+    },
+    shapes,
+  );
+  expect(oversizedVoice.ok).toBe(false);
+  if (!oversizedVoice.ok) {
+    expect(oversizedVoice.issues).toHaveLength(1);
+  }
+
+  const validPrompt = validateEventAgainstShapes(
+    {
+      type: "telemetry.prompt.composed",
+      source: "system:runner:prompt",
+      channelId: "chan-1",
+      payload: {
+        agentName: "worker-a",
+        modelId: "openai:gpt-5",
+        systemPrompt: "sys",
+        systemContextMessages: ["ctx"],
+        messages: [{ role: "user", content: "hi" }],
+      },
+    },
+    shapes,
+  );
+  expect(validPrompt.ok).toBe(true);
+
+  const oversizedSystemContext = validateEventAgainstShapes(
+    {
+      type: "telemetry.prompt.composed",
+      source: "system:runner:prompt",
+      channelId: "chan-1",
+      payload: {
+        agentName: "worker-a",
+        modelId: "openai:gpt-5",
+        systemPrompt: "sys",
+        systemContextMessages: Array(10_001).fill(123),
+      },
+    },
+    shapes,
+  );
+  expect(oversizedSystemContext.ok).toBe(false);
+  if (!oversizedSystemContext.ok) {
+    expect(oversizedSystemContext.issues).toHaveLength(1);
+  }
+
+  const oversizedMessages = validateEventAgainstShapes(
+    {
+      type: "telemetry.prompt.composed",
+      source: "system:runner:prompt",
+      channelId: "chan-1",
+      payload: {
+        agentName: "worker-a",
+        modelId: "openai:gpt-5",
+        systemPrompt: "sys",
+        messages: Array(10_001).fill(123),
+      },
+    },
+    shapes,
+  );
+  expect(oversizedMessages.ok).toBe(false);
+  if (!oversizedMessages.ok) {
+    expect(oversizedMessages.issues).toHaveLength(1);
+  }
+});

@@ -86,6 +86,9 @@ const auditToolPayloadSchema = z
   .passthrough();
 
 const targetAgentNamesSchema = z.array(z.string().trim().min(1)).min(1).max(30).optional();
+// Anti-abuse ceilings so Zod 4 short-circuits oversized arrays before parsing elements (GHSA-mrhx-c7xc-m3w5).
+const MAX_VOICE_ROOM_AGENT_NAMES = 1_000;
+const MAX_TELEMETRY_PROMPT_ITEMS = 10_000;
 
 const coreEventShapes: EventShapeDefinition[] = [
   {
@@ -170,7 +173,7 @@ const coreEventShapes: EventShapeDefinition[] = [
           roomId: z.string().min(1),
           sessionId: z.string().min(1),
           broker: z.string().min(1),
-          agentNames: z.array(z.string().min(1)).optional(),
+          agentNames: z.array(z.string().min(1)).max(MAX_VOICE_ROOM_AGENT_NAMES).optional(),
           startedAt: z.number().int().nonnegative(),
           text: z.string().optional(),
         })
@@ -776,7 +779,7 @@ const coreEventShapes: EventShapeDefinition[] = [
             .optional(),
           triggerEventId: z.string().min(1).optional(),
           systemPrompt: z.string(),
-          systemContextMessages: z.array(z.string()).optional(),
+          systemContextMessages: z.array(z.string()).max(MAX_TELEMETRY_PROMPT_ITEMS).optional(),
           messages: z
             .array(
               z.object({
@@ -784,6 +787,7 @@ const coreEventShapes: EventShapeDefinition[] = [
                 content: z.string(),
               }),
             )
+            .max(MAX_TELEMETRY_PROMPT_ITEMS)
             .optional(),
         })
         .passthrough(),
