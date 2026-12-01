@@ -19,7 +19,6 @@ type Dependencies = {
   channelFullMemoryIntervalMs: number;
   crossRecentMemoryIntervalMs: number;
   crossFullMemoryIntervalMs: number;
-  maxConcurrentPasses?: number;
 };
 
 function shouldRunMemoryMaintenance(agent: Agent): boolean {
@@ -36,27 +35,6 @@ function isLifecycleChannel(channel: ChannelRecord): boolean {
 }
 
 export function createMaintenanceLoop(deps: Dependencies) {
-  const maxConcurrentPasses = deps.maxConcurrentPasses ?? 1;
-  if (
-    maxConcurrentPasses !== Infinity &&
-    (!Number.isInteger(maxConcurrentPasses) || maxConcurrentPasses < 1)
-  ) {
-    throw new Error("maxConcurrentPasses must be a positive integer");
-  }
-  let activePasses = 0;
-  const waiting: Array<() => void> = [];
-  const acquire = async () => {
-    if (activePasses >= maxConcurrentPasses) {
-      await new Promise<void>((resolve) => waiting.push(resolve));
-    } else {
-      activePasses += 1;
-    }
-  };
-  const release = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else activePasses -= 1;
-  };
   const maintenanceInFlight = new Map<string, Promise<void>>();
   const channelRecentLastRunAtByChannel = new Map<string, number>();
   const channelFullLastRunAtByChannel = new Map<string, number>();
@@ -200,14 +178,7 @@ export function createMaintenanceLoop(deps: Dependencies) {
 
   function schedule(agent: Agent) {
     if (maintenanceInFlight.has(agent.name)) return;
-    const task = (async () => {
-      await acquire();
-      try {
-        await runAgentMaintenancePass(agent);
-      } finally {
-        release();
-      }
-    })()
+    const task = runAgentMaintenancePass(agent)
       .catch((error) => {
         console.warn(`runner maintenance pass failed for ${agent.name}`, error);
       })

@@ -1287,7 +1287,7 @@ it on a host.
 - `tools/shell.ts` catches API transport errors when reporting process output
   chunks and exit status so transient `/api/processes/*` failures never crash
   the runner with an unhandled promise rejection.
-- Background memory maintenance skips `agent.lifecycle.*` channels, serializes
-  passes across agents by default (`ORGOPS_RUNNER_MAX_CONCURRENT_MAINTENANCE`,
-  default `1`), and caps summarization output tokens via
+- Background memory maintenance skips `agent.lifecycle.*` channels, skips
+  redundant `channel.recent` summarizations when the 10-minute window's
+  meaningful event set is unchanged, and caps summarization output tokens via
   `ORGOPS_MEMORY_SUMMARY_MAX_TOKENS` (default `4096`).
