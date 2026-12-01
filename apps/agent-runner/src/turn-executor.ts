@@ -23,6 +23,7 @@ import {
   validateEventAgainstShapes,
 } from "@orgops/schemas";
 import { createRunnerTools, executeTool } from "./tools";
+import { hasImageParts, isImageInputRejected, withoutImageParts } from "./image-input";
 import { pullInjectedEventMessages } from "./channel-injection";
 import { shouldHandleEventForAgent } from "./event-routing";
 import { getReservedEventTypeError } from "./event-type-guard";
@@ -44,22 +45,62 @@ import {
   contentCharLength,
   contentForTelemetry,
   estimateContextUsage,
+  toHistoryMessage,
 } from "./prompt-composer";
 import { recordLlmUsage } from "./billing";
 import { getLatestContextBoundary } from "./context-boundary";
+import { listLatestChannelEvents } from "./channel-events";
+import { boundCurrentEventMessages, compactCurrentEvent, truncateToBudget } from "./current-event-budget";
+export { boundCurrentEventMessages };
 import type { Agent, Event } from "./types";
 import type { RunnerApi } from "./runner/api";
+
+const RAW_HISTORY_TAIL_EVENTS = (() => {
+  const parsed = Number(process.env.ORGOPS_MEMORY_RAW_TAIL_EVENTS);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 20;
+})();
+
+function isMeaningfulForRawTail(event: Event): boolean {
+  return getMeaningfulEvents([event]).length > 0;
+}
+
+export function separateCurrentBatchFromHistory(
+  events: Event[],
+  eventHistory: Event[],
+) {
+  const currentEventIds = new Set(events.map((event) => event.id));
+  return {
+    eventHistory: eventHistory.filter((event) => !currentEventIds.has(event.id)),
+    currentBatchMessage: {
+      role: "system" as const,
+      content: JSON.stringify(
+        {
+          type: "system.current.events",
+          eventCount: events.length,
+          eventIds: events.map((event) => event.id),
+          note: "The following messages are the current actionable batch and are not historical context.",
+        },
+        null,
+        2,
+      ),
+    },
+  };
+}
+
+export function filterEventsDueForPrompt(events: Event[], now: number): Event[] {
+  return events.filter(
+    (event) =>
+      event.deliverAt === undefined || event.deliverAt === null || event.deliverAt <= now,
+  );
+}
+
 import {
   MAX_SCHEDULED_COMPLETION_ATTEMPTS,
   MAX_TURN_COMPLETION_CONTINUATIONS,
-  TURN_FINISH_TOOL_NAME,
-  calledTurnFinish,
   clampCompletionRetrySeconds,
   completionFromJson,
   completionFromPlainText,
-  completionFromToolCalls,
   scheduledCompletionAttempt,
-  turnFinishTool,
   type TurnCompletionOutcome,
 } from "./turn-completion";
 
@@ -326,6 +367,9 @@ function formatValidationErrors(validation: EventValidationResult): string {
     .join("\n");
 }
 
+const FINAL_SUMMARY_MAX_TOKENS = 4_000;
+const FINAL_SUMMARY_TIMEOUT_MS = 45_000;
+
 function generateUsedTools(result: GenerateResult): boolean {
   if ((result.toolCalls?.length ?? 0) > 0) return true;
   if ((result.toolResults?.length ?? 0) > 0) return true;
@@ -518,10 +562,12 @@ export async function reconcileLateInjectedMessages(input: {
   agent: Agent;
   channelId: string;
   seenEventIds: Set<string>;
-  retryMessages: Array<{ role: "system" | "user"; content: string }>;
+  retryMessages: LlmMessage[];
   attempt: number;
   maxAttempts: number;
   shouldSuppress?: (agent: Agent, event: Event) => boolean;
+  maxChars?: number;
+  onInjected?: (events: Event[]) => void;
 }) {
   const injected = await pullInjectedEventMessages({
     apiFetch: input.apiFetch,
@@ -530,8 +576,10 @@ export async function reconcileLateInjectedMessages(input: {
     seenEventIds: input.seenEventIds,
     shouldInclude: shouldHandleEventForAgent,
     shouldSuppress: input.shouldSuppress,
+    maxChars: input.maxChars,
   });
   if (!injected || injected.messages.length === 0) return false;
+  input.onInjected?.(injected.events);
   input.retryMessages.push(...injected.messages);
   input.retryMessages.push({
     role: "system",
@@ -544,11 +592,19 @@ export async function reconcileLateInjectedMessages(input: {
 }
 
 export function createTurnExecutor(input: CreateTurnExecutorInput) {
-  return async function executeTurn(agent: Agent, events: Event[]) {
-    if (events.length === 0) return;
+  return async function executeTurn(
+    agent: Agent,
+    events: Event[],
+  ): Promise<{ handledEventIds: string[] }> {
+    const handledEventIds = new Set(events.map((event) => event.id));
+    const rememberInjected = (injectedEvents: Event[]) => {
+      for (const event of injectedEvents) handledEventIds.add(event.id);
+    };
+    const done = () => ({ handledEventIds: [...handledEventIds] });
+    if (events.length === 0) return done();
     const triggerEvent = events[events.length - 1]!;
     const channelId = triggerEvent?.channelId;
-    if (!channelId) return;
+    if (!channelId) return done();
     const bestEffort = async (label: string, fn: () => Promise<void>) => {
       try {
         await fn();
@@ -588,7 +644,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         events,
       );
       await emitTurnEvent("agent.turn.completed", { runtime: "wrapped" });
-      return;
+      return done();
     }
     const injectionEnv = await input.api.getPackageSecretsEnv(agent.name, channelId);
     const channelRecord = await input.api.getChannelRecord(channelId);
@@ -678,23 +734,48 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         ]);
       const cutoffAt = contextBoundary?.cutoffAt ?? 0;
       const validChannelRecentMemory =
-        channelRecentMemory && channelRecentMemory.lastProcessedAt >= cutoffAt
+        channelRecentMemory &&
+        channelRecentMemory.lastProcessedAt >= cutoffAt &&
+        (channelRecentMemory.windowStartAt ?? 0) >= nowMs - 600_000
           ? channelRecentMemory
           : null;
       const validChannelFullMemory =
         channelFullMemory && channelFullMemory.lastProcessedAt >= cutoffAt
           ? channelFullMemory
           : null;
-      const recentSummaryWatermark = validChannelRecentMemory?.lastProcessedAt;
-      const rawDeltaEvents = await listEventsAfterTimestamp(
-        input.api.apiFetch,
-        channelId,
-        Math.max(
-          cutoffAt,
-          typeof recentSummaryWatermark === "number" ? recentSummaryWatermark : 0,
-        ) || undefined,
+      const fullCoverageAt = Math.max(
+        cutoffAt,
+        validChannelFullMemory?.lastProcessedAt ?? 0,
       );
-      eventHistory = getMeaningfulEvents(rawDeltaEvents);
+      const [eventsAfterFullCoverage, latestRawTail] = await Promise.all([
+        listEventsAfterTimestamp(
+          input.api.apiFetch,
+          channelId,
+          fullCoverageAt || undefined,
+        ),
+        listLatestChannelEvents(
+          input.api.apiFetch,
+          channelId,
+          RAW_HISTORY_TAIL_EVENTS,
+          { now: nowMs, isMeaningful: isMeaningfulForRawTail },
+        ),
+      ]);
+      const currentEventIds = new Set(events.map((event) => event.id));
+      const rawById = new Map<string, Event>();
+      for (const event of filterEventsDueForPrompt(eventsAfterFullCoverage, nowMs)) {
+        const createdAt = event.createdAt ?? 0;
+        const coveredByRecent =
+          Boolean(validChannelRecentMemory?.summaryText) &&
+          createdAt >= (validChannelRecentMemory?.windowStartAt ?? 0) &&
+          createdAt <= (validChannelRecentMemory?.lastProcessedAt ?? 0);
+        if (!coveredByRecent) rawById.set(event.id, event);
+      }
+      for (const event of filterEventsDueForPrompt(latestRawTail, nowMs)) {
+        rawById.set(event.id, event);
+      }
+      eventHistory = getMeaningfulEvents([...rawById.values()])
+        .filter((event) => !currentEventIds.has(event.id))
+        .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
       systemContextMessages = [
         validChannelRecentMemory?.summaryText
           ? buildSystemMemoryMessage(
@@ -727,7 +808,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         channelId,
         contextBoundary?.cutoffAt,
       );
-      eventHistory = getMeaningfulEvents(fullChannelHistory);
+      eventHistory = getMeaningfulEvents(
+        filterEventsDueForPrompt(fullChannelHistory, nowMs),
+      );
       if (contextBoundary?.kind === "compact" && contextBoundary.summary) {
         systemContextMessages = [
           buildSystemMemoryMessage(
@@ -754,43 +837,85 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     ]
       .filter(Boolean)
       .join("\n\n");
+    const separatedBatch = separateCurrentBatchFromHistory(events, eventHistory);
+    eventHistory = separatedBatch.eventHistory;
+    let currentBatchMessage = separatedBatch.currentBatchMessage;
     const contextWindowTokens = await resolveModelContextWindowTokens(agent);
+    const minimumBatchMarker = JSON.stringify({
+      type: "system.current.events",
+      eventCount: events.length,
+    });
+    const minimumCurrentBatchChars =
+      minimumBatchMarker.length +
+      events.reduce((sum, event) => sum + compactCurrentEvent(event, 0).length, 0);
+    const maxCurrentBatchChars = Math.max(
+      minimumCurrentBatchChars,
+      Math.floor(contextWindowTokens * 0.75) * 4 - system.length,
+    );
+    if (currentBatchMessage.content.length > Math.floor(maxCurrentBatchChars / 4)) {
+      currentBatchMessage = {
+        ...currentBatchMessage,
+        content: truncateToBudget(
+          JSON.stringify({
+            type: "system.current.events",
+            eventCount: events.length,
+            note: "The following messages are the current actionable batch and are not historical context.",
+          }),
+          Math.max(minimumBatchMarker.length, Math.floor(maxCurrentBatchChars / 4)),
+        ),
+      };
+    }
+    const unboundedCurrentEventMessages = await Promise.all(
+      events.map((event) =>
+        toHistoryMessage(agent, event, { apiFetch: input.api.apiFetch }),
+      ),
+    );
+    const currentEventMessages = boundCurrentEventMessages(
+      events,
+      unboundedCurrentEventMessages,
+      Math.max(0, maxCurrentBatchChars - currentBatchMessage.content.length),
+    );
+    const currentBatchChars =
+      currentBatchMessage.content.length +
+      currentEventMessages.reduce(
+        (sum, message) => sum + contentCharLength(message.content),
+        0,
+      );
+    let remainingMemoryChars = Math.max(
+      0,
+      Math.floor(contextWindowTokens * 0.5) * 4 -
+        system.length -
+        currentBatchChars,
+    );
+    systemContextMessages = systemContextMessages
+      .map((message) => {
+        if (remainingMemoryChars <= 0) return "";
+        const bounded = message.slice(0, remainingMemoryChars);
+        remainingMemoryChars -= bounded.length;
+        return bounded;
+      })
+      .filter(Boolean);
     const historyMaxChars = computeHistoryBudgetChars({
       contextWindowTokens,
       system,
-      systemContextMessages,
+      systemContextMessages: [
+        ...systemContextMessages,
+        currentBatchMessage.content,
+        ...currentEventMessages.map((message) =>
+          contentForTelemetry(message.content),
+        ),
+      ],
     });
     const baseMessages = await buildModelMessages(agent, system, eventHistory, {
       systemContextMessages,
       apiFetch: input.api.apiFetch,
       historyMaxChars,
     });
-    const mergedTriggerMessage =
-      events.length > 1
-        ? {
-            role: "system" as const,
-            content: JSON.stringify(
-              {
-                type: "system.pending.events.merged",
-                mergedCount: events.length,
-                newestEventId: events[events.length - 1]?.id,
-                events: events.map((event) => ({
-                  eventId: event.id,
-                  type: event.type,
-                  source: event.source,
-                  channelId: event.channelId,
-                  payload: event.payload ?? {},
-                  createdAt: event.createdAt,
-                })),
-              },
-              null,
-              2,
-            ),
-          }
-        : null;
-    const invokeMessages = mergedTriggerMessage
-      ? [...baseMessages, mergedTriggerMessage]
-      : baseMessages;
+    const invokeMessages = [
+      ...baseMessages,
+      currentBatchMessage,
+      ...currentEventMessages,
+    ];
 
     if (shouldEmitAuditEvents(agent)) {
       await bestEffort("runner.prompt.telemetry_failed", async () => {
@@ -944,7 +1069,6 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     });
     const tools = {
       ...runnerTools,
-      [TURN_FINISH_TOOL_NAME]: turnFinishTool,
       ...(plainTextReplies
         ? {
             // No execute: the model loop stops on this call and the runner ends the turn silently.
@@ -956,7 +1080,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         : {}),
     };
     if ((agent.mode ?? "CLASSIC") === "RLM_REPL") {
-      await runRlmEventInChild({
+      const injectedEventIds = await runRlmEventInChild({
         agent,
         event: triggerEvent,
         channelId,
@@ -966,10 +1090,20 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         apiFetch: input.api.apiFetch,
         emitEvent: input.api.emitEvent,
       });
+      rememberInjected(
+        injectedEventIds.map((id) => ({ id }) as Event),
+      );
       await emitTurnEvent("agent.turn.completed", {});
-      return;
+      return done();
     }
     const seenEventIds = new Set(events.map((event) => event.id));
+    const pullInjected = async (
+      args: Parameters<typeof pullInjectedEventMessages>[0],
+    ) => {
+      const injected = await pullInjectedEventMessages(args);
+      if (injected) rememberInjected(injected.events);
+      return injected;
+    };
     const retryMessages: LlmMessage[] = [];
     const shouldSuppressInjectedEvent = createSyncProcessInjectionSuppressor();
     const channelPostingValidationCache = new Map<string, string | null>();
@@ -980,6 +1114,11 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         ? Math.floor(agent.llmCallTimeoutMs)
         : input.llmCallTimeoutMs;
     const classicMaxModelSteps = resolveAgentClassicMaxModelSteps(agent);
+    // Text-only models reject image parts outright; send them a note in place of each image.
+    let imagesUnsupported = agent.modelCapabilities?.imageInput === false;
+    let imageRetryUsed = false;
+    const forModel = (messages: LlmMessage[]) =>
+      imagesUnsupported ? withoutImageParts(messages) : messages;
     let lastResponseText = "";
     let correctionAttempts = 0;
     let lateEventContinuations = 0;
@@ -1035,7 +1174,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       attempt: number,
     ): Promise<boolean> => {
       if (lateEventContinuations >= MAX_LATE_EVENT_CONTINUATIONS) return false;
-      const injected = await pullInjectedEventMessages({
+      const injected = await pullInjected({
         apiFetch: input.api.apiFetch,
         agent,
         channelId,
@@ -1052,7 +1191,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         content: [
           `New channel events arrived after your previous response was already posted on model attempt ${attempt}.`,
           `Continue the same turn using those events. If no follow-up is needed, ${plainTextReplies ? `call ${NOOP_TOOL_NAME}` : "finish with a noop event"}.`,
-          `Otherwise close the follow-up with ${TURN_FINISH_TOOL_NAME} or the documented fallback completion contract.`,
+          "Otherwise close the follow-up with the documented completion contract.",
         ].join("\n"),
       });
       return true;
@@ -1062,18 +1201,21 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       postedMessageToChannel = false;
       lastResponseText = "";
       let result: GenerateResult;
+      const attemptMessages = clampMessagesForProviderLimit([...invokeMessages, ...retryMessages]);
       try {
         result = await withTimeout(
           generate(
             agent.modelId,
-            clampMessagesForProviderLimit([...invokeMessages, ...retryMessages]),
+            forModel(attemptMessages),
             {
             tools,
             maxSteps: classicMaxModelSteps,
             llmStyle: resolveTurnLlmStyle(agent, events),
+            openaiCompatibleReasoningEffort:
+              agent.openaiCompatibleReasoningEffort ?? undefined,
             env: injectionEnv,
             pullMessages: async () => {
-              const injected = await pullInjectedEventMessages({
+              const injected = await pullInjected({
                 apiFetch: input.api.apiFetch,
                 agent,
                 channelId,
@@ -1089,6 +1231,18 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           `LLM generate (attempt ${attempt})`,
         );
       } catch (error) {
+        if (
+          !imagesUnsupported &&
+          !imageRetryUsed &&
+          isImageInputRejected(error) &&
+          hasImageParts(attemptMessages)
+        ) {
+          // Retry the same attempt once with the images replaced by a note.
+          imagesUnsupported = true;
+          imageRetryUsed = true;
+          attempt -= 1;
+          continue;
+        }
         if (!isRetryableToolArgumentValidationError(error)) throw error;
         correctionAttempts += 1;
         completionProtocolFailed = true;
@@ -1099,7 +1253,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             `Your tool call arguments were invalid on correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}.`,
             `Error: ${String(error)}`,
             "Retry with corrected tool arguments. For optional string filters, omit the field instead of sending an empty string.",
-            `Close the turn with ${TURN_FINISH_TOOL_NAME} or the documented fallback completion contract.`,
+            "Close the turn with the documented completion contract.",
           ].join("\n"),
         });
         continue;
@@ -1131,15 +1285,13 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       const responseText = result.text ?? "";
       lastResponseText = responseText;
       let appendedAttemptTranscript = false;
-      const appendAttemptTranscript = (stripTerminalToolCall = false) => {
+      const appendAttemptTranscript = () => {
         if (appendedAttemptTranscript) return;
         appendedAttemptTranscript = true;
-        const responseMessages = stripTerminalToolCall
-          ? result.responseMessages?.slice(0, -1)
-          : result.responseMessages;
+        const responseMessages = result.responseMessages;
         if (responseMessages?.length) {
           retryMessages.push(...responseMessages);
-        } else if (!stripTerminalToolCall && responseText.trim()) {
+        } else if (responseText.trim()) {
           retryMessages.push({ role: "assistant", content: responseText.trim() });
         }
       };
@@ -1150,16 +1302,14 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         const postedEvents = await flushMessages();
         if (await continueForLateEvents(postedEvents, attempt)) continue;
         await emitTurnEvent("agent.turn.completed", { noReply: postedEvents.length === 0 });
-        return;
+        return done();
       }
 
-      let completion: TurnCompletionOutcome | null = completionFromToolCalls(result);
-      const malformedTurnFinish = calledTurnFinish(result) && !completion;
-      if (!completion && responseText.trim()) {
-        completion = plainTextReplies
+      const completion: TurnCompletionOutcome | null = responseText.trim()
+        ? plainTextReplies
           ? completionFromPlainText(responseText)
-          : completionFromJson(responseText);
-      }
+          : completionFromJson(responseText)
+        : null;
 
       if (completion?.status === "CONTINUE") {
         completionContinuations += 1;
@@ -1174,7 +1324,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           content: [
             `You requested CONTINUE on completion continuation ${completionContinuations}/${MAX_TURN_COMPLETION_CONTINUATIONS}.`,
             "Continue the unfinished work now using tools. Do not repeat the withheld progress message.",
-            `When the turn can end, call ${TURN_FINISH_TOOL_NAME} with a terminal status.`,
+            "When the turn can end, return a final response using the documented completion contract.",
           ].join("\n"),
         });
         continue;
@@ -1198,13 +1348,13 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           correctionAttempts += 1;
           completionProtocolFailed = true;
           if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
-          appendAttemptTranscript(completion.source === "tool");
+          appendAttemptTranscript();
           retryMessages.push({
             role: "system",
             content: [
-              `Your ${TURN_FINISH_TOOL_NAME} event was invalid on correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}.`,
+              `Your completion event was invalid on correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}.`,
               `Error: ${String(error)}`,
-              `Call ${TURN_FINISH_TOOL_NAME} again with a corrected terminal outcome.`,
+              "Return a corrected terminal outcome using the documented completion contract.",
             ].join("\n"),
           });
           continue;
@@ -1214,12 +1364,12 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           correctionAttempts += 1;
           completionProtocolFailed = true;
           if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
-          appendAttemptTranscript(completion.source === "tool");
+          appendAttemptTranscript();
           retryMessages.push({
             role: "system",
             content: [
               `Your completion outcome omitted its user-facing message or event on correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}.`,
-              `Call ${TURN_FINISH_TOOL_NAME} with a corrected terminal outcome.`,
+              "Return a corrected terminal outcome using the documented completion contract.",
             ].join("\n"),
           });
           continue;
@@ -1247,13 +1397,13 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             correctionAttempts += 1;
             completionProtocolFailed = true;
             if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
-            appendAttemptTranscript(completion.source === "tool");
+            appendAttemptTranscript();
             retryMessages.push({
               role: "system",
               content: [
                 `Your completion event failed validation on correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}.`,
                 validationError,
-                `Call ${TURN_FINISH_TOOL_NAME} again with a corrected terminal outcome.`,
+                "Return a corrected terminal outcome using the documented completion contract.",
               ].join("\n"),
             });
             continue;
@@ -1278,7 +1428,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
               completedWithFallback: true,
               turnStatus: "RETRY_EXHAUSTED",
             });
-            return;
+            return done();
           }
           const retryAfterSeconds = clampCompletionRetrySeconds(
             completion.retryAfterSeconds,
@@ -1311,7 +1461,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             retryAfterSeconds,
             turnStatus: completion.status,
           });
-          return;
+          return done();
         }
 
         const postedEvents = await flushMessages();
@@ -1324,7 +1474,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         await emitTurnEvent("agent.turn.completed", {
           turnStatus: completion.status,
         });
-        return;
+        return done();
       }
 
       if (!responseText.trim() && postedMessageToChannel) {
@@ -1336,7 +1486,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           role: "system",
           content: [
             `You posted a channel message but did not close the turn on correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}.`,
-            `Do not repeat that message. Continue unfinished work or call ${TURN_FINISH_TOOL_NAME} with the actual terminal outcome.`,
+            "Do not repeat that message. Continue unfinished work or return the actual terminal outcome using the documented completion contract.",
           ].join("\n"),
         });
         continue;
@@ -1345,11 +1495,11 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       if (
         !responseText.trim() &&
         humanRequest &&
-        generateUsedTools(result) &&
-        !malformedTurnFinish
+        generateUsedTools(result)
       ) {
         // A tool loop that exhausted its model-step budget cannot reliably
         // self-classify. Summarize its real transcript once, without tools.
+        const finalSummaryTimeoutMs = Math.min(llmCallTimeoutMs, FINAL_SUMMARY_TIMEOUT_MS);
         let reply =
           "I stopped after using tools without producing an answer. The requested work may be incomplete. Please ask me to continue.";
         if (result.responseMessages?.length) {
@@ -1357,24 +1507,29 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             const summary = await withTimeout(
               generate(
                 agent.modelId,
-                clampMessagesForProviderLimit([
+                forModel(clampMessagesForProviderLimit([
                   ...invokeMessages,
                   ...retryMessages,
                   ...result.responseMessages,
                   {
-                    role: "system",
+                    // Not a system message: generate() hoists those above the transcript,
+                    // where models ignore them and keep calling tools.
+                    role: "user",
                     content:
-                      "The tool phase has ended. Write a short plain-text reply to the human using only the results above. Explain what was accomplished, what failed, and what remains incomplete. Do not claim completion without evidence. Do not call tools or return a JSON event. Do not reveal credentials or secret tool output.",
+                      "[runner] The tool phase has ended. Write a short plain-text reply to the human using only the results above. Explain what was accomplished, what failed, and what remains incomplete. Do not claim completion without evidence. Do not call tools or return a JSON event. Do not reveal credentials or secret tool output.",
                   },
-                ]),
+                ])),
                 {
                   maxSteps: 1,
-                  maxTokens: 1200,
+                  // Thinking models spend part of the budget before they write.
+                  maxTokens: FINAL_SUMMARY_MAX_TOKENS,
+                  openaiCompatibleReasoningEffort:
+                    agent.openaiCompatibleReasoningEffort ?? undefined,
                   env: injectionEnv,
-                  abortSignal: AbortSignal.timeout(Math.min(llmCallTimeoutMs, 15_000)),
+                  abortSignal: AbortSignal.timeout(finalSummaryTimeoutMs),
                 },
               ),
-              Math.min(llmCallTimeoutMs, 15_000),
+              finalSummaryTimeoutMs,
               "LLM final summary",
             );
             if (summary.usage) {
@@ -1390,7 +1545,10 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
               });
             }
             const text = summary.text?.trim();
-            if (text && !/^(\{|```)/.test(text) && !generateUsedTools(summary)) {
+            // Some providers serialize attempted tool calls into text even when
+            // tools are disabled. Never publish that protocol as a human reply.
+            const hasToolMarkup = /<\/?(?:tool_call|tool_calls|arg_key|arg_value|function_calls|invoke|parameter)\b|<\|(?:tool_call|tool_calls|function_call)[^>]*\|>/i.test(text ?? "");
+            if (text && !/^(\{|```)/.test(text) && !hasToolMarkup && !generateUsedTools(summary)) {
               reply = text;
             }
           } catch {
@@ -1408,26 +1566,24 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         await input.api.emitEvent(notice);
         if (await continueForLateEvents([notice], attempt)) continue;
         await emitTurnEvent("agent.turn.completed", { completedWithFallback: true });
-        return;
+        return done();
       }
 
       if (!humanRequest && !responseText.trim() && generateUsedTools(result)) {
         await emitTurnEvent("agent.turn.completed", { noReply: true });
-        return;
+        return done();
       }
 
       completionProtocolFailed = true;
       correctionAttempts += 1;
-      appendAttemptTranscript(malformedTurnFinish);
+      appendAttemptTranscript();
       if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
       retryMessages.push({
         role: "system",
         content: [
-          malformedTurnFinish
-            ? `Your ${TURN_FINISH_TOOL_NAME} call was invalid.`
-            : "Your previous response did not include a valid turn completion outcome.",
+          "Your previous response did not include a valid turn completion outcome.",
           `This is correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}.`,
-          `Continue unfinished work now, or call ${TURN_FINISH_TOOL_NAME} with DONE, BLOCKED, WAITING_USER, or RETRY_LATER.`,
+          "Continue unfinished work now, or return WORK_FULLY_COMPLETE, BLOCKED, WAITING_USER, or RETRY_LATER using the documented completion contract.",
           plainTextReplies
             ? "If function tools are unavailable, use the ORGOPS_TURN_STATUS trailer."
             : "If function tools are unavailable, return fallback JSON with turnStatus.",
@@ -1458,17 +1614,17 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         noReply: !humanRequest && currentScheduledCompletionAttempt === 0,
         turnCompletionError: true,
       });
-      return;
+      return done();
     }
     const flushedAtEnd = await flushMessages();
     const hasAnswer = flushedAtEnd.some((draft) => draft.channelId === channelId);
     if (hasAnswer) {
       await emitTurnEvent("agent.turn.completed", { completedWithFallback: true });
-      return;
+      return done();
     }
     if (!lastResponseText.trim()) {
       await emitTurnEvent("agent.turn.completed", { noReply: true });
-      return;
+      return done();
     }
     await emitTurnEvent("agent.turn.phase", {
       phase: "response.format_error",
@@ -1481,5 +1637,6 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       noReply: true,
       responseFormatError: true,
     });
+    return done();
   };
 }

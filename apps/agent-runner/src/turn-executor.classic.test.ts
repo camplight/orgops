@@ -29,6 +29,7 @@ const trigger: Event = {
 function setup(
   options: {
     pendingEventBatches?: Event[][];
+    fetch?: (path: string, init?: RequestInit) => Response | undefined;
     source?: string;
     agentOverrides?: Partial<Agent>;
     trigger?: Partial<Event>;
@@ -43,6 +44,8 @@ function setup(
   }> = [];
   let pendingEventBatchIndex = 0;
   const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+    const custom = options.fetch?.(path, init);
+    if (custom) return custom;
     if (path === "/api/channels") {
       return Response.json([
         {
@@ -163,7 +166,7 @@ describe("CLASSIC empty final output", () => {
       return {
         toolCalls: [] as never[],
         toolResults: [] as never[],
-        text: '{"turnStatus":"DONE","type":"noop","payload":{}}',
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
       };
     });
     await ctx.run();
@@ -207,7 +210,7 @@ describe("CLASSIC empty final output", () => {
         return {
           toolCalls: [] as never[],
           toolResults: [] as never[],
-          text: '{"turnStatus":"DONE","type":"message.created","payload":"bad"}',
+          text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":"bad"}',
         };
       })
       .mockImplementationOnce(async (_model, messages, options) => {
@@ -216,7 +219,7 @@ describe("CLASSIC empty final output", () => {
         return {
           toolCalls: [] as never[],
           toolResults: [] as never[],
-          text: '{"turnStatus":"DONE","type":"noop","payload":{}}',
+          text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
         };
       });
     await ctx.run();
@@ -231,7 +234,7 @@ describe("CLASSIC empty final output", () => {
     const ctx = setup();
     vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
       await emit(options?.tools, "answer", { stageUntilTurnSettled: true });
-      return { toolCalls: [] as never[], toolResults: [] as never[], text: '{"turnStatus":"DONE","type":"noop","payload":{}}' };
+      return { toolCalls: [] as never[], toolResults: [] as never[], text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}' };
     });
     await ctx.run();
     expect(generate).toHaveBeenCalledTimes(1);
@@ -259,7 +262,7 @@ describe("CLASSIC empty final output", () => {
       return {
         toolCalls: [] as never[],
         toolResults: [] as never[],
-        text: '{"turnStatus":"DONE","type":"noop","payload":{}}',
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
       };
     });
     await ctx.run();
@@ -288,7 +291,7 @@ describe("CLASSIC empty final output", () => {
       .mockResolvedValueOnce({
         toolCalls: [] as never[],
         toolResults: [] as never[],
-        text: '{"turnStatus":"DONE","type":"message.created","payload":{"text":"first answer"}}',
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"first answer"}}',
       })
       .mockImplementationOnce(async (_model, messages) => {
         const serialized = JSON.stringify(messages);
@@ -297,7 +300,7 @@ describe("CLASSIC empty final output", () => {
         return {
           toolCalls: [] as never[],
           toolResults: [] as never[],
-          text: '{"turnStatus":"DONE","type":"message.created","payload":{"text":"second answer"}}',
+          text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"second answer"}}',
         };
       });
 
@@ -372,7 +375,7 @@ describe("CLASSIC empty final output", () => {
     vi.mocked(generate).mockResolvedValueOnce({
       toolCalls: [] as never[],
       toolResults: [] as never[],
-      text: '{"turnStatus":"DONE","type":"message.created","payload":{"text":"answer survives"}}',
+      text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"answer survives"}}',
     });
 
     await ctx.run();
@@ -411,14 +414,14 @@ describe("CLASSIC empty final output", () => {
       .mockResolvedValueOnce({
         toolCalls: [] as never[],
         toolResults: [] as never[],
-        text: '{"turnStatus":"DONE","type":"message.created","payload":{"text":"started"}}',
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"started"}}',
       })
       .mockImplementationOnce(async (_model, messages) => {
         expect(JSON.stringify(messages)).toContain("server ready");
         return {
           toolCalls: [] as never[],
           toolResults: [] as never[],
-          text: '{"turnStatus":"DONE","type":"noop","payload":{"reason":"observed async output"}}',
+          text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{"reason":"observed async output"}}',
         };
       });
 
@@ -434,22 +437,89 @@ describe("CLASSIC empty final output", () => {
   });
 });
 
+describe("CLASSIC image attachments", () => {
+  const imageMessage: Event = {
+    ...trigger,
+    createdAt: 1_000,
+    payload: { text: "what is in this picture?", attachments: [{ fileId: "img-1", mime: "image/png" }] },
+  };
+  const imageTurn = (agentOverrides: Partial<Agent> = {}) =>
+    setup({
+      agentOverrides: { memoryContextMode: "FULL_CHANNEL_EVENTS", ...agentOverrides },
+      events: [imageMessage],
+      pendingEventBatches: [[], [imageMessage], [], [], []],
+      fetch: (path) =>
+        path === "/api/files/img-1"
+          ? new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { "content-type": "image/png" } })
+          : undefined,
+    });
+  const hasImage = (messages: unknown) => JSON.stringify(messages).includes('"type":"image"');
+
+  it("retries without images when the provider rejects image input, and says why", async () => {
+    const ctx = imageTurn();
+    vi.mocked(generate)
+      .mockImplementationOnce(async (_model, messages) => {
+        expect(hasImage(messages)).toBe(true);
+        throw new Error("AI_APICallError: Invalid image or video input");
+      })
+      .mockImplementationOnce(async (_model, messages) => {
+        expect(hasImage(messages)).toBe(false);
+        expect(JSON.stringify(messages)).toContain("cannot read images");
+        return { text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}', toolCalls: [], toolResults: [] } as any;
+      });
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(ctx.emitted.some((event) => event.type === "agent.turn.failed")).toBe(false);
+  });
+
+  it("leaves images out up front for a model declared without image input", async () => {
+    const ctx = imageTurn({ modelCapabilities: { imageInput: false } });
+    vi.mocked(generate).mockImplementationOnce(async (_model, messages) => {
+      expect(hasImage(messages)).toBe(false);
+      return { text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}', toolCalls: [], toolResults: [] } as any;
+    });
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("still fails on unrelated provider errors", async () => {
+    const ctx = imageTurn();
+    vi.mocked(generate).mockRejectedValueOnce(new Error("AI_APICallError: rate limited"));
+    await expect(ctx.run()).rejects.toThrow("rate limited");
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("CLASSIC turn completion contract", () => {
-  it("accepts a terminal tool call and posts only its user-facing message", async () => {
+  it("passes the agent's OpenAI-compatible reasoning effort to generation", async () => {
+    const ctx = setup({
+      agentOverrides: { openaiCompatibleReasoningEffort: "low" },
+    });
+    vi.mocked(generate).mockImplementationOnce(async (_model, _messages, options) => {
+      expect(options?.openaiCompatibleReasoningEffort).toBe("low");
+      return {
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
+        toolCalls: [],
+        toolResults: [],
+      };
+    });
+
+    await ctx.run();
+  });
+
+  it("accepts terminal JSON without exposing a completion tool", async () => {
     const ctx = setup();
     vi.mocked(generate).mockImplementationOnce(async (_model, _messages, options) => {
-      expect(options?.tools?.turn_finish).toBeDefined();
-      expect(options?.tools?.turn_finish.execute).toBeUndefined();
+      expect(options?.tools?.turn_finish).toBeUndefined();
       return {
-        text: "",
-        toolCalls: [
-          {
-            toolName: "turn_finish",
-            input: { status: "DONE", message: "The report is complete." },
-          },
-        ],
+        text: JSON.stringify({
+          turnStatus: "WORK_FULLY_COMPLETE",
+          type: "message.created",
+          payload: { text: "The report is complete." },
+        }),
+        toolCalls: [],
         toolResults: [],
-        finishReason: "tool-calls",
+        finishReason: "stop",
       };
     });
 
@@ -463,30 +533,29 @@ describe("CLASSIC turn completion contract", () => {
     ).toEqual(["The report is complete."]);
     expect(
       ctx.emitted.find((event) => event.type === "agent.turn.completed")?.payload,
-    ).toMatchObject({ turnStatus: "DONE" });
+    ).toMatchObject({ turnStatus: "WORK_FULLY_COMPLETE" });
   });
 
-  it("corrects an invalid terminal tool call before closing", async () => {
+  it("corrects an invalid terminal JSON response before closing", async () => {
     const ctx = setup();
     vi.mocked(generate)
       .mockResolvedValueOnce({
-        text: "",
-        toolCalls: [{ toolName: "turn_finish", input: { status: "DONE" } }],
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE"}',
+        toolCalls: [],
         toolResults: [],
-        finishReason: "tool-calls",
+        finishReason: "stop",
       })
       .mockImplementationOnce(async (_model, messages) => {
-        expect(JSON.stringify(messages)).toContain("turn_finish call was invalid");
+        expect(JSON.stringify(messages)).toContain("omitted its user-facing message or event");
         return {
-          text: "",
-          toolCalls: [
-            {
-              toolName: "turn_finish",
-              input: { status: "DONE", message: "Finished after correction." },
-            },
-          ],
+          text: JSON.stringify({
+            turnStatus: "WORK_FULLY_COMPLETE",
+            type: "message.created",
+            payload: { text: "Finished after correction." },
+          }),
+          toolCalls: [],
           toolResults: [],
-          finishReason: "tool-calls",
+          finishReason: "stop",
         };
       });
 
@@ -513,7 +582,7 @@ describe("CLASSIC turn completion contract", () => {
         expect(JSON.stringify(messages)).toContain("requested CONTINUE");
         expect(JSON.stringify(messages)).toContain("I will continue now.");
         return {
-          text: "The report is complete.\nORGOPS_TURN_STATUS: DONE",
+          text: "The report is complete.\nORGOPS_TURN_STATUS: WORK_FULLY_COMPLETE",
           toolCalls: [],
           toolResults: [],
           finishReason: "stop",
@@ -557,19 +626,14 @@ describe("CLASSIC turn completion contract", () => {
     const before = Date.now();
     const ctx = setup();
     vi.mocked(generate).mockResolvedValueOnce({
-      text: "",
-      toolCalls: [
-        {
-          toolName: "turn_finish",
-          input: {
-            status: "RETRY_LATER",
-            message: "Sheets is rate-limited; I will retry shortly.",
-            retryAfterSeconds: 30,
-          },
-        },
-      ],
+      text: JSON.stringify({
+        turnStatus: "RETRY_LATER",
+        message: "Sheets is rate-limited; I will retry shortly.",
+        retryAfterSeconds: 30,
+      }),
+      toolCalls: [],
       toolResults: [],
-      finishReason: "tool-calls",
+      finishReason: "stop",
     });
 
     await ctx.run();
@@ -607,32 +671,26 @@ describe("CLASSIC turn completion contract", () => {
     const ctx = setup({ pendingEventBatches: [[lateEvent], []] });
     vi.mocked(generate)
       .mockResolvedValueOnce({
-        text: "",
-        toolCalls: [
-          {
-            toolName: "turn_finish",
-            input: {
-              status: "RETRY_LATER",
-              message: "Sheets is rate-limited; I will retry shortly.",
-              retryAfterSeconds: 30,
-            },
-          },
-        ],
+        text: JSON.stringify({
+          turnStatus: "RETRY_LATER",
+          message: "Sheets is rate-limited; I will retry shortly.",
+          retryAfterSeconds: 30,
+        }),
+        toolCalls: [],
         toolResults: [],
-        finishReason: "tool-calls",
+        finishReason: "stop",
       })
       .mockImplementationOnce(async (_model, messages) => {
         expect(JSON.stringify(messages)).toContain("Use the cached export instead.");
         return {
-          text: "",
-          toolCalls: [
-            {
-              toolName: "turn_finish",
-              input: { status: "DONE", message: "Used the cached export." },
-            },
-          ],
+          text: JSON.stringify({
+            turnStatus: "WORK_FULLY_COMPLETE",
+            type: "message.created",
+            payload: { text: "Used the cached export." },
+          }),
+          toolCalls: [],
           toolResults: [],
-          finishReason: "tool-calls",
+          finishReason: "stop",
         };
       });
 
@@ -676,15 +734,10 @@ describe("CLASSIC turn completion contract", () => {
     };
     const ctx = setup({ events: [scheduled, newerHuman] });
     vi.mocked(generate).mockResolvedValueOnce({
-      text: "",
-      toolCalls: [
-        {
-          toolName: "turn_finish",
-          input: { status: "RETRY_LATER", retryAfterSeconds: 30 },
-        },
-      ],
+      text: '{"turnStatus":"RETRY_LATER","retryAfterSeconds":30}',
+      toolCalls: [],
       toolResults: [],
-      finishReason: "tool-calls",
+      finishReason: "stop",
     });
 
     await ctx.run();
@@ -711,15 +764,10 @@ describe("CLASSIC turn completion contract", () => {
       },
     });
     vi.mocked(generate).mockResolvedValueOnce({
-      text: "",
-      toolCalls: [
-        {
-          toolName: "turn_finish",
-          input: { status: "RETRY_LATER", retryAfterSeconds: 30 },
-        },
-      ],
+      text: '{"turnStatus":"RETRY_LATER","retryAfterSeconds":30}',
+      toolCalls: [],
       toolResults: [],
-      finishReason: "tool-calls",
+      finishReason: "stop",
     });
 
     await ctx.run();
@@ -765,6 +813,24 @@ describe("human tool-only final summaries", () => {
     expect(replies).toHaveLength(1);
     expect(replies[0].payload?.text).toContain("may be incomplete");
   });
+  it.each([
+    '<tool_call>shell_run<tool_call>shell_run(cmd="ls /workspace")</arg_value></tool_call>',
+    'Checking now. <tool_call>shell_run</tool_call>',
+    '<TOOL_CALL name="shell_run">ls</TOOL_CALL>',
+    '<function_calls><invoke name="shell_run"><parameter name="cmd">ls</parameter></invoke></function_calls>',
+    '<|tool_call|>shell_run',
+  ])("does not publish serialized tool markup: %s", async text => {
+    const ctx = setup();
+    vi.mocked(generate).mockResolvedValueOnce(exhausted).mockResolvedValueOnce({text});
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(generate).mock.calls[1][2]?.tools).toBeUndefined();
+    const replies = ctx.emitted.filter(event => event.type === "message.created");
+    expect(replies).toHaveLength(1);
+    expect(replies[0].payload?.text).toContain("may be incomplete");
+    expect(replies[0].payload?.text).not.toContain("shell_run");
+  });
+
   it("bounds a hanging summary and posts one notice", async () => {
     vi.useFakeTimers();
     try {
@@ -794,5 +860,34 @@ describe("human tool-only final summaries", () => {
     await ctx.run();
     expect(generate).toHaveBeenCalledTimes(1);
     expect(ctx.emitted.filter(event=>event.type === "message.created")).toHaveLength(0);
+  });
+});
+
+describe("CLASSIC tool loop that runs out of steps", () => {
+  it("writes the reply from the tool results with room for a thinking model", async () => {
+    const ctx = setup();
+    vi.mocked(generate)
+      .mockResolvedValueOnce({
+        text: "",
+        toolCalls: [{ toolName: "shell_run" }],
+        toolResults: [{ toolName: "shell_run" }],
+        finishReason: "tool-calls",
+        responseMessages: [{ role: "assistant", content: "core members: Ana, Bo" }],
+      } as any)
+      .mockImplementationOnce(async (_model, messages, options) => {
+        expect(JSON.stringify(messages)).toContain("core members: Ana, Bo");
+        // System messages are hoisted above the transcript, where models ignore them and keep
+        // calling tools; the closing instruction must be the last conversation message.
+        expect(messages.at(-1)).toMatchObject({ role: "user" });
+        expect(String(messages.at(-1)?.content)).toContain("The tool phase has ended");
+        expect(options?.tools).toBeUndefined();
+        expect(options?.maxTokens).toBe(4_000);
+        expect(options?.abortSignal).toBeInstanceOf(AbortSignal);
+        return { text: "| Core member |\n| Ana |\n| Bo |", toolCalls: [], toolResults: [], finishReason: "stop" } as any;
+      });
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(2);
+    const replies = ctx.emitted.filter((event) => event.type === "message.created");
+    expect(replies.map((event) => event.payload?.text)).toEqual(["| Core member |\n| Ana |\n| Bo |"]);
   });
 });

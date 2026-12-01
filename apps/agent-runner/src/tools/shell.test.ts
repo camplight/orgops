@@ -53,6 +53,30 @@ describe("shell tool", () => {
     expect(result.stdout.trim()).toBe("__missing__");
   });
 
+  it("shell_run exposes the turn's channel as ORGOPS_CHANNEL_ID", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
+    createdDirs.push(workspace);
+    const ctx = createTestContext(workspace, {});
+    const result = (await execute(ctx, "shell_run", {
+      cmd: 'node -e "process.stdout.write(process.env.ORGOPS_CHANNEL_ID || \\"__missing__\\")"',
+      cwd: workspace,
+    })) as { stdout: string; exitCode: number };
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("chan-1");
+  });
+
+  it("shell_run without a channel sets no ORGOPS_CHANNEL_ID", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
+    createdDirs.push(workspace);
+    const ctx = { ...createTestContext(workspace, {}), channelId: undefined };
+    const result = (await execute(ctx, "shell_run", {
+      cmd: 'node -e "process.stdout.write(process.env.ORGOPS_CHANNEL_ID || \\"__missing__\\")"',
+      cwd: workspace,
+    })) as { stdout: string; exitCode: number };
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.trim()).toBe("__missing__");
+  });
+
   it("passes provider keys from injected env", async () => {
     process.env.OPENAI_API_KEY = "host-key";
     const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
@@ -64,6 +88,35 @@ describe("shell tool", () => {
     })) as { stdout: string; stderr: string; exitCode: number };
     expect(result.exitCode).toBe(0);
     expect(result.stdout.trim()).toBe("agent-key");
+  });
+
+  it("records shell_run process events as delivered so they never wake the agent again", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
+    createdDirs.push(workspace);
+    const ctx = createTestContext(workspace, {});
+    const emitted: Array<{ type: string; status?: string }> = [];
+    const posted: Array<{ path: string; status?: string }> = [];
+    ctx.emitEvent = async (event) => {
+      emitted.push(event as { type: string; status?: string });
+    };
+    ctx.apiFetch = async (path, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      posted.push({ path, status: body.status });
+      return new Response("{}", { status: 200 });
+    };
+    await execute(ctx, "shell_run", { cmd: 'node -e "console.log(1)"', cwd: workspace });
+    // The tool result already carries the output, so a restarted runner must not treat these
+    // lifecycle events as new work.
+    expect(emitted.find((event) => event.type === "process.started")?.status).toBe("DELIVERED");
+    expect(posted.find((call) => call.path.endsWith("/output"))?.status).toBe("DELIVERED");
+    expect(posted.find((call) => call.path.endsWith("/exit"))?.status).toBe("DELIVERED");
+
+    emitted.length = 0;
+    posted.length = 0;
+    await execute(ctx, "shell_start", { cmd: 'node -e "console.log(1)"', cwd: workspace });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(emitted.find((event) => event.type === "process.started")?.status).toBeUndefined();
+    expect(posted.find((call) => call.path.endsWith("/exit"))?.status).toBeUndefined();
   });
 
   it("captures a fast command that exits while process registration is pending", async () => {
