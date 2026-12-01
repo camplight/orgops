@@ -395,6 +395,22 @@ const coreEventShapes: EventShapeDefinition[] = [
     }),
   },
   {
+    type: "agent.lifecycle.restarted",
+    description:
+      "Bootstrap event sent when the agent runner restarts while an agent was already running.",
+    source: "core",
+    eventSchema: z.object({
+      channelId: z.string().min(1),
+      payload: z
+        .object({
+          targetAgentName: z.string().min(1),
+          text: z.string().min(1),
+          startedAt: z.number().int(),
+        })
+        .passthrough(),
+    }),
+  },
+  {
     type: "agent.context.compacted",
     description:
       "Per-agent channel context boundary retaining a private whole-channel summary while leaving older events discoverable.",

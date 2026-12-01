@@ -12,6 +12,7 @@ const MAX_EVENTS_PER_PROMPT = 120;
 const MAX_CROSS_CHANNEL_INPUTS = 80;
 const DEFAULT_MEMORY_SUMMARY_MAX_CHARS = 24_000;
 const DEFAULT_MEMORY_PROMPT_SUMMARY_MAX_CHARS = 16_000;
+const DEFAULT_MEMORY_SUMMARY_MAX_TOKENS = 4_096;
 
 function normalizeTimestamp(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : 0;
@@ -239,6 +240,13 @@ async function upsertCrossMemoryRecord(
   return payload.record;
 }
 
+function resolveMemorySummaryMaxTokens(): number {
+  const parsed = Number(process.env.ORGOPS_MEMORY_SUMMARY_MAX_TOKENS);
+  return Number.isSafeInteger(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_MEMORY_SUMMARY_MAX_TOKENS;
+}
+
 async function summarizeText(
   agent: Agent,
   env: Record<string, string>,
@@ -256,6 +264,7 @@ async function summarizeText(
     ],
     {
       temperature: 0.2,
+      maxTokens: resolveMemorySummaryMaxTokens(),
       openaiCompatibleReasoningEffort:
         agent.openaiCompatibleReasoningEffort ?? undefined,
       env,
@@ -305,6 +314,28 @@ function contiguousDeliverablePrefix(events: Event[], now: number): Event[] {
   return prefix;
 }
 
+type RecentWindowCacheEntry = {
+  version: number;
+  updatedAt: number;
+  lastProcessedAt: number;
+  lastProcessedEventId?: string;
+  boundaryEventId?: string;
+  signature: string;
+};
+
+const recentWindowCache = new Map<string, RecentWindowCacheEntry>();
+
+function buildRecentWindowSignature(events: Event[]): string {
+  const hash = createHash("sha256");
+  for (const event of events) {
+    hash.update(event.id);
+    hash.update(":");
+    hash.update(String(normalizeTimestamp(event.createdAt)));
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
 export async function refreshChannelRecentMemory(input: {
   agent: Agent;
   channelId: string;
@@ -314,6 +345,7 @@ export async function refreshChannelRecentMemory(input: {
   if (!(await channelIsOpenForMaintenance(input.apiFetch, input.channelId))) return null;
   const now = Date.now();
   const windowStartAt = now - RECENT_MEMORY_WINDOW_MS;
+  const cacheKey = `${input.agent.name}::${input.channelId}`;
   const [storedExisting, boundary] = await Promise.all([
     getChannelMemoryRecord(
       input.apiFetch,
@@ -338,6 +370,14 @@ export async function refreshChannelRecentMemory(input: {
     isMeaningfulEvent,
   );
   if (meaningfulEvents.length === 0) {
+    recentWindowCache.delete(cacheKey);
+    if (
+      existing &&
+      !trimText(existing.summaryText) &&
+      normalizeTimestamp(existing.lastProcessedAt) === 0
+    ) {
+      return existing;
+    }
     const currentBoundary = await getLatestContextBoundary(
       input.apiFetch,
       input.agent.name,
@@ -360,6 +400,21 @@ export async function refreshChannelRecentMemory(input: {
       expectedVersion: existing?.version ?? null,
     });
     return emptyRecord;
+  }
+  const windowSignature = buildRecentWindowSignature(meaningfulEvents);
+  const cached = recentWindowCache.get(cacheKey);
+  if (
+    existing &&
+    trimText(existing.summaryText) &&
+    cached &&
+    cached.signature === windowSignature &&
+    cached.version === existing.version &&
+    cached.updatedAt === existing.updatedAt &&
+    cached.lastProcessedAt === normalizeTimestamp(existing.lastProcessedAt) &&
+    (cached.lastProcessedEventId ?? "") === (existing.lastProcessedEventId ?? "") &&
+    (cached.boundaryEventId ?? "") === (boundary?.eventId ?? "")
+  ) {
+    return existing;
   }
   let summaryText = "";
   let processedEvents: Event[] = [];
@@ -402,22 +457,40 @@ export async function refreshChannelRecentMemory(input: {
       input.channelId,
     );
   }
-  return await upsertOrKeepNewer(
+  const processedAt = maxEventTimestamp(processedEvents);
+  const processedEventId = getLastEventId(processedEvents);
+  const saved = await upsertOrKeepNewer(
     () =>
       upsertChannelMemoryRecord(input.apiFetch, "recent", {
         agentName: input.agent.name,
         channelId: input.channelId,
         summaryText,
         windowStartAt,
-        lastProcessedAt: maxEventTimestamp(processedEvents),
-        ...(getLastEventId(processedEvents)
-          ? { lastProcessedEventId: getLastEventId(processedEvents) }
+        lastProcessedAt: processedAt,
+        ...(processedEventId
+          ? { lastProcessedEventId: processedEventId }
           : {}),
         expectedVersion: existing?.version ?? null,
       }),
     () =>
       getChannelMemoryRecord(input.apiFetch, "recent", input.agent.name, input.channelId),
   );
+  if (
+    saved &&
+    trimText(saved.summaryText) &&
+    normalizeTimestamp(saved.lastProcessedAt) === processedAt &&
+    (saved.lastProcessedEventId ?? "") === (processedEventId ?? "")
+  ) {
+    recentWindowCache.set(cacheKey, {
+      version: saved.version,
+      updatedAt: saved.updatedAt,
+      lastProcessedAt: normalizeTimestamp(saved.lastProcessedAt),
+      lastProcessedEventId: saved.lastProcessedEventId,
+      boundaryEventId: boundary?.eventId,
+      signature: windowSignature,
+    });
+  }
+  return saved;
 }
 
 function chunkEvents<T>(items: T[], chunkSize: number): T[][] {

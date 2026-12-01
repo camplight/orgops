@@ -285,6 +285,7 @@ async function pollAgent(
   }
   await ensureWorkspace(agent);
   const now = Date.now();
+  const wasAlreadyRunning = agent.runtimeState === "RUNNING";
   const shouldRebootstrap = agent.runtimeState === "STARTING";
   if (shouldRebootstrap) {
     state.bootstrappedAgents.delete(agent.name);
@@ -326,7 +327,7 @@ async function pollAgent(
           agent,
         );
       } else {
-        await api.emitStartupEvent(agent);
+        await api.emitStartupEvent(agent, { restarted: wasAlreadyRunning });
       }
       state.bootstrappedAgents.add(agent.name);
       state.bootstrappedAgentKeys.set(agent.name, bootstrapKey);

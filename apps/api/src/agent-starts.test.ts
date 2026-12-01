@@ -30,6 +30,11 @@ describe('durable agent restart boundary',()=>{
    post('wrapper.lifecycle.started','system:runner:wrapper',700,{targetAgentName:'Pip'});
    expect((await get('/api/agents/Pip')).lastStartedAt).toBe(700);
    expect((await get('/api/agents'))[0].lastStartedAt).toBe(700);
+   post('agent.lifecycle.restarted','human:owner',900,{targetAgentName:'Pip'});
+   expect((await get('/api/agents/Pip')).lastStartedAt).toBe(700);
+   post('agent.lifecycle.restarted','system:runner',800,{targetAgentName:'Pip'});
+   expect((await get('/api/agents/Pip')).lastStartedAt).toBe(800);
+   expect((await get('/api/agents'))[0].lastStartedAt).toBe(800);
   }finally{db.close();}
  });
  it('ignores malformed/oversized lifecycle data and never returns hidden agent metadata',async()=>{
