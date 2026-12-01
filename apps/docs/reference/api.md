@@ -21,7 +21,7 @@ Login is rate-limited and auth request bodies are capped at 4 KB.
 | Health | `GET /health` (no auth) |
 | Auth | `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `PATCH /api/auth/profile` |
 | Humans | `GET /api/humans`, `POST /api/humans/invite`, `POST /api/humans/:id/reset-temp-password` |
-| Agents | `GET/POST /api/agents`, `GET/PATCH /api/agents/:name`, `POST /api/agents/:name/{start,stop,restart,reload-skills,cleanup-workspace}`, `POST /api/agents/:name/{copy,move}`, workspace browsing and publications |
+| Agents | `GET/POST /api/agents`, `GET/PATCH /api/agents/:name`, `POST /api/agents/:name/{start,stop,restart,reload-skills,cleanup-workspace}`, `POST /api/agents/:name/turns/cancel` (Stop a running turn), `POST /api/agents/:name/{copy,move}`, workspace browsing and publications |
 | Channels | `GET/POST/PATCH/DELETE /api/channels…`, subscribe/unsubscribe, shares, share links, direct channels |
 | Events | `POST /api/events`, `GET /api/events`, `GET/PATCH/DELETE /api/events/:id`, `POST /api/events/:id/{ack,fail,reveal-sensitive}`, `GET /api/event-types` |
 | Memory | `/api/memory/channel/{recent,full}`, `/api/memory/cross/{recent,full}`, `POST /api/agents/:name/context/{compact,clear}` |
