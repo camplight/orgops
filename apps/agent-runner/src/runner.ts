@@ -69,6 +69,14 @@ function readPositiveIntEnv(value: string | undefined, fallback: number): number
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
 
+function readOptionalPositiveSafeIntEnv(
+  value: string | undefined,
+  fallback: number,
+): number {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 const LLM_CALL_TIMEOUT_MS = readPositiveIntEnv(
   process.env.ORGOPS_LLM_CALL_TIMEOUT_MS,
   DEFAULT_LLM_CALL_TIMEOUT_MS,
@@ -184,6 +192,10 @@ const maintenanceLoop = createMaintenanceLoop({
   channelFullMemoryIntervalMs: CHANNEL_FULL_MEMORY_INTERVAL_MS,
   crossRecentMemoryIntervalMs: CROSS_RECENT_MEMORY_INTERVAL_MS,
   crossFullMemoryIntervalMs: CROSS_FULL_MEMORY_INTERVAL_MS,
+  maxConcurrentPasses: readOptionalPositiveSafeIntEnv(
+    process.env.ORGOPS_RUNNER_MAX_CONCURRENT_MAINTENANCE,
+    1,
+  ),
 });
 const realtimeVoice = createRealtimeVoiceManager({
   api: {
@@ -201,6 +213,10 @@ const workspacePublicationSync = createWorkspacePublicationSync({
 });
 
 const channelLoopManager = createChannelLoopManager({
+  maxConcurrentBatches: readOptionalPositiveSafeIntEnv(
+    process.env.ORGOPS_RUNNER_MAX_CONCURRENT_TURNS,
+    Infinity,
+  ),
   processBatch: async (agent, channelId, channelEvents) => {
     const key = agentChannelKey(agent.name, channelId);
     const startedAt = Date.now();
@@ -285,6 +301,7 @@ async function pollAgent(
   }
   await ensureWorkspace(agent);
   const now = Date.now();
+  const wasAlreadyRunning = agent.runtimeState === "RUNNING";
   const shouldRebootstrap = agent.runtimeState === "STARTING";
   if (shouldRebootstrap) {
     state.bootstrappedAgents.delete(agent.name);
@@ -326,7 +343,7 @@ async function pollAgent(
           agent,
         );
       } else {
-        await api.emitStartupEvent(agent);
+        await api.emitStartupEvent(agent, { restarted: wasAlreadyRunning });
       }
       state.bootstrappedAgents.add(agent.name);
       state.bootstrappedAgentKeys.set(agent.name, bootstrapKey);

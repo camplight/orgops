@@ -9,8 +9,8 @@ export function latestAgentStarts(orm:OrgOpsDrizzleDb,names:string[]):Map<string
  const target=sql<string>`json_extract(CASE WHEN octet_length(${schema.events.payload_json}) <= 65536 THEN CASE WHEN json_valid(${schema.events.payload_json}) THEN ${schema.events.payload_json} ELSE '{}' END ELSE '{}' END, '$.targetAgentName')`;
  const rows=orm.select({agent:target,at:sql<number>`max(${schema.events.created_at})`})
   .from(schema.events).where(and(
-   sql`${schema.events.type} IN ('agent.lifecycle.started', 'wrapper.lifecycle.started')`,
-   or(and(eq(schema.events.type,'agent.lifecycle.started'),eq(schema.events.source,'system:runner')),
+   sql`${schema.events.type} IN ('agent.lifecycle.started', 'agent.lifecycle.restarted', 'wrapper.lifecycle.started')`,
+   or(and(inArray(schema.events.type,['agent.lifecycle.started','agent.lifecycle.restarted']),eq(schema.events.source,'system:runner')),
       and(eq(schema.events.type,'wrapper.lifecycle.started'),eq(schema.events.source,'system:runner:wrapper'))),
    inArray(target,names),
   )).groupBy(target).all();

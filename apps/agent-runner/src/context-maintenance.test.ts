@@ -414,4 +414,56 @@ describe("context-boundary memory maintenance", () => {
       summaryText: "boundary summary",
     });
   });
+
+  it("bounds memory summarization maxTokens by default and via ORGOPS_MEMORY_SUMMARY_MAX_TOKENS", async () => {
+    const now = Date.now();
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/memory/channel/recent?")) return Response.json({ record: null });
+      if (path.startsWith("/api/channels/")) return Response.json({ id: "channel" });
+      if (path.includes("type=agent.context.")) return Response.json([]);
+      if (path.startsWith("/api/events?")) {
+        return Response.json([
+          {
+            id: "msg-1",
+            type: "message.created",
+            source: "human:admin",
+            channelId: "channel",
+            payload: { text: "hello" },
+            createdAt: now,
+          },
+        ]);
+      }
+      if (path === "/api/memory/channel/recent" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return Response.json({ record: { ...body, version: 1, createdAt: now, updatedAt: now } });
+      }
+      if (path === "/api/billing/llm-usage" && init?.method === "POST") {
+        return Response.json({ ok: true });
+      }
+      throw new Error(`Unexpected API call ${init?.method ?? "GET"} ${path}`);
+    });
+    generateMock.mockResolvedValue({ text: "concise summary" });
+
+    delete process.env.ORGOPS_MEMORY_SUMMARY_MAX_TOKENS;
+    await refreshChannelRecentMemory({
+      agent,
+      channelId: "channel",
+      apiFetch,
+      getEnv: async () => ({}),
+    });
+    expect(generateMock.mock.calls[0]?.[2]).toMatchObject({ maxTokens: 4096 });
+
+    vi.stubEnv("ORGOPS_MEMORY_SUMMARY_MAX_TOKENS", "2048");
+    try {
+      await refreshChannelRecentMemory({
+        agent,
+        channelId: "channel",
+        apiFetch,
+        getEnv: async () => ({}),
+      });
+      expect(generateMock.mock.calls[1]?.[2]).toMatchObject({ maxTokens: 2048 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

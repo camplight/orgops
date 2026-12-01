@@ -19,6 +19,7 @@ type Dependencies = {
   channelFullMemoryIntervalMs: number;
   crossRecentMemoryIntervalMs: number;
   crossFullMemoryIntervalMs: number;
+  maxConcurrentPasses?: number;
 };
 
 function shouldRunMemoryMaintenance(agent: Agent): boolean {
@@ -30,7 +31,32 @@ function lifecycleChannelName(agentName: string): string {
   return `agent.lifecycle.${agentName}`;
 }
 
+function isLifecycleChannel(channel: ChannelRecord): boolean {
+  return String(channel.name ?? "").startsWith("agent.lifecycle.");
+}
+
 export function createMaintenanceLoop(deps: Dependencies) {
+  const maxConcurrentPasses = deps.maxConcurrentPasses ?? 1;
+  if (
+    maxConcurrentPasses !== Infinity &&
+    (!Number.isInteger(maxConcurrentPasses) || maxConcurrentPasses < 1)
+  ) {
+    throw new Error("maxConcurrentPasses must be a positive integer");
+  }
+  let activePasses = 0;
+  const waiting: Array<() => void> = [];
+  const acquire = async () => {
+    if (activePasses >= maxConcurrentPasses) {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    } else {
+      activePasses += 1;
+    }
+  };
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else activePasses -= 1;
+  };
   const maintenanceInFlight = new Map<string, Promise<void>>();
   const channelRecentLastRunAtByChannel = new Map<string, number>();
   const channelFullLastRunAtByChannel = new Map<string, number>();
@@ -59,7 +85,10 @@ export function createMaintenanceLoop(deps: Dependencies) {
         !channel.archivedAt &&
         isAgentSubscribed(channel, agent.name),
     );
-    const subscribedChannelIds = subscribedChannels
+    const summarizableChannels = subscribedChannels.filter(
+      (channel) => !isLifecycleChannel(channel),
+    );
+    const subscribedChannelIds = summarizableChannels
       .map((channel) => channel.id)
       .filter((channelId): channelId is string => Boolean(channelId));
     let crossMemoryEnv: Record<string, string> | null = null;
@@ -77,7 +106,7 @@ export function createMaintenanceLoop(deps: Dependencies) {
     const now = Date.now();
     let updatedAnyChannelRecent = false;
     let updatedAnyChannelFull = false;
-    for (const channel of subscribedChannels) {
+    for (const channel of summarizableChannels) {
       if (!channel.id) continue;
       const channelKey = `${agent.name}::${channel.id}`;
       const channelRecentLastRun =
@@ -171,7 +200,14 @@ export function createMaintenanceLoop(deps: Dependencies) {
 
   function schedule(agent: Agent) {
     if (maintenanceInFlight.has(agent.name)) return;
-    const task = runAgentMaintenancePass(agent)
+    const task = (async () => {
+      await acquire();
+      try {
+        await runAgentMaintenancePass(agent);
+      } finally {
+        release();
+      }
+    })()
       .catch((error) => {
         console.warn(`runner maintenance pass failed for ${agent.name}`, error);
       })

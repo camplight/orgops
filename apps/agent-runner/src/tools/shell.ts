@@ -228,19 +228,26 @@ function spawnTrackedProcess(
     const entry = processes.get(processId);
     if (!entry) return;
     entry.seq += 1;
-    await ctx.apiFetch(`/api/processes/${processId}/output`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: randomUUID(),
-        seq: entry.seq,
-        stream,
-        text: chunk.toString("utf-8"),
-        ts: Date.now(),
-        source: PROCESS_EVENT_SOURCE,
-        ...deliveredStatus,
-      }),
-    });
+    try {
+      await ctx.apiFetch(`/api/processes/${processId}/output`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: randomUUID(),
+          seq: entry.seq,
+          stream,
+          text: chunk.toString("utf-8"),
+          ts: Date.now(),
+          source: PROCESS_EVENT_SOURCE,
+          ...deliveredStatus,
+        }),
+      });
+    } catch (error) {
+      console.warn(
+        `runner.shell.output_report_failed process=${processId} stream=${stream}`,
+        error,
+      );
+    }
   };
 
   child.stdout?.on("data", (chunk) => void handleChunk("STDOUT", chunk));
@@ -260,6 +267,8 @@ function spawnTrackedProcess(
           ...deliveredStatus,
         }),
       });
+    } catch (error) {
+      console.warn(`runner.shell.exit_report_failed process=${processId}`, error);
     } finally {
       processes.delete(processId);
       finalize();

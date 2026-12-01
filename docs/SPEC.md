@@ -919,7 +919,7 @@ Runner loop:
 4. For each `desired_state=RUNNING` agent:
    - ensure workspace exists
    - heartbeat runtime state to API
-   - emit one-time lifecycle bootstrap event (`agent.lifecycle.started`) for native modes, or run wrapped lifecycle setup for `WRAPPED`
+   - emit one-time lifecycle bootstrap event (`agent.lifecycle.started` when transitioning from `STOPPED`/`STARTING`, or `agent.lifecycle.restarted` when the runner restarts while the agent was already `RUNNING`) for native modes, or run wrapped lifecycle setup for `WRAPPED`
    - if the API marks the agent `runtime_state=STARTING`, clear the runner bootstrap marker and re-run startup/setup; wrapped runtimes are stopped first so refreshed secret env is injected into new sidecars/setup
 5. Pull due pending events with per-agent receipt semantics. Polling does not
    mutate the receipt, so a runner crash before acknowledgement leaves the event
@@ -1224,13 +1224,14 @@ answer in voice when the human's message carries `payload.voice`.
 ## Durable agent restart boundaries
 
 Agent list/detail responses include nullable `lastStartedAt`, the engine event
-`createdAt` of the latest trusted `agent.lifecycle.started` (`system:runner`) or
+`createdAt` of the latest trusted `agent.lifecycle.started` /
+`agent.lifecycle.restarted` (`system:runner`) or
 `wrapper.lifecycle.started` (`system:runner:wrapper`) record targeting that agent.
 Legacy agents with no readable valid record return null. This is derived from
 durable engine history, never heartbeats, settings updates or caller timestamps.
 The 64 KiB metadata guard ignores malformed/oversized lifecycle payloads; only
-agent names and timestamp aggregates enter JS. Migration 049 adds a partial
-lifecycle index so lookups do not scan accumulated tool output.
+agent names and timestamp aggregates enter JS. Migrations 049 and 057 maintain a
+partial lifecycle index so lookups do not scan accumulated tool output.
 
 Consumers can classify an unclosed turn before this boundary as interrupted,
 with an unknown outcome, while retaining explicit completion/failure evidence.
@@ -1276,3 +1277,28 @@ must configure their own compatible policy at their deployment boundary; see
 `docs/DEPLOYMENT_SECURITY.md`. An API middleware cannot fix a host nginx rule that
 routes `/health` to the SPA, and shipping a controller source file does not install
 it on a host.
+
+### Runner restart resilience and request budgets
+
+- `agent.lifecycle.restarted` distinguishes a runner restart (when an agent was
+  already `runtime_state=RUNNING`) from an initial/explicit agent start
+  (`agent.lifecycle.started`), allowing agents with long-running host processes
+  to recover them while letting idle agents emit `noop`.
+- `tools/shell.ts` catches API transport errors when reporting process output
+  chunks and exit status so transient `/api/processes/*` failures never crash
+  the runner with an unhandled promise rejection.
+- Background memory maintenance skips `agent.lifecycle.*` channels, serializes
+  passes across agents by default (`ORGOPS_RUNNER_MAX_CONCURRENT_MAINTENANCE`,
+  default `1`), and caps summarization output tokens via
+  `ORGOPS_MEMORY_SUMMARY_MAX_TOKENS` (default `4096`).
+- `ORGOPS_RUNNER_MAX_CONCURRENT_TURNS` optionally limits concurrent channel turn
+  batches across agents on one runner with FIFO admission (unset/invalid values
+  preserve unlimited concurrency). Waiting channels stay marked busy and slots
+  are released on success and failure. Detached shell processes and external
+  harness subagents are not covered; queues remain in memory.
+- `ORGOPS_LLM_MAX_OUTPUT_TOKENS` is an optional positive-integer ceiling for
+  text requests through `@orgops/llm` (read from the resolved provider env). It
+  supplies missing `maxOutputTokens` and clamps larger explicit limits while
+  preserving smaller ones. Unset/invalid values preserve existing behavior. It
+  does not cap prompt tokens, realtime sessions, external harness calls, or
+  total spend.

@@ -12,6 +12,7 @@ const MAX_EVENTS_PER_PROMPT = 120;
 const MAX_CROSS_CHANNEL_INPUTS = 80;
 const DEFAULT_MEMORY_SUMMARY_MAX_CHARS = 24_000;
 const DEFAULT_MEMORY_PROMPT_SUMMARY_MAX_CHARS = 16_000;
+const DEFAULT_MEMORY_SUMMARY_MAX_TOKENS = 4_096;
 
 function normalizeTimestamp(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : 0;
@@ -239,6 +240,13 @@ async function upsertCrossMemoryRecord(
   return payload.record;
 }
 
+function resolveMemorySummaryMaxTokens(): number {
+  const parsed = Number(process.env.ORGOPS_MEMORY_SUMMARY_MAX_TOKENS);
+  return Number.isSafeInteger(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_MEMORY_SUMMARY_MAX_TOKENS;
+}
+
 async function summarizeText(
   agent: Agent,
   env: Record<string, string>,
@@ -256,6 +264,7 @@ async function summarizeText(
     ],
     {
       temperature: 0.2,
+      maxTokens: resolveMemorySummaryMaxTokens(),
       openaiCompatibleReasoningEffort:
         agent.openaiCompatibleReasoningEffort ?? undefined,
       env,

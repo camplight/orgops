@@ -80,3 +80,57 @@ describe("runner receipt api", () => {
     );
   });
 });
+
+describe("runner startup lifecycle events", () => {
+  it("emits agent.lifecycle.started on initial start and agent.lifecycle.restarted on runner restart", async () => {
+    const postedEvents: Array<{ type: string; source: string; payload: { text: string; targetAgentName: string } }> = [];
+    globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/api/channels")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "lifecycle-chan",
+              name: "agent.lifecycle.worker",
+              participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (target.endsWith("/api/events") && init?.method === "POST") {
+        postedEvents.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ id: "evt-1" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const api = createSubject();
+    const agent = {
+      name: "worker",
+      workspacePath: "/tmp/worker",
+      modelId: "stub:model",
+      desiredState: "RUNNING" as const,
+      runtimeState: "RUNNING" as const,
+    };
+
+    await api.emitStartupEvent(agent);
+    await api.emitStartupEvent(agent, { restarted: true });
+
+    expect(postedEvents).toHaveLength(2);
+    expect(postedEvents[0]).toMatchObject({
+      type: "agent.lifecycle.started",
+      source: "system:runner",
+      payload: { targetAgentName: "worker" },
+    });
+    expect(postedEvents[1]).toMatchObject({
+      type: "agent.lifecycle.restarted",
+      source: "system:runner",
+      payload: { targetAgentName: "worker" },
+    });
+    expect(postedEvents[1]?.payload.text).toContain("runner restarted");
+  });
+});

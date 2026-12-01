@@ -385,6 +385,15 @@ export async function transcribe(
   };
 }
 
+function resolveMaxOutputTokens(
+  requested: number | undefined,
+  envCapRaw: string | undefined,
+): number | undefined {
+  const cap = Number(envCapRaw);
+  if (!Number.isSafeInteger(cap) || cap < 1) return requested;
+  return requested === undefined ? cap : Math.min(requested, cap);
+}
+
 export async function generate(
   modelId: string,
   messages: LlmMessage[],
@@ -501,7 +510,10 @@ export async function generate(
     model,
     ...buildPromptArgs(splitMessages),
     ...(shouldSendTemperature ? { temperature: options.temperature } : {}),
-    maxOutputTokens: options.maxTokens,
+    maxOutputTokens: resolveMaxOutputTokens(
+      options.maxTokens,
+      env.ORGOPS_LLM_MAX_OUTPUT_TOKENS,
+    ),
     ...(options.maxSteps !== undefined && Number.isFinite(options.maxSteps) && options.maxSteps > 0
       ? { stopWhen: stepCountIs(Math.floor(options.maxSteps)) }
       : {}),
