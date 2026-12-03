@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -24,7 +25,8 @@ import { extractBundledOrgOps } from "../src/lib/bundle.ts";
 // major upgrades: gzip round-trips, `strip: 1`, file modes and symlinks.
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T>) {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  // realpath: macOS tmpdir is a /var -> /private/var symlink and process.cwd() reports the real path.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   return fn(dir).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 
