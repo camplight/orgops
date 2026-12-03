@@ -88,6 +88,16 @@ function restoreMutablePayload(installDir: string, preservedRoot: string, names:
   rmSync(preservedRoot, { recursive: true, force: true });
 }
 
+// Replaces installDir with the archive's single top-level directory, keeping runtime state.
+export async function installSourceArchive(archivePath: string, installDir: string) {
+  const existingInstall = existsSync(installDir);
+  const preserved = existingInstall ? preserveMutablePayload(installDir) : null;
+  rmSync(installDir, { recursive: true, force: true });
+  mkdirSync(installDir, { recursive: true });
+  await tar.x({ file: archivePath, cwd: installDir, strip: 1 });
+  if (preserved) restoreMutablePayload(installDir, preserved.preservedRoot, preserved.preserved);
+}
+
 async function downloadSourceArchive(installDir: string, repoUrl: string, repoRef: string) {
   const archiveUrl = normalizeGithubArchiveUrl(repoUrl, repoRef);
   if (!archiveUrl) {
@@ -97,13 +107,7 @@ async function downloadSourceArchive(installDir: string, repoUrl: string, repoRe
   mkdirSync(tmpRoot, { recursive: true });
   const archivePath = resolve(tmpRoot, `orgops-${repoRef.replace(/[^a-z0-9._-]+/gi, "-")}.tar.gz`);
   await downloadFile(archiveUrl, archivePath);
-
-  const existingInstall = existsSync(installDir);
-  const preserved = existingInstall ? preserveMutablePayload(installDir) : null;
-  rmSync(installDir, { recursive: true, force: true });
-  mkdirSync(installDir, { recursive: true });
-  await tar.x({ file: archivePath, cwd: installDir, strip: 1 });
-  if (preserved) restoreMutablePayload(installDir, preserved.preservedRoot, preserved.preserved);
+  await installSourceArchive(archivePath, installDir);
   writeFileSync(resolve(installDir, ".opscli-source.json"), `${JSON.stringify({ repoUrl, repoRef, mode: "archive" }, null, 2)}\n`, "utf-8");
 }
 
