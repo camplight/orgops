@@ -32,6 +32,7 @@ node --import tsx skills/secrets/assets/set.ts -- SLACK_APP_TOKEN__worker1 xapp-
 2. Enable **Socket Mode**
 3. Create an **App-Level Token** with scope: `connections:write` (this is the `xapp-...` token)
 4. Add **Bot Token Scopes** (typical v1 set):
+   - `app_mentions:read`
    - `chat:write`
    - `channels:read`, `groups:read`, `im:read`, `mpim:read`
    - `channels:history`, `groups:history`, `im:history`, `mpim:history`
@@ -158,4 +159,5 @@ Notes:
 
 ## Delivery guarantees
 
-`socket-listen.ts` persists an inbound event before acknowledging its envelope. If persistence fails, the envelope stays unacknowledged and Slack redelivers it; an idempotency key (`slack:<agent>:<team>:<channel>:<ts>:<action>`) stores redeliveries once.
+- **Inbound (Slack -> OrgOps):** `socket-listen.ts` persists an inbound event before acknowledging its envelope. If persistence fails, the envelope stays unacknowledged and Slack redelivers it; a shared idempotency key (`slack:<agent>:<team>:<channel>:<ts>`) deduplicates both Slack redeliveries and overlapping `message` + `app_mention` envelopes for the same message timestamp. Non-content message subtypes (such as `message_changed` and `message_deleted`) are ignored.
+- **Outbound (OrgOps -> Slack):** `socket-listen.ts` polls outbound `message.created` and `channel.command.requested` events using monotonic `after=<createdAt>` cursors (independent of receipt `PENDING`/`DELIVERED` status) and records delivered event IDs in a bounded state file (`--state-file` / `SLACK_BRIDGE_STATE_PATH`, defaulting to `.orgops-data/slack-bridge-<agent>.json`, with in-memory fallback). This prevents both duplicate Slack posts while a receipt is still `PENDING` and missed replies when the runner acknowledges a self-authored receipt quickly. Transient Slack delivery errors retry up to 5 times before skipping so one invalid event cannot block the cursor.
