@@ -74,6 +74,11 @@ function downloadFile(url: string, outputPath: string) {
   });
 }
 
+// Unpacks an official nodejs.org tarball (node-vX-platform-arch/...) directly into rootDir.
+export async function extractNodeTarball(archivePath: string, rootDir: string) {
+  await tar.x({ file: archivePath, cwd: rootDir, strip: 1 });
+}
+
 async function installManagedNode(version: string) {
   const rootDir = managedRoot(version);
   const nodePath = managedNodePath(rootDir);
@@ -113,7 +118,7 @@ async function installManagedNode(version: string) {
     ]);
     rmSync(extractParent, { recursive: true, force: true });
   } else {
-    await tar.x({ file: archivePath, cwd: rootDir, strip: 1 });
+    await extractNodeTarball(archivePath, rootDir);
   }
 
   if (!existsSync(nodePath) || !existsSync(npmPath)) {
