@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import {
   emitOrgOpsEvent,
@@ -17,6 +17,7 @@ import {
 // References:
 // - https://api.slack.com/apis/connections/socket
 // - apps.connections.open
+// - assistant.threads.setStatus
 
 type OpenResp = { url: string };
 type AuthTestResp = { user_id?: string; bot_id?: string };
@@ -64,6 +65,27 @@ export type OutboundCursorStore = {
   snapshot(): OutboundCursorState;
 };
 
+export type ActiveSlackThread = {
+  slackChannelId: string;
+  threadTs: string;
+  lastStatus: string;
+  startedAt: number;
+  lastStatusSentAt: number;
+  statusActive: boolean;
+};
+
+export type ActiveThreadTracker = {
+  get(orgopsChannelId: string): ActiveSlackThread | undefined;
+  set(orgopsChannelId: string, thread: ActiveSlackThread): void;
+  delete(orgopsChannelId: string): void;
+  entries(): IterableIterator<[string, ActiveSlackThread]>;
+  size(): number;
+  getLifecycleCursor(): number;
+  advanceLifecycleCursor(createdAt?: number): void;
+  hasSeenLifecycleEvent(eventId: string): boolean;
+  markLifecycleEventSeen(eventId: string): void;
+};
+
 export type BridgeChannelInfo = {
   id?: string;
   name?: string;
@@ -89,6 +111,7 @@ export type OutboundDeps = {
     type: "message.created" | "channel.command.requested",
     afterMs: number,
   ) => Promise<OrgOpsEvent[]>;
+  listLifecycleEventsAfter: (afterMs: number) => Promise<OrgOpsEvent[]>;
   listChannels: () => Promise<BridgeChannelInfo[]>;
   callSlackApi: (
     botToken: string,
@@ -102,6 +125,9 @@ export type OutboundDeps = {
     payload: Record<string, unknown>;
     idempotencyKey?: string;
   }) => Promise<unknown>;
+  activeThreads?: ActiveThreadTracker;
+  enableThinkingStatus?: boolean;
+  now?: () => number;
   maxAttempts?: number;
   attemptCounts?: Map<string, number>;
 };
@@ -119,6 +145,15 @@ export type InboundDeps = {
     payload: Record<string, unknown>;
     idempotencyKey?: string;
   }) => Promise<unknown>;
+  callSlackApi?: (
+    botToken: string,
+    method: string,
+    body: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
+  botToken?: string;
+  activeThreads?: ActiveThreadTracker;
+  enableThinkingStatus?: boolean;
+  now?: () => number;
   dedupeCache?: RecentKeyCache;
 };
 
@@ -128,7 +163,28 @@ export type RecentKeyCache = {
 
 const DEFAULT_MAX_DELIVERED_IDS = 500;
 const DEFAULT_MAX_OUTBOUND_ATTEMPTS = 5;
+const STATUS_REFRESH_INTERVAL_MS = 60_000;
+const STATUS_UPDATE_THROTTLE_MS = 2_000;
+const ACTIVE_THREAD_MAX_AGE_MS = 15 * 60_000;
 const ALLOWED_MESSAGE_SUBTYPES = new Set(["", "file_share", "thread_broadcast"]);
+
+const DEFAULT_THINKING_STATUS = "is thinking...";
+const DEFAULT_LOADING_MESSAGES = [
+  "Thinking through your request...",
+  "Checking context and tools...",
+  "Working on an answer...",
+];
+
+export function formatToolStatus(toolName: string): string {
+  const normalized = toolName.trim().toLowerCase();
+  if (!normalized) return "is working...";
+  if (normalized.startsWith("shell_")) return "is running a command...";
+  if (normalized.startsWith("fs_")) return "is reading files...";
+  if (normalized.startsWith("events_")) return "is checking event history...";
+  if (normalized.startsWith("memory_")) return "is checking memory...";
+  if (normalized.startsWith("agents_")) return "is coordinating with agents...";
+  return "is working...";
+}
 
 export function createRecentKeyCache(maxSize = 1000): RecentKeyCache {
   const keys = new Set<string>();
@@ -141,6 +197,54 @@ export function createRecentKeyCache(maxSize = 1000): RecentKeyCache {
         if (oldest !== undefined) keys.delete(oldest);
       }
       return true;
+    },
+  };
+}
+
+export function createActiveThreadTracker(now: () => number = () => Date.now()): ActiveThreadTracker {
+  const threads = new Map<string, ActiveSlackThread>();
+  const seenLifecycleIds = new Set<string>();
+  let lifecycleCursor = now();
+
+  return {
+    get(orgopsChannelId) {
+      return threads.get(orgopsChannelId);
+    },
+    set(orgopsChannelId, thread) {
+      if (threads.size === 0) {
+        lifecycleCursor = Math.min(lifecycleCursor, Math.max(0, thread.startedAt - 2_000));
+      }
+      threads.set(orgopsChannelId, thread);
+    },
+    delete(orgopsChannelId) {
+      threads.delete(orgopsChannelId);
+      if (threads.size === 0) {
+        lifecycleCursor = Math.max(lifecycleCursor, now());
+      }
+    },
+    entries() {
+      return threads.entries();
+    },
+    size() {
+      return threads.size;
+    },
+    getLifecycleCursor() {
+      return lifecycleCursor;
+    },
+    advanceLifecycleCursor(createdAt) {
+      if (typeof createdAt === "number" && Number.isFinite(createdAt) && createdAt > lifecycleCursor) {
+        lifecycleCursor = createdAt;
+      }
+    },
+    hasSeenLifecycleEvent(eventId) {
+      return seenLifecycleIds.has(eventId);
+    },
+    markLifecycleEventSeen(eventId) {
+      seenLifecycleIds.add(eventId);
+      if (seenLifecycleIds.size > 1000) {
+        const oldest = seenLifecycleIds.values().next().value;
+        if (oldest !== undefined) seenLifecycleIds.delete(oldest);
+      }
     },
   };
 }
@@ -303,6 +407,42 @@ async function slackAuthTest(botToken: string): Promise<SlackIdentity> {
     throw new Error("auth.test returned empty user_id");
   }
   return { userId, ...(botIdRaw ? { botId: botIdRaw } : {}) };
+}
+
+async function setSlackThreadStatusBestEffort(
+  callSlackApi: (
+    botToken: string,
+    method: string,
+    body: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>,
+  botToken: string,
+  input: {
+    channelId: string;
+    threadTs: string;
+    status: string;
+    loadingMessages?: string[];
+  },
+): Promise<boolean> {
+  try {
+    const body: Record<string, unknown> = {
+      channel_id: input.channelId,
+      thread_ts: input.threadTs,
+      status: input.status,
+    };
+    if (input.status && input.loadingMessages && input.loadingMessages.length > 0) {
+      body.loading_messages = input.loadingMessages;
+    }
+    await callSlackApi(botToken, "assistant.threads.setStatus", body);
+    return true;
+  } catch (error) {
+    console.error("assistant.threads.setStatus failed (non-fatal)", {
+      channelId: input.channelId,
+      threadTs: input.threadTs,
+      status: input.status,
+      error: describeUnknownError(error),
+    });
+    return false;
+  }
 }
 
 async function ackEnvelope(ws: WebSocket, envelopeId: string) {
@@ -512,12 +652,41 @@ async function listOutboundEventsAfter(
   return (await response.json()) as OrgOpsEvent[];
 }
 
+async function listLifecycleEventsAfter(afterMs: number): Promise<OrgOpsEvent[]> {
+  const turnQuery = new URLSearchParams({
+    typePrefix: "agent.turn.",
+    sourcePrefix: "agent:",
+    after: String(afterMs),
+    order: "asc",
+    limit: "50",
+  });
+  const toolQuery = new URLSearchParams({
+    type: "tool.started",
+    sourcePrefix: "agent:",
+    after: String(afterMs),
+    order: "asc",
+    limit: "50",
+  });
+  const [turnRes, toolRes] = await Promise.all([
+    orgopsApiFetch(`/api/events?${turnQuery.toString()}`),
+    orgopsApiFetch(`/api/events?${toolQuery.toString()}`),
+  ]);
+  const [turnEvents, toolEvents] = (await Promise.all([
+    turnRes.json(),
+    toolRes.json(),
+  ])) as [OrgOpsEvent[], OrgOpsEvent[]];
+  return [...turnEvents, ...toolEvents].sort(
+    (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0),
+  );
+}
+
 async function listOrgOpsChannels(): Promise<BridgeChannelInfo[]> {
   const response = await orgopsApiFetch("/api/channels");
   return (await response.json()) as BridgeChannelInfo[];
 }
 
 const defaultOutboundAttemptCounts = new Map<string, number>();
+const defaultActiveThreads = createActiveThreadTracker();
 
 export async function pollOutboundMessages(
   agent: string,
@@ -525,225 +694,331 @@ export async function pollOutboundMessages(
   cursorStore: OutboundCursorStore,
   depsOverrides?: Partial<OutboundDeps>,
 ) {
+  const now = depsOverrides?.now ?? (() => Date.now());
+  const enableThinkingStatus = depsOverrides?.enableThinkingStatus ?? true;
+  const activeThreads = depsOverrides?.activeThreads ?? defaultActiveThreads;
+
   const deps: OutboundDeps = {
     listEventsAfter: depsOverrides?.listEventsAfter ?? listOutboundEventsAfter,
+    listLifecycleEventsAfter:
+      depsOverrides?.listLifecycleEventsAfter ?? listLifecycleEventsAfter,
     listChannels: depsOverrides?.listChannels ?? listOrgOpsChannels,
     callSlackApi:
       depsOverrides?.callSlackApi ??
       ((token, method, body) => slackApi<Record<string, unknown>>(token, method, body)),
     emitEvent: depsOverrides?.emitEvent ?? emitOrgOpsEvent,
+    activeThreads,
+    enableThinkingStatus,
+    now,
     maxAttempts: depsOverrides?.maxAttempts ?? DEFAULT_MAX_OUTBOUND_ATTEMPTS,
     attemptCounts: depsOverrides?.attemptCounts ?? defaultOutboundAttemptCounts,
   };
 
-  const [messageEvents, channelCommandEvents] = await Promise.all([
+  const shouldPollLifecycle = enableThinkingStatus && activeThreads.size() > 0;
+  const [messageEvents, channelCommandEvents, lifecycleEvents] = await Promise.all([
     deps.listEventsAfter("message.created", cursorStore.getCursor("message")),
     deps.listEventsAfter("channel.command.requested", cursorStore.getCursor("command")),
+    shouldPollLifecycle
+      ? deps.listLifecycleEventsAfter(activeThreads.getLifecycleCursor())
+      : Promise.resolve([] as OrgOpsEvent[]),
   ]);
 
-  if (messageEvents.length === 0 && channelCommandEvents.length === 0) return;
+  if (messageEvents.length > 0 || channelCommandEvents.length > 0) {
+    const targets = buildBridgeTargetMap(await deps.listChannels());
 
-  const targets = buildBridgeTargetMap(await deps.listChannels());
-
-  for (const event of messageEvents) {
-    if (cursorStore.hasDelivered(event.id)) {
-      cursorStore.advanceCursor("message", event.createdAt);
-      continue;
-    }
-
-    const skip = () => {
-      deps.attemptCounts!.delete(event.id);
-      cursorStore.markDelivered("message", event.id, event.createdAt);
-    };
-
-    if (event.type !== "message.created" || !event.source?.startsWith("agent:")) {
-      skip();
-      continue;
-    }
-    if (event.source === `channel:slack:${agent}`) {
-      skip();
-      continue;
-    }
-
-    const eventChannelId = String(event.channelId ?? "").trim();
-    const target = eventChannelId ? targets.get(eventChannelId) : undefined;
-    const payload = toRecord(event.payload);
-    const text = String(payload.text ?? "").trim();
-
-    if (!target || (target.connection && target.connection !== agent) || !text) {
-      skip();
-      continue;
-    }
-
-    const explicitThreadTs =
-      typeof payload.threadTs === "string" && payload.threadTs.trim()
-        ? payload.threadTs.trim()
-        : typeof payload.thread_ts === "string" && payload.thread_ts.trim()
-          ? payload.thread_ts.trim()
-          : undefined;
-    const threadTs = explicitThreadTs ?? target.threadTs;
-    const requestBody: Record<string, unknown> = {
-      channel: target.channelId,
-      text,
-    };
-    if (threadTs) {
-      requestBody.thread_ts = threadTs;
-    }
-
-    try {
-      await deps.callSlackApi(botToken, "chat.postMessage", requestBody);
-      skip();
-    } catch (error) {
-      const attempts = (deps.attemptCounts!.get(event.id) ?? 0) + 1;
-      deps.attemptCounts!.set(event.id, attempts);
-      console.error("outbound Slack message delivery failed", {
-        agent,
-        eventId: event.id,
-        channelId: target.channelId,
-        attempts,
-        maxAttempts: deps.maxAttempts,
-        error: describeUnknownError(error),
-      });
-      if (attempts >= deps.maxAttempts!) {
-        skip();
-      } else {
-        // Stop advancing the message cursor so this event is retried in order on the next poll.
-        break;
+    for (const event of messageEvents) {
+      if (cursorStore.hasDelivered(event.id)) {
+        cursorStore.advanceCursor("message", event.createdAt);
+        continue;
       }
-    }
-  }
 
-  for (const event of channelCommandEvents) {
-    if (cursorStore.hasDelivered(event.id)) {
-      cursorStore.advanceCursor("command", event.createdAt);
-      continue;
-    }
+      const skip = () => {
+        deps.attemptCounts!.delete(event.id);
+        cursorStore.markDelivered("message", event.id, event.createdAt);
+      };
 
-    const skip = () => {
-      deps.attemptCounts!.delete(event.id);
-      cursorStore.markDelivered("command", event.id, event.createdAt);
-    };
-
-    if (event.type !== "channel.command.requested" || !event.source?.startsWith("agent:")) {
-      skip();
-      continue;
-    }
-    const sourceAgent = agentNameFromSource(event.source);
-    if (!sourceAgent || sourceAgent !== agent) {
-      skip();
-      continue;
-    }
-
-    const eventChannelId = String(event.channelId ?? "").trim();
-    if (!eventChannelId) {
-      skip();
-      continue;
-    }
-
-    const payload = toRecord(event.payload);
-    const channel = parseRequestedChannel(payload);
-    const command = parseRequestedCommand(payload);
-    if (!command) {
-      await emitChannelCommandFailed(deps.emitEvent, {
-        agent,
-        sourceChannelId: eventChannelId,
-        requestEventId: event.id,
-        channel,
-        command: { action: "unknown" },
-        error: "Invalid channel.command.requested payload.command",
-        details: payload,
-      });
-      skip();
-      continue;
-    }
-
-    const provider = String(channel.provider ?? "").trim();
-    if (provider && provider !== "slack") {
-      await emitChannelCommandFailed(deps.emitEvent, {
-        agent,
-        sourceChannelId: eventChannelId,
-        requestEventId: event.id,
-        channel,
-        command,
-        error: `Unsupported provider: ${provider}`,
-      });
-      skip();
-      continue;
-    }
-
-    const channelConnection = String(channel.connection ?? "").trim();
-    if (channelConnection && channelConnection !== agent) {
-      skip();
-      continue;
-    }
-
-    const target = targets.get(eventChannelId);
-    if (!target) {
-      await emitChannelCommandFailed(deps.emitEvent, {
-        agent,
-        sourceChannelId: eventChannelId,
-        requestEventId: event.id,
-        channel,
-        command,
-        error: "Unable to resolve Slack bridge target for channel",
-      });
-      skip();
-      continue;
-    }
-    if (target.connection && target.connection !== agent) {
-      skip();
-      continue;
-    }
-
-    const commandPayload: Record<string, unknown> = { ...(command.payload ?? {}) };
-    if (!commandPayload.channel) {
-      commandPayload.channel = target.channelId;
-    }
-    if (target.threadTs && !commandPayload.thread_ts) {
-      commandPayload.thread_ts = target.threadTs;
-    }
-
-    try {
-      const result = await deps.callSlackApi(botToken, command.action, commandPayload);
-      await emitChannelCommandSucceeded(deps.emitEvent, {
-        agent,
-        sourceChannelId: eventChannelId,
-        requestEventId: event.id,
-        channel: channel.provider ? channel : { provider: "slack", connection: agent },
-        command: {
-          action: command.action,
-          payload: commandPayload,
-        },
-        target: {
-          channelId: target.channelId,
-          ...(target.threadTs ? { threadTs: target.threadTs } : {}),
-        },
-        result,
-      });
-      skip();
-    } catch (error) {
-      const attempts = (deps.attemptCounts!.get(event.id) ?? 0) + 1;
-      deps.attemptCounts!.set(event.id, attempts);
-      if (attempts >= deps.maxAttempts!) {
-        await emitChannelCommandFailed(deps.emitEvent, {
-          agent,
-          sourceChannelId: eventChannelId,
-          requestEventId: event.id,
-          channel: channel.provider ? channel : { provider: "slack", connection: agent },
-          command,
-          error,
-        });
+      if (event.type !== "message.created" || !event.source?.startsWith("agent:")) {
         skip();
-      } else {
-        console.error("outbound Slack command failed; will retry", {
+        continue;
+      }
+      if (event.source === `channel:slack:${agent}`) {
+        skip();
+        continue;
+      }
+
+      const eventChannelId = String(event.channelId ?? "").trim();
+      const target = eventChannelId ? targets.get(eventChannelId) : undefined;
+      const payload = toRecord(event.payload);
+      const text = String(payload.text ?? "").trim();
+
+      if (!target || (target.connection && target.connection !== agent) || !text) {
+        skip();
+        continue;
+      }
+
+      const activeThread = enableThinkingStatus ? activeThreads.get(eventChannelId) : undefined;
+      const explicitThreadTs =
+        typeof payload.threadTs === "string" && payload.threadTs.trim()
+          ? payload.threadTs.trim()
+          : typeof payload.thread_ts === "string" && payload.thread_ts.trim()
+            ? payload.thread_ts.trim()
+            : undefined;
+      const threadTs = explicitThreadTs ?? target.threadTs ?? activeThread?.threadTs;
+      const requestBody: Record<string, unknown> = {
+        channel: target.channelId,
+        text,
+      };
+      if (threadTs) {
+        requestBody.thread_ts = threadTs;
+      }
+
+      try {
+        await deps.callSlackApi(botToken, "chat.postMessage", requestBody);
+        if (
+          activeThread &&
+          activeThread.slackChannelId === target.channelId &&
+          threadTs === activeThread.threadTs
+        ) {
+          // Slack automatically clears assistant.threads.setStatus when the app replies in thread.
+          activeThread.statusActive = false;
+        }
+        skip();
+      } catch (error) {
+        const attempts = (deps.attemptCounts!.get(event.id) ?? 0) + 1;
+        deps.attemptCounts!.set(event.id, attempts);
+        console.error("outbound Slack message delivery failed", {
           agent,
           eventId: event.id,
-          action: command.action,
+          channelId: target.channelId,
           attempts,
           maxAttempts: deps.maxAttempts,
           error: describeUnknownError(error),
         });
-        break;
+        if (attempts >= deps.maxAttempts!) {
+          skip();
+        } else {
+          // Stop advancing the message cursor so this event is retried in order on the next poll.
+          break;
+        }
+      }
+    }
+
+    for (const event of channelCommandEvents) {
+      if (cursorStore.hasDelivered(event.id)) {
+        cursorStore.advanceCursor("command", event.createdAt);
+        continue;
+      }
+
+      const skip = () => {
+        deps.attemptCounts!.delete(event.id);
+        cursorStore.markDelivered("command", event.id, event.createdAt);
+      };
+
+      if (event.type !== "channel.command.requested" || !event.source?.startsWith("agent:")) {
+        skip();
+        continue;
+      }
+      const sourceAgent = agentNameFromSource(event.source);
+      if (!sourceAgent || sourceAgent !== agent) {
+        skip();
+        continue;
+      }
+
+      const eventChannelId = String(event.channelId ?? "").trim();
+      if (!eventChannelId) {
+        skip();
+        continue;
+      }
+
+      const payload = toRecord(event.payload);
+      const channel = parseRequestedChannel(payload);
+      const command = parseRequestedCommand(payload);
+      if (!command) {
+        await emitChannelCommandFailed(deps.emitEvent, {
+          agent,
+          sourceChannelId: eventChannelId,
+          requestEventId: event.id,
+          channel,
+          command: { action: "unknown" },
+          error: "Invalid channel.command.requested payload.command",
+          details: payload,
+        });
+        skip();
+        continue;
+      }
+
+      const provider = String(channel.provider ?? "").trim();
+      if (provider && provider !== "slack") {
+        await emitChannelCommandFailed(deps.emitEvent, {
+          agent,
+          sourceChannelId: eventChannelId,
+          requestEventId: event.id,
+          channel,
+          command,
+          error: `Unsupported provider: ${provider}`,
+        });
+        skip();
+        continue;
+      }
+
+      const channelConnection = String(channel.connection ?? "").trim();
+      if (channelConnection && channelConnection !== agent) {
+        skip();
+        continue;
+      }
+
+      const target = targets.get(eventChannelId);
+      if (!target) {
+        await emitChannelCommandFailed(deps.emitEvent, {
+          agent,
+          sourceChannelId: eventChannelId,
+          requestEventId: event.id,
+          channel,
+          command,
+          error: "Unable to resolve Slack bridge target for channel",
+        });
+        skip();
+        continue;
+      }
+      if (target.connection && target.connection !== agent) {
+        skip();
+        continue;
+      }
+
+      const activeThread = enableThinkingStatus ? activeThreads.get(eventChannelId) : undefined;
+      const commandPayload: Record<string, unknown> = { ...(command.payload ?? {}) };
+      if (!commandPayload.channel) {
+        commandPayload.channel = target.channelId;
+      }
+      const fallbackThreadTs = target.threadTs ?? activeThread?.threadTs;
+      if (fallbackThreadTs && !commandPayload.thread_ts) {
+        commandPayload.thread_ts = fallbackThreadTs;
+      }
+
+      try {
+        const result = await deps.callSlackApi(botToken, command.action, commandPayload);
+        if (
+          command.action === "chat.postMessage" &&
+          activeThread &&
+          commandPayload.channel === activeThread.slackChannelId &&
+          commandPayload.thread_ts === activeThread.threadTs
+        ) {
+          activeThread.statusActive = false;
+        }
+        await emitChannelCommandSucceeded(deps.emitEvent, {
+          agent,
+          sourceChannelId: eventChannelId,
+          requestEventId: event.id,
+          channel: channel.provider ? channel : { provider: "slack", connection: agent },
+          command: {
+            action: command.action,
+            payload: commandPayload,
+          },
+          target: {
+            channelId: target.channelId,
+            ...(target.threadTs ? { threadTs: target.threadTs } : {}),
+          },
+          result,
+        });
+        skip();
+      } catch (error) {
+        const attempts = (deps.attemptCounts!.get(event.id) ?? 0) + 1;
+        deps.attemptCounts!.set(event.id, attempts);
+        if (attempts >= deps.maxAttempts!) {
+          await emitChannelCommandFailed(deps.emitEvent, {
+            agent,
+            sourceChannelId: eventChannelId,
+            requestEventId: event.id,
+            channel: channel.provider ? channel : { provider: "slack", connection: agent },
+            command,
+            error,
+          });
+          skip();
+        } else {
+          console.error("outbound Slack command failed; will retry", {
+            agent,
+            eventId: event.id,
+            action: command.action,
+            attempts,
+            maxAttempts: deps.maxAttempts,
+            error: describeUnknownError(error),
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  if (enableThinkingStatus) {
+    for (const event of lifecycleEvents) {
+      activeThreads.advanceLifecycleCursor(event.createdAt);
+      if (activeThreads.hasSeenLifecycleEvent(event.id)) continue;
+      activeThreads.markLifecycleEventSeen(event.id);
+
+      const sourceAgent = agentNameFromSource(event.source);
+      if (sourceAgent && sourceAgent !== agent) continue;
+
+      const eventChannelId = String(event.channelId ?? "").trim();
+      const activeThread = eventChannelId ? activeThreads.get(eventChannelId) : undefined;
+      if (!activeThread) continue;
+
+      if (event.type === "tool.started") {
+        const toolName = String(toRecord(event.payload).tool ?? "");
+        const nextStatus = formatToolStatus(toolName);
+        const currentTime = now();
+        const shouldSend =
+          !activeThread.statusActive ||
+          (nextStatus !== activeThread.lastStatus &&
+            currentTime - activeThread.lastStatusSentAt >= STATUS_UPDATE_THROTTLE_MS);
+        if (shouldSend) {
+          await setSlackThreadStatusBestEffort(deps.callSlackApi, botToken, {
+            channelId: activeThread.slackChannelId,
+            threadTs: activeThread.threadTs,
+            status: nextStatus,
+          });
+          activeThread.lastStatus = nextStatus;
+          activeThread.lastStatusSentAt = currentTime;
+          activeThread.statusActive = true;
+        }
+      } else if (
+        event.type === "agent.turn.completed" ||
+        event.type === "agent.turn.failed"
+      ) {
+        if (activeThread.statusActive) {
+          await setSlackThreadStatusBestEffort(deps.callSlackApi, botToken, {
+            channelId: activeThread.slackChannelId,
+            threadTs: activeThread.threadTs,
+            status: "",
+          });
+        }
+        activeThreads.delete(eventChannelId);
+      }
+    }
+
+    const currentTime = now();
+    for (const [orgopsChannelId, activeThread] of [...activeThreads.entries()]) {
+      if (currentTime - activeThread.startedAt >= ACTIVE_THREAD_MAX_AGE_MS) {
+        if (activeThread.statusActive) {
+          await setSlackThreadStatusBestEffort(deps.callSlackApi, botToken, {
+            channelId: activeThread.slackChannelId,
+            threadTs: activeThread.threadTs,
+            status: "",
+          });
+        }
+        activeThreads.delete(orgopsChannelId);
+        continue;
+      }
+
+      if (
+        activeThread.statusActive &&
+        currentTime - activeThread.lastStatusSentAt >= STATUS_REFRESH_INTERVAL_MS
+      ) {
+        await setSlackThreadStatusBestEffort(deps.callSlackApi, botToken, {
+          channelId: activeThread.slackChannelId,
+          threadTs: activeThread.threadTs,
+          status: activeThread.lastStatus,
+        });
+        activeThread.lastStatusSentAt = currentTime;
       }
     }
   }
@@ -805,6 +1080,27 @@ async function emitSlackEventToOrgOps(
       data: input.payload,
     },
   });
+
+  const replyThreadTs = slackThreadTs ?? slackTs;
+  const enableThinkingStatus = deps.enableThinkingStatus ?? true;
+  if (enableThinkingStatus && replyThreadTs && deps.botToken && deps.callSlackApi) {
+    const now = (deps.now ?? (() => Date.now()))();
+    const activeThreads = deps.activeThreads ?? defaultActiveThreads;
+    activeThreads.set(canonicalOrgOpsChannelId, {
+      slackChannelId: input.slackChannelId,
+      threadTs: replyThreadTs,
+      lastStatus: DEFAULT_THINKING_STATUS,
+      startedAt: now,
+      lastStatusSentAt: now,
+      statusActive: true,
+    });
+    await setSlackThreadStatusBestEffort(deps.callSlackApi, deps.botToken, {
+      channelId: input.slackChannelId,
+      threadTs: replyThreadTs,
+      status: DEFAULT_THINKING_STATUS,
+      loadingMessages: DEFAULT_LOADING_MESSAGES,
+    });
+  }
 }
 
 function messageMentionsSelf(inner: any, selfUserId: string) {
@@ -825,6 +1121,13 @@ export async function handleSlackEventWithIdentity(
     ensureChannelSubscription:
       depsOverrides?.ensureChannelSubscription ?? ensureOrgOpsChannelSubscription,
     emitEvent: depsOverrides?.emitEvent ?? emitOrgOpsEvent,
+    callSlackApi:
+      depsOverrides?.callSlackApi ??
+      ((token, method, body) => slackApi<Record<string, unknown>>(token, method, body)),
+    botToken: depsOverrides?.botToken,
+    activeThreads: depsOverrides?.activeThreads ?? defaultActiveThreads,
+    enableThinkingStatus: depsOverrides?.enableThinkingStatus ?? true,
+    now: depsOverrides?.now ?? (() => Date.now()),
     dedupeCache: depsOverrides?.dedupeCache ?? defaultInboundDedupeCache,
   };
 
@@ -908,20 +1211,36 @@ export async function handleSlackEventWithIdentity(
   }
 }
 
+export function isMainModule(
+  metaUrl: string = import.meta.url,
+  argv1: string | undefined = process.argv[1],
+): boolean {
+  if (typeof argv1 !== "string" || !argv1.trim()) return false;
+  const resolveReal = (filePath: string) => {
+    try {
+      return fs.realpathSync(filePath);
+    } catch {
+      return path.resolve(filePath);
+    }
+  };
+  return resolveReal(fileURLToPath(metaUrl)) === resolveReal(argv1);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (wantsHelp(args)) {
     printUsage(`Usage:
-  node --import tsx skills/slack/assets/socket-listen.ts -- --agent <agent> [--state-file <path>]
+  node --import tsx skills/slack/assets/socket-listen.ts -- --agent <agent> [--state-file <path>] [--no-status]
 
 Options:
   --agent       Agent name (uses SLACK_BOT_TOKEN__<agent> and SLACK_APP_TOKEN__<agent>)
   --state-file  Path to persist outbound delivery cursor/dedupe state (env: SLACK_BRIDGE_STATE_PATH)
+  --no-status   Disable native Slack thinking indicator (assistant.threads.setStatus) (env: SLACK_THINKING_STATUS=0)
   --help        Show this help
 
 Behavior:
   Starts Slack Socket Mode listener:
-  - Slack inbound messages/app_mentions -> OrgOps channel.event.created
+  - Slack inbound messages/app_mentions -> OrgOps channel.event.created (+ native thinking status)
   - OrgOps outbound message.created + channel.command.requested (agent source) in slack bridge channels -> Slack Web API
 `);
     return;
@@ -932,7 +1251,10 @@ Behavior:
     stateFileArg?.trim() ||
     process.env.SLACK_BRIDGE_STATE_PATH?.trim() ||
     defaultStateFilePath(agent);
+  const enableThinkingStatus =
+    args["no-status"] !== true && process.env.SLACK_THINKING_STATUS !== "0";
   const cursorStore = createOutboundCursorStore({ statePath });
+  const activeThreads = createActiveThreadTracker();
 
   const botToken = getEnvForAgent(agent, "SLACK_BOT_TOKEN");
   const appToken = getEnvForAgent(agent, "SLACK_APP_TOKEN");
@@ -958,7 +1280,10 @@ Behavior:
         if (outboundPollInFlight) return;
         outboundPollInFlight = true;
         try {
-          await pollOutboundMessages(agent, botToken, cursorStore);
+          await pollOutboundMessages(agent, botToken, cursorStore, {
+            activeThreads,
+            enableThinkingStatus,
+          });
           lastOutboundPollAt = Date.now();
         } catch (error) {
           console.error(
@@ -1020,7 +1345,11 @@ Behavior:
           // unacknowledged and Slack redelivers it; the idempotency key keeps
           // a redelivered event from being stored twice.
           if (env.type === "events_api") {
-            await handleSlackEventWithIdentity(agent, identity, env.payload);
+            await handleSlackEventWithIdentity(agent, identity, env.payload, {
+              botToken,
+              activeThreads,
+              enableThinkingStatus,
+            });
           }
           await ackEnvelope(ws, env.envelope_id);
         } catch (err) {
@@ -1077,11 +1406,7 @@ Behavior:
   }
 }
 
-const isEntrypoint =
-  typeof process.argv[1] === "string" &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-
-if (isEntrypoint) {
+if (isMainModule()) {
   main().catch((err) => {
     console.error(err?.stack ?? String(err));
     process.exit(1);
