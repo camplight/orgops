@@ -1,13 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  createActiveThreadTracker,
   createOutboundCursorStore,
   createRecentKeyCache,
+  formatToolStatus,
   handleSlackEventWithIdentity,
   inboundDedupeKey,
+  isMainModule,
   pollOutboundMessages,
   type BridgeChannelInfo,
   type OrgOpsEvent,
@@ -15,10 +19,14 @@ import {
 
 const tempDirs: string[] = [];
 
-function makeTempStatePath(name = "state.json"): string {
+function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orgops-slack-test-"));
   tempDirs.push(dir);
-  return path.join(dir, name);
+  return dir;
+}
+
+function makeTempStatePath(name = "state.json"): string {
+  return path.join(makeTempDir(), name);
 }
 
 afterEach(() => {
@@ -51,6 +59,7 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
   it("delivers an agent message.created event exactly once across repeated polls even while PENDING", async () => {
     const statePath = makeTempStatePath();
     const store = createOutboundCursorStore({ statePath, now: () => 1_000 });
+    const activeThreads = createActiveThreadTracker(() => 1_000);
     const events: OrgOpsEvent[] = [
       {
         id: "ev-msg-1",
@@ -72,16 +81,20 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
 
     await pollOutboundMessages("worker1", "xoxb-test", store, {
       listEventsAfter,
+      listLifecycleEventsAfter: async () => [],
       listChannels: async () => bridgeChannels,
       callSlackApi,
       emitEvent,
+      activeThreads,
     });
     // Second poll (e.g. 1s later while runner has not acked receipt yet)
     await pollOutboundMessages("worker1", "xoxb-test", store, {
       listEventsAfter,
+      listLifecycleEventsAfter: async () => [],
       listChannels: async () => bridgeChannels,
       callSlackApi,
       emitEvent,
+      activeThreads,
     });
 
     expect(callSlackApi).toHaveBeenCalledTimes(1);
@@ -95,6 +108,7 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
 
   it("delivers an agent message.created event even if its receipt was already acked as DELIVERED", async () => {
     const store = createOutboundCursorStore({ statePath: null, now: () => 2_000 });
+    const activeThreads = createActiveThreadTracker(() => 2_000);
     const callSlackApi = vi.fn(async () => ({ ok: true }));
 
     await pollOutboundMessages("worker1", "xoxb-test", store, {
@@ -112,9 +126,11 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
               },
             ]
           : [],
+      listLifecycleEventsAfter: async () => [],
       listChannels: async () => bridgeChannels,
       callSlackApi,
       emitEvent: async () => ({}),
+      activeThreads,
     });
 
     expect(callSlackApi).toHaveBeenCalledTimes(1);
@@ -128,6 +144,7 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
   it("persists cursor and deliveredIds across restarts so old replies are never replayed", async () => {
     const statePath = makeTempStatePath();
     const store1 = createOutboundCursorStore({ statePath, now: () => 3_000 });
+    const activeThreads = createActiveThreadTracker(() => 3_000);
     const callSlackApi = vi.fn(async () => ({ ok: true }));
     const event: OrgOpsEvent = {
       id: "ev-persisted",
@@ -140,9 +157,11 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
 
     await pollOutboundMessages("worker1", "xoxb-test", store1, {
       listEventsAfter: async (type) => (type === "message.created" ? [event] : []),
+      listLifecycleEventsAfter: async () => [],
       listChannels: async () => bridgeChannels,
       callSlackApi,
       emitEvent: async () => ({}),
+      activeThreads,
     });
 
     // Simulate process restart reading the same state file
@@ -153,9 +172,11 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
     // Even if API returned the same event again, deliveredIds skips it
     await pollOutboundMessages("worker1", "xoxb-test", store2, {
       listEventsAfter: async (type) => (type === "message.created" ? [event] : []),
+      listLifecycleEventsAfter: async () => [],
       listChannels: async () => bridgeChannels,
       callSlackApi,
       emitEvent: async () => ({}),
+      activeThreads,
     });
 
     expect(callSlackApi).toHaveBeenCalledTimes(1);
@@ -163,6 +184,7 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
 
   it("retries transient Slack errors and skips after maxAttempts so the cursor does not stall", async () => {
     const store = createOutboundCursorStore({ statePath: null, now: () => 4_000 });
+    const activeThreads = createActiveThreadTracker(() => 4_000);
     const attempts = new Map<string, number>();
     const events: OrgOpsEvent[] = [
       {
@@ -182,10 +204,12 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
         payload: { text: "Succeeds" },
       },
     ];
-    const callSlackApi = vi.fn(async (_token: string, _method: string, body: Record<string, unknown>) => {
-      if (body.text === "Fails") throw new Error("channel_not_found");
-      return { ok: true };
-    });
+    const callSlackApi = vi.fn(
+      async (_token: string, _method: string, body: Record<string, unknown>) => {
+        if (body.text === "Fails") throw new Error("channel_not_found");
+        return { ok: true };
+      },
+    );
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     try {
@@ -195,19 +219,19 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
             type === "message.created"
               ? events.filter((e) => (e.createdAt ?? 0) > afterMs)
               : [],
+          listLifecycleEventsAfter: async () => [],
           listChannels: async () => bridgeChannels,
           callSlackApi,
           emitEvent: async () => ({}),
+          activeThreads,
           maxAttempts: 2,
           attemptCounts: attempts,
         });
 
-      // Attempt 1: ev-bad fails, stops before ev-good so ordering is preserved
       await runPoll();
       expect(callSlackApi).toHaveBeenCalledTimes(1);
       expect(store.getCursor("message")).toBe(4_000);
 
-      // Attempt 2: ev-bad hits maxAttempts=2 -> skipped, cursor advances, ev-good delivers!
       await runPoll();
       expect(callSlackApi).toHaveBeenCalledTimes(3);
       expect(store.getCursor("message")).toBe(4_200);
@@ -219,6 +243,7 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
 
   it("executes channel.command.requested once and emits channel.command.succeeded", async () => {
     const store = createOutboundCursorStore({ statePath: null, now: () => 5_000 });
+    const activeThreads = createActiveThreadTracker(() => 5_000);
     const commandEvent: OrgOpsEvent = {
       id: "ev-cmd-1",
       type: "channel.command.requested",
@@ -227,7 +252,10 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
       createdAt: 5_200,
       payload: {
         channel: { provider: "slack", connection: "worker1" },
-        command: { action: "reactions.add", payload: { name: "thumbsup", timestamp: "1710000000.000100" } },
+        command: {
+          action: "reactions.add",
+          payload: { name: "thumbsup", timestamp: "1710000000.000100" },
+        },
       },
     };
     const callSlackApi = vi.fn(async () => ({ ok: true }));
@@ -237,15 +265,19 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
 
     await pollOutboundMessages("worker1", "xoxb-test", store, {
       listEventsAfter,
+      listLifecycleEventsAfter: async () => [],
       listChannels: async () => bridgeChannels,
       callSlackApi,
       emitEvent,
+      activeThreads,
     });
     await pollOutboundMessages("worker1", "xoxb-test", store, {
       listEventsAfter,
+      listLifecycleEventsAfter: async () => [],
       listChannels: async () => bridgeChannels,
       callSlackApi,
       emitEvent,
+      activeThreads,
     });
 
     expect(callSlackApi).toHaveBeenCalledTimes(1);
@@ -265,7 +297,189 @@ describe("Slack socket-listen outbound cursor & deduplication", () => {
   });
 });
 
-describe("Slack socket-listen inbound filtering & deduplication", () => {
+describe("Slack socket-listen native thinking indicator lifecycle", () => {
+  const bridgeChannels: BridgeChannelInfo[] = [
+    {
+      id: "ch-slack-dm",
+      name: "slack:T123:D456",
+      metadata: {
+        integrationBridge: {
+          provider: "slack",
+          connection: "worker1",
+          teamId: "T123",
+          channelId: "D456",
+        },
+      },
+    },
+  ];
+
+  it("sets thinking status on inbound, updates on tool.started, replies in thread, and clears cleanly", async () => {
+    let clock = 10_000;
+    const now = () => clock;
+    const dedupeCache = createRecentKeyCache();
+    const activeThreads = createActiveThreadTracker(now);
+    const store = createOutboundCursorStore({ statePath: null, now });
+    const callSlackApi = vi.fn(async () => ({ ok: true }));
+    const emitEvent = vi.fn(async () => ({}));
+    const identity = { userId: "U_BOT", botId: "B_BOT" };
+
+    // 1. User sends a DM -> immediately sets native Slack thinking status on the message thread
+    await handleSlackEventWithIdentity(
+      "worker1",
+      identity,
+      {
+        team_id: "T123",
+        event: {
+          type: "message",
+          channel: "D456",
+          user: "U_HUMAN",
+          text: "Check last month's invoices",
+          ts: "1710000000.000400",
+        },
+      },
+      {
+        ensureChannelSubscription: async () => "ch-slack-dm",
+        emitEvent,
+        callSlackApi,
+        botToken: "xoxb-test",
+        activeThreads,
+        dedupeCache,
+        now,
+      },
+    );
+
+    expect(callSlackApi).toHaveBeenCalledWith(
+      "xoxb-test",
+      "assistant.threads.setStatus",
+      expect.objectContaining({
+        channel_id: "D456",
+        thread_ts: "1710000000.000400",
+        status: "is thinking...",
+      }),
+    );
+
+    // 2. Agent starts a shell tool 3s later -> updates status text
+    clock = 13_000;
+    await pollOutboundMessages("worker1", "xoxb-test", store, {
+      listEventsAfter: async () => [],
+      listLifecycleEventsAfter: async () => [
+        {
+          id: "ev-tool-1",
+          type: "tool.started",
+          source: "agent:worker1",
+          channelId: "ch-slack-dm",
+          createdAt: 13_000,
+          payload: { tool: "shell_run" },
+        },
+      ],
+      listChannels: async () => bridgeChannels,
+      callSlackApi,
+      emitEvent,
+      activeThreads,
+      now,
+    });
+
+    expect(callSlackApi).toHaveBeenLastCalledWith("xoxb-test", "assistant.threads.setStatus", {
+      channel_id: "D456",
+      thread_ts: "1710000000.000400",
+      status: "is running a command...",
+    });
+
+    // 3. Agent posts reply + turn completes -> reply goes to the active thread_ts and clears active thread
+    clock = 15_000;
+    await pollOutboundMessages("worker1", "xoxb-test", store, {
+      listEventsAfter: async (type) =>
+        type === "message.created"
+          ? [
+              {
+                id: "ev-reply-1",
+                type: "message.created",
+                source: "agent:worker1",
+                channelId: "ch-slack-dm",
+                createdAt: 15_000,
+                payload: { text: "Here are last month's invoices." },
+              },
+            ]
+          : [],
+      listLifecycleEventsAfter: async () => [
+        {
+          id: "ev-done-1",
+          type: "agent.turn.completed",
+          source: "agent:worker1",
+          channelId: "ch-slack-dm",
+          createdAt: 15_010,
+          payload: {},
+        },
+      ],
+      listChannels: async () => bridgeChannels,
+      callSlackApi,
+      emitEvent,
+      activeThreads,
+      now,
+    });
+
+    expect(callSlackApi).toHaveBeenCalledWith("xoxb-test", "chat.postMessage", {
+      channel: "D456",
+      text: "Here are last month's invoices.",
+      thread_ts: "1710000000.000400",
+    });
+    expect(activeThreads.size()).toBe(0);
+    // Reply already cleared status automatically, so no redundant empty setStatus call needed
+    expect(callSlackApi).toHaveBeenCalledTimes(3);
+  });
+
+  it("explicitly clears thinking status on agent.turn.completed when no reply message was posted", async () => {
+    const now = () => 20_000;
+    const activeThreads = createActiveThreadTracker(now);
+    const store = createOutboundCursorStore({ statePath: null, now });
+    const callSlackApi = vi.fn(async () => ({ ok: true }));
+
+    activeThreads.set("ch-slack-dm", {
+      slackChannelId: "D456",
+      threadTs: "1710000000.000500",
+      lastStatus: "is thinking...",
+      startedAt: 19_000,
+      lastStatusSentAt: 19_000,
+      statusActive: true,
+    });
+
+    await pollOutboundMessages("worker1", "xoxb-test", store, {
+      listEventsAfter: async () => [],
+      listLifecycleEventsAfter: async () => [
+        {
+          id: "ev-noop-done",
+          type: "agent.turn.completed",
+          source: "agent:worker1",
+          channelId: "ch-slack-dm",
+          createdAt: 20_000,
+          payload: { noReply: true },
+        },
+      ],
+      listChannels: async () => bridgeChannels,
+      callSlackApi,
+      emitEvent: async () => ({}),
+      activeThreads,
+      now,
+    });
+
+    expect(callSlackApi).toHaveBeenCalledWith("xoxb-test", "assistant.threads.setStatus", {
+      channel_id: "D456",
+      thread_ts: "1710000000.000500",
+      status: "",
+    });
+    expect(activeThreads.size()).toBe(0);
+  });
+
+  it("formats tool names into friendly status labels", () => {
+    expect(formatToolStatus("shell_run")).toBe("is running a command...");
+    expect(formatToolStatus("fs_read")).toBe("is reading files...");
+    expect(formatToolStatus("events_search")).toBe("is checking event history...");
+    expect(formatToolStatus("memory_search")).toBe("is checking memory...");
+    expect(formatToolStatus("custom_tool")).toBe("is working...");
+  });
+});
+
+describe("Slack socket-listen inbound filtering, deduplication & symlink entrypoint", () => {
   it("deduplicates message and app_mention envelopes with the same ts", async () => {
     const dedupeCache = createRecentKeyCache();
     const emitEvent = vi.fn(async () => ({}));
@@ -285,7 +499,7 @@ describe("Slack socket-listen inbound filtering & deduplication", () => {
           ts: "1710000000.000200",
         },
       },
-      { ensureChannelSubscription, emitEvent, dedupeCache },
+      { ensureChannelSubscription, emitEvent, dedupeCache, enableThinkingStatus: false },
     );
 
     await handleSlackEventWithIdentity(
@@ -301,7 +515,7 @@ describe("Slack socket-listen inbound filtering & deduplication", () => {
           ts: "1710000000.000200",
         },
       },
-      { ensureChannelSubscription, emitEvent, dedupeCache },
+      { ensureChannelSubscription, emitEvent, dedupeCache, enableThinkingStatus: false },
     );
 
     expect(emitEvent).toHaveBeenCalledTimes(1);
@@ -333,7 +547,7 @@ describe("Slack socket-listen inbound filtering & deduplication", () => {
           ts: "1710000000.000300",
         },
       },
-      { ensureChannelSubscription, emitEvent, dedupeCache },
+      { ensureChannelSubscription, emitEvent, dedupeCache, enableThinkingStatus: false },
     );
 
     await handleSlackEventWithIdentity(
@@ -349,9 +563,20 @@ describe("Slack socket-listen inbound filtering & deduplication", () => {
           ts: "1710000000.000301",
         },
       },
-      { ensureChannelSubscription, emitEvent, dedupeCache },
+      { ensureChannelSubscription, emitEvent, dedupeCache, enableThinkingStatus: false },
     );
 
     expect(emitEvent).not.toHaveBeenCalled();
+  });
+
+  it("detects entrypoint through symlinked release directories", () => {
+    const dir = makeTempDir();
+    const realFile = path.join(dir, "real-script.ts");
+    const symlinkFile = path.join(dir, "current-script.ts");
+    fs.writeFileSync(realFile, "export {}\n");
+    fs.symlinkSync(realFile, symlinkFile);
+
+    expect(isMainModule(pathToFileURL(fs.realpathSync(realFile)).href, symlinkFile)).toBe(true);
+    expect(isMainModule(pathToFileURL(fs.realpathSync(realFile)).href, path.join(dir, "other.ts"))).toBe(false);
   });
 });
