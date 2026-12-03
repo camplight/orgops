@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
 import {
   emitOrgOpsEvent,
   ensureOrgOpsChannelSubscription,
@@ -24,16 +28,17 @@ type SocketEnvelope = {
   accepts_response_payload?: boolean;
 };
 
-type SlackIdentity = {
+export type SlackIdentity = {
   userId: string;
   botId?: string;
 };
 
-type OrgOpsEvent = {
+export type OrgOpsEvent = {
   id: string;
   type: string;
   source?: string;
   channelId?: string;
+  createdAt?: number;
   payload?: Record<string, unknown>;
   status?: string;
 };
@@ -42,6 +47,228 @@ type OutboundChannelCommand = {
   action: string;
   payload?: Record<string, unknown>;
 };
+
+export type OutboundCursorKind = "message" | "command";
+
+export type OutboundCursorState = {
+  lastMessageCreatedAt: number;
+  lastCommandCreatedAt: number;
+  deliveredIds: string[];
+};
+
+export type OutboundCursorStore = {
+  getCursor(kind: OutboundCursorKind): number;
+  hasDelivered(eventId: string): boolean;
+  markDelivered(kind: OutboundCursorKind, eventId: string, createdAt?: number): void;
+  advanceCursor(kind: OutboundCursorKind, createdAt?: number): void;
+  snapshot(): OutboundCursorState;
+};
+
+export type BridgeChannelInfo = {
+  id?: string;
+  name?: string;
+  metadata?: {
+    integrationBridge?: {
+      provider?: string;
+      connection?: string;
+      teamId?: string;
+      channelId?: string;
+      threadTs?: string;
+    };
+  };
+};
+
+export type ResolvedBridgeTarget = {
+  channelId: string;
+  threadTs?: string;
+  connection?: string;
+};
+
+export type OutboundDeps = {
+  listEventsAfter: (
+    type: "message.created" | "channel.command.requested",
+    afterMs: number,
+  ) => Promise<OrgOpsEvent[]>;
+  listChannels: () => Promise<BridgeChannelInfo[]>;
+  callSlackApi: (
+    botToken: string,
+    method: string,
+    body: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
+  emitEvent: (input: {
+    type: string;
+    source: string;
+    channelId: string;
+    payload: Record<string, unknown>;
+    idempotencyKey?: string;
+  }) => Promise<unknown>;
+  maxAttempts?: number;
+  attemptCounts?: Map<string, number>;
+};
+
+export type InboundDeps = {
+  ensureChannelSubscription: (input: {
+    channelId: string;
+    agentName: string;
+    metadata?: Record<string, unknown> | null;
+  }) => Promise<string>;
+  emitEvent: (input: {
+    type: string;
+    source: string;
+    channelId: string;
+    payload: Record<string, unknown>;
+    idempotencyKey?: string;
+  }) => Promise<unknown>;
+  dedupeCache?: RecentKeyCache;
+};
+
+export type RecentKeyCache = {
+  markSeen(key: string): boolean;
+};
+
+const DEFAULT_MAX_DELIVERED_IDS = 500;
+const DEFAULT_MAX_OUTBOUND_ATTEMPTS = 5;
+const ALLOWED_MESSAGE_SUBTYPES = new Set(["", "file_share", "thread_broadcast"]);
+
+export function createRecentKeyCache(maxSize = 1000): RecentKeyCache {
+  const keys = new Set<string>();
+  return {
+    markSeen(key: string): boolean {
+      if (keys.has(key)) return false;
+      keys.add(key);
+      if (keys.size > maxSize) {
+        const oldest = keys.values().next().value;
+        if (oldest !== undefined) keys.delete(oldest);
+      }
+      return true;
+    },
+  };
+}
+
+export function defaultStateFilePath(agent: string): string {
+  const safeAgent = agent.replace(/[^a-zA-Z0-9._-]+/g, "_") || "agent";
+  return path.join(process.cwd(), ".orgops-data", `slack-bridge-${safeAgent}.json`);
+}
+
+export function createOutboundCursorStore(options?: {
+  statePath?: string | null;
+  now?: () => number;
+  maxIds?: number;
+}): OutboundCursorStore {
+  const now = options?.now ?? (() => Date.now());
+  const maxIds = options?.maxIds ?? DEFAULT_MAX_DELIVERED_IDS;
+  const statePath = options?.statePath?.trim() || null;
+  let diskWritable = Boolean(statePath);
+  let loggedPersistWarning = false;
+
+  const persist = (state: OutboundCursorState) => {
+    if (!statePath || !diskWritable) return;
+    try {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      const tmpPath = `${statePath}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 8)}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+      fs.renameSync(tmpPath, statePath);
+    } catch (error) {
+      diskWritable = false;
+      if (!loggedPersistWarning) {
+        loggedPersistWarning = true;
+        console.error(
+          `Unable to persist Slack bridge cursor state at ${statePath}; falling back to in-memory state`,
+          describeUnknownError(error),
+        );
+      }
+    }
+  };
+
+  const loadInitial = (): OutboundCursorState => {
+    const startMs = now();
+    if (statePath) {
+      try {
+        const raw = fs.readFileSync(statePath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<OutboundCursorState>;
+        return {
+          lastMessageCreatedAt:
+            typeof parsed.lastMessageCreatedAt === "number" &&
+            Number.isFinite(parsed.lastMessageCreatedAt)
+              ? parsed.lastMessageCreatedAt
+              : startMs,
+          lastCommandCreatedAt:
+            typeof parsed.lastCommandCreatedAt === "number" &&
+            Number.isFinite(parsed.lastCommandCreatedAt)
+              ? parsed.lastCommandCreatedAt
+              : startMs,
+          deliveredIds: Array.isArray(parsed.deliveredIds)
+            ? parsed.deliveredIds
+                .filter((id): id is string => typeof id === "string" && id.length > 0)
+                .slice(-maxIds)
+            : [],
+        };
+      } catch {
+        // First run or unreadable file: initialize cursor to now so historical events are not replayed.
+      }
+    }
+    const initial: OutboundCursorState = {
+      lastMessageCreatedAt: startMs,
+      lastCommandCreatedAt: startMs,
+      deliveredIds: [],
+    };
+    persist(initial);
+    return initial;
+  };
+
+  const state = loadInitial();
+  const deliveredSet = new Set<string>(state.deliveredIds);
+
+  const updateCursor = (kind: OutboundCursorKind, createdAt?: number): boolean => {
+    if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return false;
+    if (kind === "message") {
+      if (createdAt > state.lastMessageCreatedAt) {
+        state.lastMessageCreatedAt = createdAt;
+        return true;
+      }
+      return false;
+    }
+    if (createdAt > state.lastCommandCreatedAt) {
+      state.lastCommandCreatedAt = createdAt;
+      return true;
+    }
+    return false;
+  };
+
+  return {
+    getCursor(kind) {
+      return kind === "message" ? state.lastMessageCreatedAt : state.lastCommandCreatedAt;
+    },
+    hasDelivered(eventId) {
+      return deliveredSet.has(eventId);
+    },
+    markDelivered(kind, eventId, createdAt) {
+      let changed = updateCursor(kind, createdAt);
+      if (eventId && !deliveredSet.has(eventId)) {
+        deliveredSet.add(eventId);
+        state.deliveredIds.push(eventId);
+        if (state.deliveredIds.length > maxIds) {
+          const evicted = state.deliveredIds.splice(0, state.deliveredIds.length - maxIds);
+          for (const id of evicted) deliveredSet.delete(id);
+        }
+        changed = true;
+      }
+      if (changed) persist(state);
+    },
+    advanceCursor(kind, createdAt) {
+      if (updateCursor(kind, createdAt)) {
+        persist(state);
+      }
+    },
+    snapshot() {
+      return {
+        lastMessageCreatedAt: state.lastMessageCreatedAt,
+        lastCommandCreatedAt: state.lastCommandCreatedAt,
+        deliveredIds: [...state.deliveredIds],
+      };
+    },
+  };
+}
 
 async function slackOpenSocket(appToken: string): Promise<string> {
   const res = await fetch("https://slack.com/api/apps.connections.open", {
@@ -143,71 +370,53 @@ function toOrgOpsChannelId(teamId: string, channelId: string) {
   return `slack:${teamId}:${channelId}`;
 }
 
-async function orgopsApiFetch(path: string, init?: RequestInit) {
+export function inboundDedupeKey(
+  agent: string,
+  teamId: string,
+  slackChannelId: string,
+  ts: string,
+): string {
+  return `slack:${agent}:${teamId}:${slackChannelId}:${ts}`;
+}
+
+async function orgopsApiFetch(urlPath: string, init?: RequestInit) {
   const apiUrl = process.env.ORGOPS_API_URL ?? "http://localhost:8787";
   const token = process.env.ORGOPS_RUNNER_TOKEN;
   if (!token) throw new Error("Missing ORGOPS_RUNNER_TOKEN");
   const headers = new Headers(init?.headers);
   headers.set("x-orgops-runner-token", token);
-  const response = await fetch(`${apiUrl}${path}`, { ...init, headers });
+  const response = await fetch(`${apiUrl}${urlPath}`, { ...init, headers });
   if (!response.ok) {
     const text = await response.text().catch(() => "");
-    throw new Error(`OrgOps API ${path} failed: ${response.status} ${text}`);
+    throw new Error(`OrgOps API ${urlPath} failed: ${response.status} ${text}`);
   }
   return response;
 }
 
-type BridgeChannelInfo = {
-  id?: string;
-  name?: string;
-  metadata?: {
-    integrationBridge?: {
-      provider?: string;
-      connection?: string;
-      teamId?: string;
-      channelId?: string;
-      threadTs?: string;
-    };
-  };
-};
-
-async function resolveBridgeTarget(input: {
-  channelId: string;
-}): Promise<{
-  channelId: string;
-  threadTs?: string;
-  connection?: string;
-} | null> {
-  const channelsResponse = await orgopsApiFetch("/api/channels");
-  const channels = (await channelsResponse.json()) as BridgeChannelInfo[];
-  const bridge = channels.find((channel) => channel.id === input.channelId);
-  if (!bridge) {
-    return null;
+function buildBridgeTargetMap(
+  channels: BridgeChannelInfo[],
+): Map<string, ResolvedBridgeTarget> {
+  const targets = new Map<string, ResolvedBridgeTarget>();
+  for (const bridge of channels) {
+    if (!bridge.id) continue;
+    const integrationBridge = bridge.metadata?.integrationBridge;
+    if (integrationBridge?.provider === "slack" && integrationBridge.channelId) {
+      targets.set(bridge.id, {
+        channelId: integrationBridge.channelId,
+        ...(integrationBridge.threadTs ? { threadTs: integrationBridge.threadTs } : {}),
+        ...(integrationBridge.connection
+          ? { connection: integrationBridge.connection }
+          : {}),
+      });
+      continue;
+    }
+    const fromName = String(bridge.name ?? "");
+    const parts = fromName.split(":");
+    if (parts.length === 3 && parts[0] === "slack" && parts[2]) {
+      targets.set(bridge.id, { channelId: parts[2] });
+    }
   }
-  const integrationBridge = bridge.metadata?.integrationBridge;
-  if (integrationBridge?.provider === "slack" && integrationBridge.channelId) {
-    return {
-      channelId: integrationBridge.channelId,
-      ...(integrationBridge.threadTs ? { threadTs: integrationBridge.threadTs } : {}),
-      ...(integrationBridge.connection
-        ? { connection: integrationBridge.connection }
-        : {}),
-    };
-  }
-  const fromName = String(bridge.name ?? "");
-  const parts = fromName.split(":");
-  if (parts.length === 3 && parts[0] === "slack" && parts[2]) {
-    return { channelId: parts[2] };
-  }
-  return null;
-}
-
-async function failOrgOpsEvent(eventId: string, error: unknown) {
-  await orgopsApiFetch(`/api/events/${encodeURIComponent(eventId)}/fail`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ error: String(error) }),
-  });
+  return targets;
 }
 
 function toRecord(value: unknown): Record<string, unknown> {
@@ -236,16 +445,19 @@ function agentNameFromSource(source: string | undefined): string | null {
   return name || null;
 }
 
-async function emitChannelCommandSucceeded(input: {
-  agent: string;
-  sourceChannelId: string;
-  requestEventId: string;
-  channel: Record<string, unknown>;
-  command: OutboundChannelCommand;
-  target?: Record<string, unknown>;
-  result?: unknown;
-}) {
-  await emitOrgOpsEvent({
+async function emitChannelCommandSucceeded(
+  emitEvent: OutboundDeps["emitEvent"],
+  input: {
+    agent: string;
+    sourceChannelId: string;
+    requestEventId: string;
+    channel: Record<string, unknown>;
+    command: OutboundChannelCommand;
+    target?: Record<string, unknown>;
+    result?: unknown;
+  },
+) {
+  await emitEvent({
     type: "channel.command.succeeded",
     source: `channel:slack:${input.agent}`,
     channelId: input.sourceChannelId,
@@ -259,16 +471,19 @@ async function emitChannelCommandSucceeded(input: {
   });
 }
 
-async function emitChannelCommandFailed(input: {
-  agent: string;
-  sourceChannelId: string;
-  requestEventId: string;
-  channel: Record<string, unknown>;
-  command: OutboundChannelCommand;
-  error: unknown;
-  details?: unknown;
-}) {
-  await emitOrgOpsEvent({
+async function emitChannelCommandFailed(
+  emitEvent: OutboundDeps["emitEvent"],
+  input: {
+    agent: string;
+    sourceChannelId: string;
+    requestEventId: string;
+    channel: Record<string, unknown>;
+    command: OutboundChannelCommand;
+    error: unknown;
+    details?: unknown;
+  },
+) {
+  await emitEvent({
     type: "channel.command.failed",
     source: `channel:slack:${input.agent}`,
     channelId: input.sourceChannelId,
@@ -282,27 +497,84 @@ async function emitChannelCommandFailed(input: {
   });
 }
 
-async function handleOutboundMessageEvent(
+async function listOutboundEventsAfter(
+  type: "message.created" | "channel.command.requested",
+  afterMs: number,
+): Promise<OrgOpsEvent[]> {
+  const query = new URLSearchParams({
+    type,
+    sourcePrefix: "agent:",
+    after: String(afterMs),
+    order: "asc",
+    limit: "50",
+  });
+  const response = await orgopsApiFetch(`/api/events?${query.toString()}`);
+  return (await response.json()) as OrgOpsEvent[];
+}
+
+async function listOrgOpsChannels(): Promise<BridgeChannelInfo[]> {
+  const response = await orgopsApiFetch("/api/channels");
+  return (await response.json()) as BridgeChannelInfo[];
+}
+
+const defaultOutboundAttemptCounts = new Map<string, number>();
+
+export async function pollOutboundMessages(
   agent: string,
   botToken: string,
-  event: OrgOpsEvent,
+  cursorStore: OutboundCursorStore,
+  depsOverrides?: Partial<OutboundDeps>,
 ) {
-  if (event.type !== "message.created") return;
-  if (!event.source?.startsWith("agent:")) return;
-  if (event.source === `channel:slack:${agent}`) return;
-  const eventChannelId = String(event.channelId ?? "").trim();
-  if (!eventChannelId) {
-    await failOrgOpsEvent(event.id, "message.created missing channelId");
-    return;
-  }
-  const payload = (event.payload ?? {}) as Record<string, unknown>;
-  const text = String(payload.text ?? "").trim();
-  if (!text) return;
+  const deps: OutboundDeps = {
+    listEventsAfter: depsOverrides?.listEventsAfter ?? listOutboundEventsAfter,
+    listChannels: depsOverrides?.listChannels ?? listOrgOpsChannels,
+    callSlackApi:
+      depsOverrides?.callSlackApi ??
+      ((token, method, body) => slackApi<Record<string, unknown>>(token, method, body)),
+    emitEvent: depsOverrides?.emitEvent ?? emitOrgOpsEvent,
+    maxAttempts: depsOverrides?.maxAttempts ?? DEFAULT_MAX_OUTBOUND_ATTEMPTS,
+    attemptCounts: depsOverrides?.attemptCounts ?? defaultOutboundAttemptCounts,
+  };
 
-  try {
-    const target = await resolveBridgeTarget({ channelId: eventChannelId });
-    if (!target) return;
-    if (target.connection && target.connection !== agent) return;
+  const [messageEvents, channelCommandEvents] = await Promise.all([
+    deps.listEventsAfter("message.created", cursorStore.getCursor("message")),
+    deps.listEventsAfter("channel.command.requested", cursorStore.getCursor("command")),
+  ]);
+
+  if (messageEvents.length === 0 && channelCommandEvents.length === 0) return;
+
+  const targets = buildBridgeTargetMap(await deps.listChannels());
+
+  for (const event of messageEvents) {
+    if (cursorStore.hasDelivered(event.id)) {
+      cursorStore.advanceCursor("message", event.createdAt);
+      continue;
+    }
+
+    const skip = () => {
+      deps.attemptCounts!.delete(event.id);
+      cursorStore.markDelivered("message", event.id, event.createdAt);
+    };
+
+    if (event.type !== "message.created" || !event.source?.startsWith("agent:")) {
+      skip();
+      continue;
+    }
+    if (event.source === `channel:slack:${agent}`) {
+      skip();
+      continue;
+    }
+
+    const eventChannelId = String(event.channelId ?? "").trim();
+    const target = eventChannelId ? targets.get(eventChannelId) : undefined;
+    const payload = toRecord(event.payload);
+    const text = String(payload.text ?? "").trim();
+
+    if (!target || (target.connection && target.connection !== agent) || !text) {
+      skip();
+      continue;
+    }
+
     const explicitThreadTs =
       typeof payload.threadTs === "string" && payload.threadTs.trim()
         ? payload.threadTs.trim()
@@ -317,65 +589,97 @@ async function handleOutboundMessageEvent(
     if (threadTs) {
       requestBody.thread_ts = threadTs;
     }
-    await slackApi<Record<string, unknown>>(botToken, "chat.postMessage", requestBody);
-  } catch (error) {
-    await failOrgOpsEvent(event.id, error);
-  }
-}
 
-async function handleOutboundCommandRequestedEvent(
-  agent: string,
-  botToken: string,
-  event: OrgOpsEvent,
-) {
-  if (event.type !== "channel.command.requested") return;
-  if (!event.source?.startsWith("agent:")) return;
-  const sourceAgent = agentNameFromSource(event.source);
-  if (!sourceAgent || sourceAgent !== agent) return;
-  const eventChannelId = String(event.channelId ?? "").trim();
-  if (!eventChannelId) {
-    await failOrgOpsEvent(event.id, "channel.command.requested missing channelId");
-    return;
-  }
-
-  const payload = toRecord(event.payload);
-  const channel = parseRequestedChannel(payload);
-  const command = parseRequestedCommand(payload);
-  if (!command) {
-    await emitChannelCommandFailed({
-      agent,
-      sourceChannelId: eventChannelId,
-      requestEventId: event.id,
-      channel,
-      command: { action: "unknown" },
-      error: "Invalid channel.command.requested payload.command",
-      details: payload,
-    });
-    await failOrgOpsEvent(event.id, "invalid channel.command.requested payload.command");
-    return;
+    try {
+      await deps.callSlackApi(botToken, "chat.postMessage", requestBody);
+      skip();
+    } catch (error) {
+      const attempts = (deps.attemptCounts!.get(event.id) ?? 0) + 1;
+      deps.attemptCounts!.set(event.id, attempts);
+      console.error("outbound Slack message delivery failed", {
+        agent,
+        eventId: event.id,
+        channelId: target.channelId,
+        attempts,
+        maxAttempts: deps.maxAttempts,
+        error: describeUnknownError(error),
+      });
+      if (attempts >= deps.maxAttempts!) {
+        skip();
+      } else {
+        // Stop advancing the message cursor so this event is retried in order on the next poll.
+        break;
+      }
+    }
   }
 
-  const provider = String(channel.provider ?? "").trim();
-  if (provider && provider !== "slack") {
-    await emitChannelCommandFailed({
-      agent,
-      sourceChannelId: eventChannelId,
-      requestEventId: event.id,
-      channel,
-      command,
-      error: `Unsupported provider: ${provider}`,
-    });
-    return;
-  }
-  const channelConnection = String(channel.connection ?? "").trim();
-  if (channelConnection && channelConnection !== agent) {
-    return;
-  }
+  for (const event of channelCommandEvents) {
+    if (cursorStore.hasDelivered(event.id)) {
+      cursorStore.advanceCursor("command", event.createdAt);
+      continue;
+    }
 
-  try {
-    const target = await resolveBridgeTarget({ channelId: eventChannelId });
+    const skip = () => {
+      deps.attemptCounts!.delete(event.id);
+      cursorStore.markDelivered("command", event.id, event.createdAt);
+    };
+
+    if (event.type !== "channel.command.requested" || !event.source?.startsWith("agent:")) {
+      skip();
+      continue;
+    }
+    const sourceAgent = agentNameFromSource(event.source);
+    if (!sourceAgent || sourceAgent !== agent) {
+      skip();
+      continue;
+    }
+
+    const eventChannelId = String(event.channelId ?? "").trim();
+    if (!eventChannelId) {
+      skip();
+      continue;
+    }
+
+    const payload = toRecord(event.payload);
+    const channel = parseRequestedChannel(payload);
+    const command = parseRequestedCommand(payload);
+    if (!command) {
+      await emitChannelCommandFailed(deps.emitEvent, {
+        agent,
+        sourceChannelId: eventChannelId,
+        requestEventId: event.id,
+        channel,
+        command: { action: "unknown" },
+        error: "Invalid channel.command.requested payload.command",
+        details: payload,
+      });
+      skip();
+      continue;
+    }
+
+    const provider = String(channel.provider ?? "").trim();
+    if (provider && provider !== "slack") {
+      await emitChannelCommandFailed(deps.emitEvent, {
+        agent,
+        sourceChannelId: eventChannelId,
+        requestEventId: event.id,
+        channel,
+        command,
+        error: `Unsupported provider: ${provider}`,
+      });
+      skip();
+      continue;
+    }
+
+    const channelConnection = String(channel.connection ?? "").trim();
+    if (channelConnection && channelConnection !== agent) {
+      skip();
+      continue;
+    }
+
+    const target = targets.get(eventChannelId);
     if (!target) {
-      await emitChannelCommandFailed({
+      await emitChannelCommandFailed(deps.emitEvent, {
         agent,
         sourceChannelId: eventChannelId,
         requestEventId: event.id,
@@ -383,9 +687,13 @@ async function handleOutboundCommandRequestedEvent(
         command,
         error: "Unable to resolve Slack bridge target for channel",
       });
-      return;
+      skip();
+      continue;
     }
-    if (target.connection && target.connection !== agent) return;
+    if (target.connection && target.connection !== agent) {
+      skip();
+      continue;
+    }
 
     const commandPayload: Record<string, unknown> = { ...(command.payload ?? {}) };
     if (!commandPayload.channel) {
@@ -395,65 +703,49 @@ async function handleOutboundCommandRequestedEvent(
       commandPayload.thread_ts = target.threadTs;
     }
 
-    const result = await slackApi<Record<string, unknown>>(
-      botToken,
-      command.action,
-      commandPayload,
-    );
-
-    await emitChannelCommandSucceeded({
-      agent,
-      sourceChannelId: eventChannelId,
-      requestEventId: event.id,
-      channel: channel.provider ? channel : { provider: "slack", connection: agent },
-      command: {
-        action: command.action,
-        payload: commandPayload,
-      },
-      target: {
-        channelId: target.channelId,
-        ...(target.threadTs ? { threadTs: target.threadTs } : {}),
-      },
-      result,
-    });
-  } catch (error) {
-    await emitChannelCommandFailed({
-      agent,
-      sourceChannelId: eventChannelId,
-      requestEventId: event.id,
-      channel: channel.provider ? channel : { provider: "slack", connection: agent },
-      command,
-      error,
-    });
-    await failOrgOpsEvent(event.id, error);
-  }
-}
-
-async function listPendingOutboundEvents(
-  agent: string,
-  type: "message.created" | "channel.command.requested",
-): Promise<OrgOpsEvent[]> {
-  const query = new URLSearchParams({
-    agentName: agent,
-    status: "PENDING",
-    type,
-    sourcePrefix: "agent:",
-    limit: "20",
-  });
-  const response = await orgopsApiFetch(`/api/events?${query.toString()}`);
-  return (await response.json()) as OrgOpsEvent[];
-}
-
-async function pollOutboundMessages(agent: string, botToken: string) {
-  const [messageEvents, channelCommandEvents] = await Promise.all([
-    listPendingOutboundEvents(agent, "message.created"),
-    listPendingOutboundEvents(agent, "channel.command.requested"),
-  ]);
-  for (const event of messageEvents) {
-    await handleOutboundMessageEvent(agent, botToken, event);
-  }
-  for (const event of channelCommandEvents) {
-    await handleOutboundCommandRequestedEvent(agent, botToken, event);
+    try {
+      const result = await deps.callSlackApi(botToken, command.action, commandPayload);
+      await emitChannelCommandSucceeded(deps.emitEvent, {
+        agent,
+        sourceChannelId: eventChannelId,
+        requestEventId: event.id,
+        channel: channel.provider ? channel : { provider: "slack", connection: agent },
+        command: {
+          action: command.action,
+          payload: commandPayload,
+        },
+        target: {
+          channelId: target.channelId,
+          ...(target.threadTs ? { threadTs: target.threadTs } : {}),
+        },
+        result,
+      });
+      skip();
+    } catch (error) {
+      const attempts = (deps.attemptCounts!.get(event.id) ?? 0) + 1;
+      deps.attemptCounts!.set(event.id, attempts);
+      if (attempts >= deps.maxAttempts!) {
+        await emitChannelCommandFailed(deps.emitEvent, {
+          agent,
+          sourceChannelId: eventChannelId,
+          requestEventId: event.id,
+          channel: channel.provider ? channel : { provider: "slack", connection: agent },
+          command,
+          error,
+        });
+        skip();
+      } else {
+        console.error("outbound Slack command failed; will retry", {
+          agent,
+          eventId: event.id,
+          action: command.action,
+          attempts,
+          maxAttempts: deps.maxAttempts,
+          error: describeUnknownError(error),
+        });
+        break;
+      }
+    }
   }
 }
 
@@ -465,9 +757,10 @@ async function emitSlackEventToOrgOps(
     slackChannelId: string;
     payload: Record<string, unknown>;
   },
+  deps: InboundDeps,
 ) {
   const orgopsChannelId = toOrgOpsChannelId(input.teamId, input.slackChannelId);
-  const canonicalOrgOpsChannelId = await ensureOrgOpsChannelSubscription({
+  const canonicalOrgOpsChannelId = await deps.ensureChannelSubscription({
     channelId: orgopsChannelId,
     agentName: agent,
     metadata: {
@@ -486,12 +779,12 @@ async function emitSlackEventToOrgOps(
   const inboundAction = input.type === "slack.app_mention" ? "app_mention" : "message_created";
 
   // Generic channel event envelope for connector-agnostic routing.
-  await emitOrgOpsEvent({
+  await deps.emitEvent({
     type: "channel.event.created",
     source: `channel:slack:${agent}`,
     channelId: canonicalOrgOpsChannelId,
     ...(slackTs
-      ? { idempotencyKey: `slack:${agent}:${input.teamId}:${input.slackChannelId}:${slackTs}:${inboundAction}` }
+      ? { idempotencyKey: inboundDedupeKey(agent, input.teamId, input.slackChannelId, slackTs) }
       : {}),
     payload: {
       channel: {
@@ -520,72 +813,98 @@ function messageMentionsSelf(inner: any, selfUserId: string) {
   return text.includes(`<@${selfUserId}>`);
 }
 
-async function handleSlackEventWithIdentity(
+const defaultInboundDedupeCache = createRecentKeyCache();
+
+export async function handleSlackEventWithIdentity(
   agent: string,
   identity: SlackIdentity,
   event: any,
+  depsOverrides?: Partial<InboundDeps>,
 ) {
-  const teamId = String(event?.team_id ?? event?.team ?? "");
+  const deps: InboundDeps = {
+    ensureChannelSubscription:
+      depsOverrides?.ensureChannelSubscription ?? ensureOrgOpsChannelSubscription,
+    emitEvent: depsOverrides?.emitEvent ?? emitOrgOpsEvent,
+    dedupeCache: depsOverrides?.dedupeCache ?? defaultInboundDedupeCache,
+  };
+
+  const teamId = String(event?.team_id ?? event?.team ?? "").trim();
   const inner = event?.event;
   if (!teamId || !inner) return;
 
   if (inner.type === "message") {
-    const isBotMessage = inner.subtype === "bot_message" || Boolean(inner.bot_id);
+    const subtype = String(inner.subtype ?? "").trim();
+    if (!ALLOWED_MESSAGE_SUBTYPES.has(subtype)) return;
+
+    const isBotMessage = subtype === "bot_message" || Boolean(inner.bot_id);
     const senderUserId = String(inner.user ?? "").trim();
     const senderBotId = String(inner.bot_id ?? "").trim();
     const isSelfMessage =
       senderUserId === identity.userId ||
-      Boolean(identity.botId) && senderBotId === identity.botId;
+      (Boolean(identity.botId) && senderBotId === identity.botId);
 
     if (isSelfMessage) return;
     if (isBotMessage && !messageMentionsSelf(inner, identity.userId)) return;
 
-    const channelId = String(inner.channel ?? "");
+    const channelId = String(inner.channel ?? "").trim();
     const text = String(inner.text ?? "");
-    const ts = String(inner.ts ?? "");
-    const threadTs = inner.thread_ts ? String(inner.thread_ts) : undefined;
+    const ts = String(inner.ts ?? "").trim();
+    const threadTs = inner.thread_ts ? String(inner.thread_ts).trim() : undefined;
     const userId = senderUserId || senderBotId;
 
     if (!channelId || !userId || !ts) return;
+    if (!deps.dedupeCache!.markSeen(inboundDedupeKey(agent, teamId, channelId, ts))) return;
 
-    await emitSlackEventToOrgOps(agent, {
-      type: "slack.message.created",
-      teamId,
-      slackChannelId: channelId,
-      payload: {
+    await emitSlackEventToOrgOps(
+      agent,
+      {
+        type: "slack.message.created",
         teamId,
-        channelId,
-        channelType: inner.channel_type ?? undefined,
-        userId,
-        text,
-        ts,
-        threadTs,
-        raw: inner,
+        slackChannelId: channelId,
+        payload: {
+          teamId,
+          channelId,
+          channelType: inner.channel_type ?? undefined,
+          userId,
+          text,
+          ts,
+          threadTs,
+          raw: inner,
+        },
       },
-    });
+      deps,
+    );
     return;
   }
+
   if (inner.type === "app_mention") {
-    const channelId = String(inner.channel ?? "");
-    const userId = String(inner.user ?? "");
+    const channelId = String(inner.channel ?? "").trim();
+    const userId = String(inner.user ?? "").trim();
     const text = String(inner.text ?? "");
-    const ts = String(inner.ts ?? "");
-    const threadTs = inner.thread_ts ? String(inner.thread_ts) : undefined;
+    const ts = String(inner.ts ?? "").trim();
+    const threadTs = inner.thread_ts ? String(inner.thread_ts).trim() : undefined;
     if (!channelId || !userId || !ts) return;
-    await emitSlackEventToOrgOps(agent, {
-      type: "slack.app_mention",
-      teamId,
-      slackChannelId: channelId,
-      payload: {
+    if (userId === identity.userId) return;
+    if (!deps.dedupeCache!.markSeen(inboundDedupeKey(agent, teamId, channelId, ts))) return;
+
+    await emitSlackEventToOrgOps(
+      agent,
+      {
+        type: "slack.app_mention",
         teamId,
-        channelId,
-        userId,
-        text,
-        ts,
-        threadTs,
-        raw: inner,
+        slackChannelId: channelId,
+        payload: {
+          teamId,
+          channelId,
+          userId,
+          text,
+          ts,
+          threadTs,
+          raw: inner,
+        },
       },
-    });
+      deps,
+    );
   }
 }
 
@@ -593,11 +912,12 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (wantsHelp(args)) {
     printUsage(`Usage:
-  node --import tsx skills/slack/assets/socket-listen.ts -- --agent <agent>
+  node --import tsx skills/slack/assets/socket-listen.ts -- --agent <agent> [--state-file <path>]
 
 Options:
-  --agent  Agent name (uses SLACK_BOT_TOKEN__<agent> and SLACK_APP_TOKEN__<agent>)
-  --help   Show this help
+  --agent       Agent name (uses SLACK_BOT_TOKEN__<agent> and SLACK_APP_TOKEN__<agent>)
+  --state-file  Path to persist outbound delivery cursor/dedupe state (env: SLACK_BRIDGE_STATE_PATH)
+  --help        Show this help
 
 Behavior:
   Starts Slack Socket Mode listener:
@@ -607,6 +927,12 @@ Behavior:
     return;
   }
   const agent = getAgent(args);
+  const stateFileArg = typeof args["state-file"] === "string" ? args["state-file"] : undefined;
+  const statePath =
+    stateFileArg?.trim() ||
+    process.env.SLACK_BRIDGE_STATE_PATH?.trim() ||
+    defaultStateFilePath(agent);
+  const cursorStore = createOutboundCursorStore({ statePath });
 
   const botToken = getEnvForAgent(agent, "SLACK_BOT_TOKEN");
   const appToken = getEnvForAgent(agent, "SLACK_APP_TOKEN");
@@ -632,7 +958,7 @@ Behavior:
         if (outboundPollInFlight) return;
         outboundPollInFlight = true;
         try {
-          await pollOutboundMessages(agent, botToken);
+          await pollOutboundMessages(agent, botToken, cursorStore);
           lastOutboundPollAt = Date.now();
         } catch (error) {
           console.error(
@@ -749,10 +1075,15 @@ Behavior:
       await sleep(delayMs);
     }
   }
-
 }
 
-main().catch((err) => {
-  console.error(err?.stack ?? String(err));
-  process.exit(1);
-});
+const isEntrypoint =
+  typeof process.argv[1] === "string" &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(err?.stack ?? String(err));
+    process.exit(1);
+  });
+}
