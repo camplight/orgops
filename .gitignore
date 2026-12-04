@@ -11,3 +11,4 @@ memory/
 .agent-runner-id
 .opscli-output.log
 **/.vitepress/cache
+**/.astro
