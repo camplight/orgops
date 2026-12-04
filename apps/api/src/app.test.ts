@@ -9763,4 +9763,76 @@ describe("api app", () => {
     expect((await app.request("http://localhost/api/skills", { headers: { "x-orgops-runner-token": redeemed.runner.token, cookie } })).status).toBe(200);
     rmSync(dataDir, { recursive: true, force: true });
   });
+
+  it("rejects events targeting an agent not subscribed to the channel with 400", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "orgops-api-"));
+    const db = openDb(":memory:");
+    const { app } = createApp({ db, dataDir, adminUser: "admin", adminPass: "admin", runnerToken: "global-token" });
+    const headers = { "content-type": "application/json", "x-orgops-runner-token": "global-token" };
+
+    const channelRes = await app.request("http://localhost/api/channels", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "target-check", kind: "GROUP" }),
+    });
+    const channel = (await channelRes.json()) as { id: string };
+
+    // Targeting an unsubscribed agent must fail with 400
+    const badRes = await app.request("http://localhost/api/events", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        type: "message.created",
+        source: "human:admin",
+        channelId: channel.id,
+        payload: { text: "hey outsider", targetAgentName: "outsider-agent" },
+      }),
+    });
+    expect(badRes.status).toBe(400);
+    const badBody = (await badRes.json()) as { error: string };
+    expect(badBody.error).toContain("outsider-agent");
+
+    // Targeting via targetAgentNames must also fail when any agent is not subscribed
+    const badListRes = await app.request("http://localhost/api/events", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        type: "message.created",
+        source: "human:admin",
+        channelId: channel.id,
+        payload: { text: "hey team", targetAgentNames: ["outsider-agent"] },
+      }),
+    });
+    expect(badListRes.status).toBe(400);
+
+    // Create and subscribe the agent, then retry -> succeeds
+    const createAgentRes = await app.request("http://localhost/api/agents", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "outsider-agent",
+        modelId: "openai:gpt-4o-mini",
+        workspacePath: join(dataDir, "outsider"),
+      }),
+    });
+    expect(createAgentRes.status).toBe(201);
+    const subRes = await app.request(`http://localhost/api/channels/${channel.id}/subscribe`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ subscriberType: "AGENT", subscriberId: "outsider-agent" }),
+    });
+    expect(subRes.status).toBe(200);
+    const okRes = await app.request("http://localhost/api/events", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        type: "message.created",
+        source: "human:admin",
+        channelId: channel.id,
+        payload: { text: "hey subscribed", targetAgentName: "outsider-agent" },
+      }),
+    });
+    expect(okRes.status).toBe(201);
+    rmSync(dataDir, { recursive: true, force: true });
+  });
 });

@@ -5,7 +5,8 @@ import {
 import { Hono } from "hono";
 import {registerHttpBoundaries} from "./http-boundaries";
 import { createNodeWebSocket } from "@hono/node-ws";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -16,7 +17,7 @@ import {
 } from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 
-import { encryptSecret, parseMasterKey } from "@orgops/crypto";
+import { decryptSecret, encryptSecret, parseMasterKey } from "@orgops/crypto";
 import {
   createDrizzleDb,
   openDb,
@@ -51,6 +52,8 @@ import { registerContextRoutes } from "./routes/context";
 import { registerTurnRoutes } from "./routes/turns";
 import { registerRuntimeRoutes } from "./routes/runtime";
 import { registerSkillsRoutes } from "./routes/skills";
+import { registerMarketplaceRoutes } from "./routes/marketplace";
+import { registerMeetingRoutes } from "./routes/meetings";
 import { registerSecretsRoutes } from "./routes/secrets";
 import { registerWsRoutes, type WsServerMessage } from "./routes/ws";
 import { registerHumansRoutes } from "./routes/humans";
@@ -58,6 +61,15 @@ import { registerRunnersRoutes } from "./routes/runners";
 import { registerIntegrationKeysRoutes } from "./routes/integration-keys";
 import { registerEmbedRoutes } from "./routes/embed";
 import { registerBillingRoutes } from "./routes/billing";
+import { registerNotificationRoutes } from "./routes/notifications";
+import {
+  listRetentionArchives,
+  pruneExpiredTelemetry,
+  readEventRetentionConfig,
+  resolveRetentionArchiveDir,
+  resolveRetentionArchiveFile,
+  startEventRetention,
+} from "./event-retention";
 import { registerVoiceRoutes } from "./routes/voice";
 import { createVoiceTranscriber } from "./voice-transcriber";
 import { createRealtimeVoice } from "./voice-realtime";
@@ -94,6 +106,8 @@ export type AppConfig = {
   voiceTranscriberEnv?: () => Record<string, string | undefined>;
   /** Overrides the HTTP client used to create OpenAI realtime calls (tests). */
   realtimeFetch?: typeof fetch;
+  /** Overrides the HTTP client used to sync live provider pricing (tests). */
+  billingPriceFetch?: typeof fetch;
 };
 
 type AppEnv = {
@@ -867,6 +881,104 @@ export function createApp(config: AppConfig = {}) {
   });
 
   registerSkillsRoutes(app as any, { SKILL_ROOTS, jsonResponse, listSkills, requireAuth });
+  registerMarketplaceRoutes(app as any, {
+    orm,
+    jsonResponse,
+    access,
+    baseUrlFallback: `http://127.0.0.1:${process.env.PORT ?? "8787"}`,
+    workspaceRoot: resolve(
+      process.env.ORGOPS_WORKSPACE_ROOT || join(PROJECT_ROOT, ".orgops-data/workspaces"),
+    ),
+    publishDashboardRefresh: (reason, details) => {
+      bus.publish("org:events", {
+        type: "dashboard_refresh",
+        topic: "org:events",
+        data: {
+          reason,
+          ...(details ?? {}),
+          ts: Date.now(),
+        },
+      });
+    },
+    resolveStripeEnv: () => {
+      const env: Record<string, string | undefined> = {};
+      const masterKeyRaw = (process.env.ORGOPS_MASTER_KEY ?? "").trim();
+      if (!masterKeyRaw) return env;
+      try {
+        const masterKey = parseMasterKey(masterKeyRaw);
+        const rows = orm
+          .select({ name: schema.secrets.name, ciphertext: schema.secrets.ciphertext_b64 })
+          .from(schema.secrets)
+          .where(
+            and(
+              inArray(schema.secrets.scope_type, ["public", "app", "PUBLIC"]),
+              inArray(schema.secrets.name, [
+                "STRIPE_SECRET_KEY",
+                "STRIPE_WEBHOOK_SECRET",
+                "STRIPE_API_BASE_URL",
+              ]),
+            ),
+          )
+          .all() as Array<{ name: string; ciphertext: string }>;
+        for (const row of rows) {
+          env[row.name] = decryptSecret(masterKey, row.ciphertext);
+        }
+      } catch {
+        // Ignore decryption failure when master key is unavailable.
+      }
+      return env;
+    },
+    listSkills: () => {
+      const merged = SKILL_ROOTS.flatMap((root) => listSkills(root));
+      return merged
+        .filter((skill, idx, arr) => arr.findIndex((c) => c.name === skill.name) === idx)
+        .map((skill) => ({
+          name: skill.name,
+          description: skill.description,
+          path: skill.path,
+        }));
+    },
+  });
+  registerMeetingRoutes(app as any, {
+    jsonResponse,
+    insertEvent,
+    access,
+    baseUrlFallback: `http://127.0.0.1:${process.env.PORT ?? "8787"}`,
+    resolveProviderEnv: () => {
+      const env: Record<string, string | undefined> = {};
+      const masterKeyRaw = (process.env.ORGOPS_MASTER_KEY ?? "").trim();
+      if (!masterKeyRaw) return env;
+      try {
+        const masterKey = parseMasterKey(masterKeyRaw);
+        const wantedKeys = [
+          "ORGOPS_MEETING_PROVIDER",
+          "ATTENDEE_API_URL",
+          "ATTENDEE_API_KEY",
+          "RECALL_API_KEY",
+          "RECALL_REGION",
+          "RECALL_API_URL",
+          "MEETING_BRIDGE_URL",
+          "MEETING_BRIDGE_TOKEN",
+        ];
+        const rows = orm
+          .select({ name: schema.secrets.name, ciphertext: schema.secrets.ciphertext_b64 })
+          .from(schema.secrets)
+          .where(
+            and(
+              inArray(schema.secrets.scope_type, ["public", "app", "PUBLIC"]),
+              inArray(schema.secrets.name, wantedKeys),
+            ),
+          )
+          .all() as Array<{ name: string; ciphertext: string }>;
+        for (const row of rows) {
+          env[row.name] = decryptSecret(masterKey, row.ciphertext);
+        }
+      } catch {
+        // Ignore secret decryption issues if master key is invalid/missing.
+      }
+      return env;
+    },
+  });
 
   registerSecretsRoutes(app as any, {
     orm,
@@ -957,9 +1069,91 @@ export function createApp(config: AppConfig = {}) {
     access,
     requireAuth,
     requireRunnerAuth,
+    billingPriceFetch: config.billingPriceFetch,
+  });
+  registerNotificationRoutes(app as any, {
+    orm,
+    bus,
+    access,
+    jsonResponse,
+    requireAuth,
+    registerEventObserver,
   });
 
-  return { app, db, bus, injectWebSocket, voiceTranscriber, recurringScheduler };
+  const retentionConfig = readEventRetentionConfig();
+  const eventRetention =
+    process.env.NODE_ENV !== "test" && !process.env.VITEST
+      ? startEventRetention(db, retentionConfig, { dataDir: DATA_DIR })
+      : null;
+
+  app.post("/api/admin/retention/run", requireAuth, async (c) => {
+    const user = (c as any).get("user") as RequestUser | undefined;
+    if (!user || (user.username === "runner" && user.runnerScope?.mode === "SCOPED")) {
+      return jsonResponse(c, { error: "Forbidden" }, 403);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { retentionDays?: unknown };
+    const overrideDays =
+      typeof body.retentionDays === "number" && body.retentionDays > 0
+        ? body.retentionDays
+        : retentionConfig.retentionDays || 30;
+    const result = await pruneExpiredTelemetry(db, {
+      ...retentionConfig,
+      retentionDays: overrideDays,
+      dataDir: DATA_DIR,
+    });
+    return jsonResponse(c, result);
+  });
+
+  app.get("/api/admin/retention/archives", requireAuth, (c) => {
+    const user = (c as any).get("user") as RequestUser | undefined;
+    if (!user || (user.username === "runner" && user.runnerScope?.mode === "SCOPED")) {
+      return jsonResponse(c, { error: "Forbidden" }, 403);
+    }
+    const archiveDir = resolveRetentionArchiveDir({
+      archiveDir: retentionConfig.archiveDir,
+      dataDir: DATA_DIR,
+    });
+    return jsonResponse(c, {
+      archiveDir,
+      retentionDays: retentionConfig.retentionDays,
+      archives: listRetentionArchives(archiveDir),
+    });
+  });
+
+  app.get("/api/admin/retention/archives/:filename", requireAuth, (c) => {
+    const user = (c as any).get("user") as RequestUser | undefined;
+    if (!user || (user.username === "runner" && user.runnerScope?.mode === "SCOPED")) {
+      return jsonResponse(c, { error: "Forbidden" }, 403);
+    }
+    const filename = c.req.param("filename");
+    const archiveDir = resolveRetentionArchiveDir({
+      archiveDir: retentionConfig.archiveDir,
+      dataDir: DATA_DIR,
+    });
+    const filePath = resolveRetentionArchiveFile(archiveDir, filename);
+    if (!filePath) return jsonResponse(c, { error: "Archive not found" }, 404);
+    const bytes = readFileSync(filePath);
+    if (c.req.query("format") === "jsonl") {
+      const text = gunzipSync(bytes).toString("utf8");
+      return new Response(text, {
+        status: 200,
+        headers: {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "cache-control": "private, no-store",
+        },
+      });
+    }
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "content-type": "application/gzip",
+        "content-disposition": `attachment; filename="${filename}"`,
+        "cache-control": "private, no-store",
+      },
+    });
+  });
+
+  return { app, db, bus, injectWebSocket, voiceTranscriber, recurringScheduler, eventRetention };
 }
 
 const SYSTEM_AGENT_NAME = "system";
@@ -971,6 +1165,7 @@ const DEFAULT_MODEL_NAME_BY_PROVIDER = {
   mistral: "mistral-small-latest",
   liquid: "lfm3",
   google: "gemini-4-neon",
+  bedrock: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
 } as const;
 
 const PROVIDER_API_KEY_ENV = {
@@ -980,6 +1175,7 @@ const PROVIDER_API_KEY_ENV = {
   mistral: "MISTRAL_API_KEY",
   liquid: "LIQUID_API_KEY",
   google: "GOOGLE_API_KEY",
+  bedrock: "AWS_BEARER_TOKEN_BEDROCK",
 } as const;
 
 type SystemAgentProvider = keyof typeof DEFAULT_MODEL_NAME_BY_PROVIDER;
@@ -992,6 +1188,13 @@ function normalizeSystemAgentProvider(raw: string): SystemAgentProvider | null {
   if (normalized === "mistral" || normalized === "mistralai") return "mistral";
   if (normalized === "liquid" || normalized === "liquidai") return "liquid";
   if (normalized === "google" || normalized === "gemini") return "google";
+  if (
+    normalized === "bedrock" ||
+    normalized === "aws-bedrock" ||
+    normalized === "amazon-bedrock"
+  ) {
+    return "bedrock";
+  }
   return null;
 }
 
@@ -999,6 +1202,9 @@ function readSeedProviderApiKey(secretName: string) {
   const primary = (process.env[secretName] ?? "").trim();
   if (primary) return primary;
   if (secretName === "GOOGLE_API_KEY") return (process.env.GEMINI_API_KEY ?? "").trim();
+  if (secretName === "AWS_BEARER_TOKEN_BEDROCK") {
+    return (process.env.AWS_ACCESS_KEY_ID ?? "").trim();
+  }
   return "";
 }
 

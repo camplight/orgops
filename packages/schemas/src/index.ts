@@ -2,6 +2,8 @@ import { z } from "zod";
 import { ModelCapabilitiesSchema } from "./model-capabilities";
 export * from "./event-shapes";
 export * from "./model-capabilities";
+export * from "./agent-policies";
+export * from "./plugins";
 
 export const EventStatusSchema = z.enum([
   "PENDING",

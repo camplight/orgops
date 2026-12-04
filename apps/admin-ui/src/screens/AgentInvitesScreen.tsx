@@ -7,6 +7,7 @@ type AgentInvitesScreenProps = {
   invites: AgentInvite[];
   channels: Channel[];
   humans: Human[];
+  skills?: Array<{ name: string; description?: string }>;
   currentHumanId: string | null;
   onCreateInvite: (input: {
     agentName: string;
@@ -15,6 +16,7 @@ type AgentInvitesScreenProps = {
     runnerScopeMode: "SCOPED" | "GLOBAL";
     allowChannelExpansion: boolean;
     channelIds: string[];
+    enabledSkills?: string[];
     expiresAt?: number;
   }) => Promise<AgentInvite>;
   onRevokeInvite: (id: string) => Promise<void>;
@@ -38,6 +40,7 @@ export function AgentInvitesScreen({
   invites,
   channels,
   humans,
+  skills = [],
   currentHumanId,
   onCreateInvite,
   onRevokeInvite,
@@ -51,6 +54,7 @@ export function AgentInvitesScreen({
   const [visibility, setVisibility] = useState<"PUBLIC" | "PRIVATE">("PUBLIC");
   const [ownerHumanId, setOwnerHumanId] = useState<string | null>(currentHumanId);
   const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>([]);
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [runnerScopeMode, setRunnerScopeMode] = useState<"SCOPED" | "GLOBAL">("SCOPED");
   const [allowChannelExpansion, setAllowChannelExpansion] = useState(false);
   const [channelQuery, setChannelQuery] = useState("");
@@ -59,6 +63,7 @@ export function AgentInvitesScreen({
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
   const [selectedInviteId, setSelectedInviteId] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [latestInviteLink, setLatestInviteLink] = useState<{
     inviteName: string;
     link: string;
@@ -113,11 +118,13 @@ export function AgentInvitesScreen({
     setCreateDrawerOpen(false);
     setChannelsOpen(false);
     setSelectedInviteId(null);
+    setCreateError(null);
   };
 
   const openCreateDrawer = () => {
     setSelectedInviteId(null);
     setOwnerHumanId(currentHumanId);
+    setCreateError(null);
     setCreateDrawerOpen(true);
   };
 
@@ -141,23 +148,29 @@ export function AgentInvitesScreen({
 
   const handleCreate = async () => {
     const trimmedAgentName = agentName.trim();
-    if (!trimmedAgentName) return;
+    if (!trimmedAgentName) {
+      setCreateError("Agent name is required.");
+      return;
+    }
     if (!/^[a-zA-Z0-9._-]{1,80}$/.test(trimmedAgentName)) {
-      setStatus("Agent name must match ^[a-zA-Z0-9._-]{1,80}$.");
+      setCreateError("Agent name must be 1-80 characters using only letters, numbers, '.', '_', or '-'.");
       return;
     }
     if (visibility === "PRIVATE" && !ownerHumanId) {
-      setStatus("Choose an owner for private invites.");
+      setCreateError("Choose an owner for private invites.");
+      return;
+    }
+    const expiresAt =
+      expiresAtIso.trim().length > 0 ? new Date(expiresAtIso).getTime() : undefined;
+    if (expiresAt !== undefined && !Number.isFinite(expiresAt)) {
+      setCreateError("Enter a valid expiration date and time.");
       return;
     }
     setBusy(true);
     setStatus(null);
+    setCreateError(null);
     setLatestInviteLink(null);
     try {
-      const expiresAt =
-        expiresAtIso.trim().length > 0
-          ? new Date(expiresAtIso).getTime()
-          : undefined;
       const created = await onCreateInvite({
         agentName: trimmedAgentName,
         visibility,
@@ -166,6 +179,7 @@ export function AgentInvitesScreen({
         allowChannelExpansion:
           runnerScopeMode === "SCOPED" && (channelExpansionRequired || allowChannelExpansion),
         channelIds: selectedChannelIds,
+        enabledSkills: selectedSkills,
         ...(expiresAt ? { expiresAt } : {}),
       });
       setStatus(`Created invite "${created.name}" for ${created.agentName}.`);
@@ -178,13 +192,16 @@ export function AgentInvitesScreen({
       setRunnerScopeMode("SCOPED");
       setAllowChannelExpansion(false);
       setSelectedChannelIds([]);
+      setSelectedSkills([]);
       setChannelQuery("");
       setChannelsOpen(false);
       setExpiresAtIso("");
       closeDrawers();
       await onRefresh();
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Failed to create invite.");
+      const message = error instanceof Error ? error.message : "Failed to create invite.";
+      setCreateError(message);
+      setStatus(message);
     } finally {
       setBusy(false);
     }
@@ -445,18 +462,32 @@ export function AgentInvitesScreen({
               Close
             </Button>
           </div>
-          <div className="space-y-3 px-4 py-4">
+          <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
             <div className="text-sm text-slate-400">
               Enter one agent name. Invite name is auto-generated from this name + timestamp.
             </div>
+            {createError ? (
+              <div
+                role="alert"
+                className="rounded border border-rose-700/60 bg-rose-950/60 px-3 py-2 text-xs text-rose-200"
+              >
+                {createError}
+              </div>
+            ) : null}
             <Label>
               Agent name
               <Input
                 className="mt-1"
                 placeholder="ClaudeWorker01"
                 value={agentName}
-                onChange={(event) => setAgentName(event.target.value)}
+                onChange={(event) => {
+                  setAgentName(event.target.value);
+                  if (createError) setCreateError(null);
+                }}
               />
+              <div className="mt-1 text-xs text-slate-500">
+                1-80 characters: letters, numbers, <code>.</code>, <code>_</code>, or <code>-</code>.
+              </div>
             </Label>
             <Label>
               Agent visibility
@@ -597,8 +628,42 @@ export function AgentInvitesScreen({
                 </span>
               </label>
             )}
+            {skills.length > 0 ? (
+              <div className="space-y-1">
+                <Label>Enabled skills (optional)</Label>
+                <div className="max-h-36 space-y-1 overflow-auto rounded border border-slate-800 bg-slate-900/40 p-2">
+                  {skills.map((skill) => (
+                    <label
+                      key={skill.name}
+                      className="flex cursor-pointer items-center gap-2 text-xs text-slate-200"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedSkills.includes(skill.name)}
+                        onChange={() =>
+                          setSelectedSkills((prev) =>
+                            prev.includes(skill.name)
+                              ? prev.filter((name) => name !== skill.name)
+                              : [...prev, skill.name],
+                          )
+                        }
+                      />
+                      <span>{skill.name}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="text-xs text-slate-500">
+                  Invited wrapped agents can fetch assigned skills via <code>GET /api/skills/:name</code>.
+                </div>
+              </div>
+            ) : null}
           </div>
-          <div className="mt-auto border-t border-slate-800 px-4 py-3">
+          <div className="mt-auto space-y-2 border-t border-slate-800 px-4 py-3">
+            {createError ? (
+              <div role="alert" className="text-xs text-rose-300">
+                {createError}
+              </div>
+            ) : null}
             <Button onClick={() => void handleCreate()} disabled={busy || !agentName.trim()}>
               {busy ? "Creating..." : "Create"}
             </Button>

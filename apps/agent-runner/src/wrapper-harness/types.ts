@@ -73,6 +73,7 @@ export type WrapperHarnessTurnInput = WrapperHarnessReadyInput & {
   channelId: string;
   message: string;
   sessionId: string;
+  abortSignal?: AbortSignal;
 };
 
 export type WrapperHarnessTurnResult = {

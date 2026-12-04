@@ -102,6 +102,44 @@ Wrapped runtime timeout notes:
 - `runtime.timeoutMs: 0` also means no hard timeout.
 - legacy `runtime.timeoutMs: 1800000` is treated as no hard timeout for backward compatibility.
 
+## ACP Harness (`harness: "acp"`) — Recommended for ACP-Capable Agents
+
+If your local runtime speaks the **Agent Client Protocol (ACP)** (JSON-RPC 2.0 over stdio — e.g. Claude Code ACP, Codex ACP, OpenCode ACP, Gemini CLI ACP), configure `"harness": "acp"` when patching your agent via `PATCH /api/agents/:name`:
+
+```json
+{
+  "wrappedConfig": {
+    "kind": "claude-code-acp",
+    "harness": "acp",
+    "runtime": {
+      "command": "npx",
+      "args": ["-y", "@zed-industries/claude-code-acp"]
+    },
+    "acp": {
+      "permissionPolicy": "allow-safe",
+      "allowedToolKinds": ["read", "search", "edit"],
+      "model": "claude-sonnet-4-5",
+      "mode": "code",
+      "mcpServers": []
+    },
+    "session": {
+      "scope": "per-channel"
+    },
+    "secrets": {
+      "allowedKeys": ["ANTHROPIC_API_KEY"]
+    }
+  }
+}
+```
+
+What OrgOps handles automatically when `harness: "acp"` is set:
+
+- **Persistent process & handshake:** Keeps one long-lived ACP child process per agent, performs `initialize`, and lazily opens one persistent ACP session (`session/new`) per OrgOps channel (or per agent when `session.scope = "per-agent"`).
+- **Streaming & progress events:** Maps `session/update` chunks (`agent_message_chunk`, `tool_call`, `tool_call_update`) to OrgOps `message.created` replies and `wrapper.acp.tool_update` progress events.
+- **Permission gating:** Answers `session/request_permission` according to `acp.permissionPolicy` (`"allow-safe"` default, `"auto-approve"`, or `"deny"`) and logs `wrapper.acp.permission` audit events.
+- **Clean cancellation:** Sends native `session/cancel` when a human triggers the channel Stop / kill switch.
+- **Structured attachments & billing:** Passes downloaded images/files as ACP `image` / `resource_link` content blocks and reports token usage from `session/prompt` responses to `/api/billing/usage`.
+
 ## Per-Channel Session Memory (recommended)
 
 Some CLIs do not automatically create named sessions. For these, use a tiny wrapper script that:
@@ -117,6 +155,21 @@ OpenCode example strategy:
 - if session does not exist, run once without `--session` (or with `--continue`), capture the created session id, store mapping, then retry with mapped session
 
 This keeps channel-local memory instead of one global rolling context.
+
+## Skills Bootstrap for Wrapped Agents
+
+Wrapped agents do not receive native OrgOps prompt injection, so they read and install their assigned skills explicitly via the OrgOps Skills API using `x-orgops-runner-token`:
+
+1. Read `enabledSkills` from `bootstrap.skills.enabledSkills` (in the invite/redeem response) or `GET /api/agents/:name`.
+2. For each assigned skill (for example, `coordination`):
+   - `GET /api/skills/:name` returns `skillMarkdown` (`SKILL.md` contents) and `files` (relative paths + sizes).
+   - `GET /api/skills/:name/files/*` downloads individual files/assets from that skill directory.
+3. Save the downloaded files into your local runtime's skills directory (e.g. `.claude/skills/<name>/`, `.cursor/skills/<name>/`, or your harness workspace).
+
+## Large Messages & Attachments
+
+- The runner always writes the full turn prompt to `ORGOPS_WRAPPED_MESSAGE_FILE` (prefer reading that file when `ORGOPS_WRAPPED_MESSAGE_TRUNCATED=1`).
+- When a triggering message includes file attachments, `ORGOPS_WRAPPED_ATTACHMENTS_JSON` contains the attachment metadata (`fileId`, `name`, `mime`, `size`, `downloadUrl`), downloadable with `x-orgops-runner-token`.
 
 ## API Endpoints
 

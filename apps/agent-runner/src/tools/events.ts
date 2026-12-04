@@ -307,6 +307,18 @@ const recurringDeleteSchema = z.object({
   scheduleId: z.string().min(1),
 });
 
+const notificationsListSchema = z.object({
+  status: z.enum(["unread", "read", "all"]).default("unread"),
+  channelId: z.string().min(1).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+});
+
+const notificationsReadSchema = z.object({
+  notificationId: z.string().min(1).optional(),
+  channelId: z.string().min(1).optional(),
+  all: z.boolean().optional(),
+});
+
 export const eventsToolDefs: ToolDef[] = [
   [
     "events_emit",
@@ -337,6 +349,16 @@ export const eventsToolDefs: ToolDef[] = [
     "events_scheduled_update",
     "Update a scheduled event (reschedule and/or update payload text). Requires eventId and at least one update field.",
     scheduledUpdateSchema,
+  ],
+  [
+    "events_notifications_list",
+    "List notifications in this agent's inbox (mentions, replies, targeted events, direct messages). Useful to catch up on missed activity across channels.",
+    notificationsListSchema,
+  ],
+  [
+    "events_notifications_read",
+    "Mark one notification (notificationId) or all notifications (all=true, optional channelId) as read in this agent's inbox.",
+    notificationsReadSchema,
   ],
   [
     "events_scheduled_delete",
@@ -1481,6 +1503,51 @@ export async function execute(
     });
     const event = await response.json();
     return { channelId, event };
+  }
+
+  if (tool === "events_notifications_list") {
+    const parsedResult = parseToolArgs(tool, notificationsListSchema, args);
+    if (!parsedResult.ok) return { error: parsedResult.error };
+    const parsed = parsedResult.data;
+    const params = new URLSearchParams({
+      status: parsed.status,
+      agentName: ctx.agent.name,
+    });
+    if (parsed.channelId) params.set("channelId", parsed.channelId);
+    if (parsed.limit) params.set("limit", String(parsed.limit));
+    const response = await ctx.apiFetch(`/api/notifications?${params.toString()}`);
+    if (!response.ok) {
+      return { error: `Failed to list notifications (${response.status})` };
+    }
+    return response.json();
+  }
+
+  if (tool === "events_notifications_read") {
+    const parsedResult = parseToolArgs(tool, notificationsReadSchema, args);
+    if (!parsedResult.ok) return { error: parsedResult.error };
+    const parsed = parsedResult.data;
+    if (parsed.notificationId) {
+      const response = await ctx.apiFetch(
+        `/api/notifications/${encodeURIComponent(parsed.notificationId)}/read?agentName=${encodeURIComponent(ctx.agent.name)}`,
+        { method: "POST" },
+      );
+      if (!response.ok) {
+        return { error: `Failed to mark notification read (${response.status})` };
+      }
+      return response.json();
+    }
+    const response = await ctx.apiFetch("/api/notifications/read-all", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        agentName: ctx.agent.name,
+        ...(parsed.channelId ? { channelId: parsed.channelId } : {}),
+      }),
+    });
+    if (!response.ok) {
+      return { error: `Failed to mark notifications read (${response.status})` };
+    }
+    return response.json();
   }
 
   return { error: `Unknown events tool: ${tool}` };

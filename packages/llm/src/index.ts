@@ -9,8 +9,10 @@ import {
   isOpenAIRealtimeModel,
   splitRealtimeInstructions,
 } from "./openai-realtime";
+import { generateWithBedrock } from "./bedrock";
 
 export { isOpenAIRealtimeModel } from "./openai-realtime";
+export { signAwsV4Request, buildBedrockCanonicalUri, generateWithBedrock } from "./bedrock";
 
 export type LlmMessage = ModelMessage;
 
@@ -95,6 +97,13 @@ const PROVIDER_SECRET_ENV_KEYS = [
   "OPENAI_COMPATIBLE_BASE_URL",
   "GOOGLE_API_KEY",
   "GEMINI_API_KEY",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_BEDROCK_ENDPOINT",
 ] as const;
 
 function normalizeToolsForSdk(tools?: Record<string, LlmTool>) {
@@ -221,6 +230,15 @@ function normalizeProvider(provider: string) {
   if (normalized === "liquidai") return "liquid";
   if (normalized === "gemini") return "google";
   if (normalized === "openai_compatible" || normalized === "openai-compatible") return "openai-compatible";
+  if (
+    normalized === "bedrock" ||
+    normalized === "aws-bedrock" ||
+    normalized === "aws_bedrock" ||
+    normalized === "amazon-bedrock" ||
+    normalized === "amazon_bedrock"
+  ) {
+    return "bedrock";
+  }
   return normalized;
 }
 
@@ -239,10 +257,27 @@ function splitSystemMessages(messages: LlmMessage[]) {
   for (const message of messages) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textFromContent(message.content);
-      if (text) systemBlocks.push(text);
+      if (!text) continue;
+      // Keep leading system instructions in `system`, but preserve post-conversation system
+      // events (e.g. process.output, process.exited, scheduled triggers) in chronological order
+      // as user turns so providers like Google Gemini never see a request ending on `assistant`.
+      if (nonSystemMessages.length === 0) {
+        systemBlocks.push(text);
+      } else {
+        nonSystemMessages.push({ role: "user", content: text });
+      }
       continue;
     }
     nonSystemMessages.push(message);
+  }
+  if (
+    nonSystemMessages.length > 0 &&
+    nonSystemMessages[nonSystemMessages.length - 1]?.role === "assistant"
+  ) {
+    nonSystemMessages.push({
+      role: "user",
+      content: "Continue based on the latest system context and channel state.",
+    });
   }
   return {
     system: systemBlocks.length > 0 ? systemBlocks.join("\n\n") : undefined,
@@ -395,11 +430,20 @@ export async function generate(
     return { text: "LLM stub response.", toolCalls: [], toolResults: [] };
   }
 
-  const [rawProvider, modelName] = modelId.split(":");
+  const separator = modelId.indexOf(":");
+  const rawProvider = separator > 0 ? modelId.slice(0, separator) : "";
+  const modelName = separator > 0 ? modelId.slice(separator + 1) : "";
   if (!rawProvider || !modelName) {
     throw new Error(`Invalid modelId format: ${modelId}. Expected "provider:model".`);
   }
   const provider = normalizeProvider(rawProvider);
+
+  if (provider === "bedrock") {
+    const result = await generateWithBedrock(modelName, messages, options, env, {
+      toolJsonSchema: toolParametersJsonSchema,
+    });
+    return { ...result, usage: normalizeUsage(result.usage) };
+  }
 
   if (provider === "openai" && isOpenAIRealtimeModel(modelName)) {
     const splitRealtime = splitRealtimeInstructions(messages);

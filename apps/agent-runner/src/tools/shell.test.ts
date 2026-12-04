@@ -296,7 +296,48 @@ describe("shell tool", () => {
     await execute(ctx, "shell_start", { cmd: 'node -e "console.log(1)"', cwd: workspace });
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect(emitted.find((event) => event.type === "process.started")?.status).toBeUndefined();
+    expect(posted.find((call) => call.path.endsWith("/output"))?.status).toBe("DELIVERED");
     expect(posted.find((call) => call.path.endsWith("/exit"))?.status).toBeUndefined();
+  });
+
+  it("supports opt-in wakeOnOutput on shell_start with burst debouncing", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
+    createdDirs.push(workspace);
+    const ctx = createTestContext(workspace, {});
+    const emitted: Array<{ type: string; status?: string; payload?: Record<string, unknown> }> = [];
+    const posted: Array<{ path: string; status?: string; text?: string }> = [];
+    ctx.emitEvent = async (event) => {
+      emitted.push(event as { type: string; status?: string; payload?: Record<string, unknown> });
+    };
+    ctx.apiFetch = async (path, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      posted.push({ path, status: body.status, text: body.text });
+      return new Response("{}", { status: 200 });
+    };
+
+    const result = (await execute(ctx, "shell_start", {
+      cmd: 'node -e "process.stdout.write(\\"line-1\\n\\"); setTimeout(() => process.stdout.write(\\"line-2\\n\\"), 40); setTimeout(() => process.stdout.write(\\"line-3\\n\\"), 80); setTimeout(() => process.exit(0), 500);"',
+      cwd: workspace,
+      wakeOnOutput: true,
+      wakeDebounceMs: 250,
+    })) as { processId: string; wakeOnOutput?: boolean };
+    expect(result.wakeOnOutput).toBe(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const outputPosts = posted.filter((call) => call.path.endsWith("/output"));
+    expect(outputPosts.length).toBeGreaterThanOrEqual(2);
+    // Leading chunk wakes immediately (status undefined), rapid follow-up chunks within debounce are DELIVERED.
+    expect(outputPosts[0]?.status).toBeUndefined();
+    expect(outputPosts.slice(1).every((call) => call.status === "DELIVERED")).toBe(true);
+    // One coalesced trailing wake event fires after the debounce window settles.
+    expect(
+      emitted.some(
+        (event) =>
+          event.type === "process.output" &&
+          event.status === undefined &&
+          event.payload?.coalesced === true,
+      ),
+    ).toBe(true);
   });
 
   it("captures a fast command that exits while process registration is pending", async () => {

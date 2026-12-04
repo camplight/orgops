@@ -27,7 +27,7 @@ type RunnerScopeMode = "SCOPED" | "GLOBAL";
 
 const PUBLIC_REPO_URL = "https://github.com/camplight/orgops";
 
-function wrappedInviteBootstrap(agentName: string) {
+function wrappedInviteBootstrap(agentName: string, enabledSkills: string[] = []) {
   return {
     youAre:
       "You are a WRAPPED OrgOps agent. OrgOps is a self-hosted control plane; an agent-runner on a host owns your lifecycle and will exec your local runtime. You are not a native CLASSIC/RLM agent. You can call the OrgOps HTTP API with the injected runner token.",
@@ -44,9 +44,20 @@ function wrappedInviteBootstrap(agentName: string) {
         "ORGOPS_WRAPPED_AGENT_NAME",
         "ORGOPS_WRAPPED_CHANNEL_ID",
         "ORGOPS_WRAPPED_MESSAGE",
+        "ORGOPS_WRAPPED_MESSAGE_FILE",
+        "ORGOPS_WRAPPED_ATTACHMENTS_JSON",
         "ORGOPS_WRAPPED_WORKSPACE_PATH",
       ],
       note: "After the runner starts you, ORGOPS_API_URL and ORGOPS_RUNNER_TOKEN are in your process env. Send the token as x-orgops-runner-token. A SCOPED token is limited to this agent and invite-approved channels.",
+    },
+    skills: {
+      enabledSkills,
+      agentEndpoint: `/api/agents/${encodeURIComponent(agentName)}`,
+      listEndpoint: "/api/skills",
+      detailEndpointTemplate: "/api/skills/{name}",
+      fileEndpointTemplate: "/api/skills/{name}/files/{path}",
+      instructions:
+        "Inspect enabledSkills on GET /api/agents/{agentName}. For each enabled skill (e.g. coordination), fetch GET /api/skills/{name} to read SKILL.md and its file manifest, download any needed files from GET /api/skills/{name}/files/{path}, and install them into your local runtime's skills directory.",
     },
     discover: {
       repo: PUBLIC_REPO_URL,
@@ -58,11 +69,21 @@ function wrappedInviteBootstrap(agentName: string) {
     wrappedConfigPatchEndpoint: `/api/agents/${encodeURIComponent(agentName)}`,
     wrappedConfigSchema: {
       required: ["runtime.command"],
+      harnesses: {
+        command: "Default per-turn CLI invocation (stdin/env -> stdout).",
+        acp: "Persistent Agent Client Protocol (JSON-RPC 2.0 over stdio: initialize, session/new, session/prompt, session/cancel, session/update, session/request_permission). Recommended for ACP-capable agents (Claude Code ACP, Codex ACP, Gemini CLI, OpenCode, etc.).",
+      },
       optional: [
         "kind",
         "harness",
+        "runtime.args",
         "runtime.parse",
         "runtime.timeoutMs",
+        "acp.permissionPolicy",
+        "acp.allowedToolKinds",
+        "acp.mode",
+        "acp.model",
+        "acp.mcpServers",
         "setup.*",
         "source.*",
         "sidecars[]",
@@ -247,6 +268,7 @@ function toInviteApi(
 ) {
   const base = inviteBaseUrl.replace(/\/+$/, "");
   const channelIds = parseStringArraySafe(row.channel_ids_json);
+  const enabledSkills = parseStringArraySafe(row.enabled_skills_json);
   const allowChannelExpansion = inviteAllowsChannelExpansion(row);
   return {
     id: row.id,
@@ -256,6 +278,7 @@ function toInviteApi(
     runnerScopeMode: normalizeRunnerScopeMode(row.runner_scope_mode),
     tokenPrefix: row.token_prefix,
     channelIds,
+    enabledSkills,
     allowChannelExpansion,
     maxUses: row.max_uses,
     useCount: row.use_count,
@@ -431,6 +454,7 @@ export function registerAgentInviteRoutes(app: Hono<any>, deps: AgentInvitesDeps
       }
     }
     const generated = generateAgentInviteToken();
+    const enabledSkills = parseChannelIds(body.enabledSkills);
     const id = randomUUID();
     orm
       .insert(schema.agentInvites)
@@ -442,6 +466,7 @@ export function registerAgentInviteRoutes(app: Hono<any>, deps: AgentInvitesDeps
         token_hash: generated.hash,
         token_prefix: generated.prefix,
         channel_ids_json: JSON.stringify(channelIds),
+        enabled_skills_json: JSON.stringify(enabledSkills),
         allow_channel_expansion: allowChannelExpansion ? 1 : 0,
         runner_scope_mode: runnerScopeMode,
         wrapped_config_json: JSON.stringify(wrappedConfigParsed.value),
@@ -688,10 +713,14 @@ export function registerAgentInviteRoutes(app: Hono<any>, deps: AgentInvitesDeps
         visibility: normalizeAgentVisibility(invite.agent_visibility),
         runnerScopeMode: normalizeRunnerScopeMode(invite.runner_scope_mode),
         channelIds: parseStringArraySafe(invite.channel_ids_json),
+        enabledSkills: parseStringArraySafe(invite.enabled_skills_json),
         allowChannelExpansion: inviteAllowsChannelExpansion(invite),
         expiresAt: invite.expires_at,
       },
-      bootstrap: wrappedInviteBootstrap(invite.agent_name),
+      bootstrap: wrappedInviteBootstrap(
+        invite.agent_name,
+        parseStringArraySafe(invite.enabled_skills_json),
+      ),
       redeemEndpoint: `/api/agent-invites/public/${encodeURIComponent(token)}/redeem`,
     });
   });
@@ -807,12 +836,13 @@ export function registerAgentInviteRoutes(app: Hono<any>, deps: AgentInvitesDeps
           last_heartbeat_at: null,
           created_at: now,
           updated_at: now,
-          enabled_skills_json: "[]",
+          enabled_skills_json: invite.enabled_skills_json ?? "[]",
           always_preloaded_skills_json: "[]",
           wrapped_config_json: JSON.stringify(wrappedConfig),
         })
         .run();
     } else {
+      const inviteSkills = parseStringArraySafe(invite.enabled_skills_json);
       orm
         .update(schema.agents)
         .set({
@@ -822,6 +852,9 @@ export function registerAgentInviteRoutes(app: Hono<any>, deps: AgentInvitesDeps
           visibility: inviteVisibility,
           owner_human_id: inviteOwnerHumanId,
           wrapped_config_json: JSON.stringify(wrappedConfig),
+          ...(inviteSkills.length > 0
+            ? { enabled_skills_json: JSON.stringify(inviteSkills) }
+            : {}),
           assigned_runner_id: runnerId,
           desired_state: existingAgent.desired_state ?? "STOPPED",
           updated_at: now,
@@ -896,6 +929,7 @@ export function registerAgentInviteRoutes(app: Hono<any>, deps: AgentInvitesDeps
         mode: "WRAPPED",
         visibility: normalizeAgentVisibility(invite.agent_visibility),
         assignedRunnerId: runnerId,
+        enabledSkills: parseStringArraySafe(invite.enabled_skills_json),
       },
       endpoints: {
         apiBaseUrl: inviteBaseUrl,
@@ -903,7 +937,10 @@ export function registerAgentInviteRoutes(app: Hono<any>, deps: AgentInvitesDeps
         heartbeat: `/api/runners/${encodeURIComponent(runnerId)}/heartbeat`,
         patchAgent: `/api/agents/${encodeURIComponent(invite.agent_name)}`,
       },
-      bootstrap: wrappedInviteBootstrap(invite.agent_name),
+      bootstrap: wrappedInviteBootstrap(
+        invite.agent_name,
+        parseStringArraySafe(invite.enabled_skills_json),
+      ),
       docs: {
         setupGuideUrl: `${PUBLIC_REPO_URL}/blob/main/docs/WRAPPED_AGENT_INVITES.md`,
         specUrl: `${PUBLIC_REPO_URL}/blob/main/docs/SPEC.md`,

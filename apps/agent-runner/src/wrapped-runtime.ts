@@ -15,6 +15,7 @@ import {
   stopAllWrappedSidecars,
   stopWrappedAgentSidecars,
 } from "./wrapper-harness/command";
+import { stopAcpAgent, stopAllAcpAgents } from "./wrapper-harness/acp";
 import type { WrapperRuntimeContext } from "./wrapper-harness/types";
 
 const setupCache = new Map<string, Promise<void>>();
@@ -29,12 +30,20 @@ function clearWrappedSetupCache(agentName: string) {
 
 export async function stopWrappedAgentRuntime(agentName: string) {
   clearWrappedSetupCache(agentName);
-  return stopWrappedAgentSidecars(agentName);
+  const [sidecarsStopped, acpStopped] = await Promise.all([
+    stopWrappedAgentSidecars(agentName),
+    stopAcpAgent(agentName),
+  ]);
+  return sidecarsStopped + (acpStopped ? 1 : 0);
 }
 
 export async function stopAllWrappedRuntimes() {
   setupCache.clear();
-  return stopAllWrappedSidecars();
+  const [sidecarsResult, acpStopped] = await Promise.all([
+    stopAllWrappedSidecars(),
+    stopAllAcpAgents(),
+  ]);
+  return { stopped: sidecarsResult.stopped + acpStopped };
 }
 
 export async function ensureWrappedAgentReady(
@@ -65,6 +74,7 @@ export async function runWrappedAgentTurn(
   ctx: WrapperRuntimeContext,
   agent: Agent,
   events: Event[],
+  options?: { abortSignal?: AbortSignal },
 ) {
   const triggerEvent = events[events.length - 1];
   const channelId = triggerEvent?.channelId;
@@ -97,6 +107,7 @@ export async function runWrappedAgentTurn(
       channelId,
       message,
       sessionId,
+      abortSignal: options?.abortSignal,
     });
   } catch (error) {
     const detail = error as {

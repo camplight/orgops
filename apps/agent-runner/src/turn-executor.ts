@@ -49,6 +49,7 @@ import {
 } from "./prompt-composer";
 import { recordLlmUsage } from "./billing";
 import { getLatestContextBoundary } from "./context-boundary";
+import { resolveTurnModel } from "./model-router";
 import { TURN_CANCEL_EVENT_TYPE, type ActiveTurnCancel, type TurnCancellations } from "./turn-cancel";
 import { listLatestChannelEvents } from "./channel-events";
 import { boundCurrentEventMessages, compactCurrentEvent, truncateToBudget } from "./current-event-budget";
@@ -651,11 +652,40 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         },
         agent,
         events,
+        { abortSignal },
       );
       await emitTurnEvent("agent.turn.completed", { runtime: "wrapped" });
       return done();
     }
     const injectionEnv = await input.api.getPackageSecretsEnv(agent.name, channelId);
+    if (agent.modelRouter?.enabled !== false && agent.modelRouter) {
+      const savedModelId = agent.modelId;
+      const routingDecision = await resolveTurnModel({
+        agent,
+        events,
+        env: injectionEnv,
+        apiFetch: input.api.apiFetch,
+        channelId,
+        triggerEventId: triggerEvent.id,
+      });
+      if (routingDecision.modelId !== savedModelId) {
+        agent = {
+          ...agent,
+          modelId: routingDecision.modelId,
+          modelCapabilities: routingDecision.capabilities,
+        };
+      }
+      await emitTurnEvent("agent.turn.model_routed", {
+        selectedModelId: routingDecision.modelId,
+        savedModelId,
+        brokerKind: routingDecision.brokerKind,
+        reason: routingDecision.reason,
+        ...(routingDecision.confidence !== undefined
+          ? { confidence: routingDecision.confidence }
+          : {}),
+        fallbackUsed: routingDecision.fallbackUsed,
+      });
+    }
     const channelRecord = await input.api.getChannelRecord(channelId);
     const soul = typeof agent.soulContents === "string" ? agent.soulContents : "";
     const resolvedSkillRoots = (() => {

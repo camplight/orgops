@@ -987,7 +987,7 @@ Shutdown behavior:
 
 Current tool families exposed to models:
 
-- `shell_run` (timeout enforced; default 45s; accepts `timeoutMs`; force-kills on timeout). Its output is returned in the tool result, so its `process.started`/`process.output`/`process.exited` events are recorded as `DELIVERED` channel history and never start a new turn, including after a runner restart or once the runner's recent-turn window no longer covers them. `shell_start` processes keep pending lifecycle events, so their exit wakes the agent.
+- `shell_run` (timeout enforced; default 45s; accepts `timeoutMs`; force-kills on timeout). Its output is returned in the tool result, so its `process.started`/`process.output`/`process.exited` events are recorded as `DELIVERED` channel history and never start a new turn, including after a runner restart or once the runner's recent-turn window no longer covers them. `shell_start` processes record `process.output` as `DELIVERED` by default (inspectable via UI & `shell_tail`) while keeping `process.exited` pending so completion wakes the agent; passing `wakeOnOutput: true` (with optional `wakeDebounceMs`, 250–60000ms, default 3000ms) opts a background watcher into debounced output wakeups.
 - `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_mkdir`, `fs_rm`, `fs_move`
 - `shell_start`, `shell_stop`, `shell_status`, `shell_tail`
   - shell commands receive `ORGOPS_AGENT_NAME`, `ORGOPS_AGENT_WORKSPACE` (resolved workspace path), `ORGOPS_CHANNEL_ID` (the channel the turn runs in, when it has one), and the agent's resolved secrets as env
@@ -1316,3 +1316,32 @@ it on a host.
   redundant `channel.recent` summarizations when the 10-minute window's
   meaningful event set is unchanged, and caps summarization output tokens via
   `ORGOPS_MEMORY_SUMMARY_MAX_TOKENS` (default `4096`).
+
+## Agent Policies, Model Routing, Plugins, ACP, Bedrock, Notifications & Meetings
+
+- **Per-agent policies & turn model router (migration `058_agent_policies_and_router.sql`):**
+  - `agents.tool_policy_json`: optional capability presets (`chat-only`, `read-only`, `workspace-dev`, `full`, `comms`, `exec`, `delegate`) and glob `allow`/`deny` tool lists enforced fail-closed in `apps/agent-runner/src/tools/index.ts` with anti-escalation checks in `tools/agents.ts`, configurable directly in `admin-ui`.
+  - `agents.shell_env_policy_json`: per-agent wildcard `allowedKeys`/`deniedKeys` for `shell_run`/`shell_start` while default-denying internal runner & provider secrets, configurable directly in `admin-ui`.
+  - `agents.model_router_json`: per-turn model routing (`llm`, `system-one`, or generic `http` adapters) with deterministic capability pre-filtering, turn-scoped override, `agent.turn.model_routed` telemetry, broker billing, and structured controls in `admin-ui`.
+- **Unified notifications (migration `059_notifications.sql`):**
+  - `channel_subscriptions.notify_mode` (`ALL` | `TARGETED` | `MUTED`) and `notifications` inbox table updated from `insertEvent()`, exposed via `/api/notifications*`, `/api/channels/:id/notification-settings`, live WS `notification.created`, runner tools `events_notifications_list`/`events_notifications_read`, and the `user-ui` header bell.
+- **Wrapped skills & invites (migration `060_agent_invite_skills.sql`):**
+  - `agent_invites.enabled_skills_json`, `GET /api/skills/:name`, and `GET /api/skills/:name/files/*` accessible to `SCOPED` runner tokens; `user-ui` exposes invite creation/management via the sidebar **Invite agent** modal. Invite bootstrap (`wrappedInviteBootstrap`) and `docs/WRAPPED_AGENT_INVITES.md` document `harness: "acp"` so ACP-capable invited agents can self-configure it.
+- **Event retention with mandatory archive-before-delete (migration `061_event_retention_indexes.sql`):**
+  - Batched background telemetry & spilled-blob pruning (`apps/api/src/event-retention.ts`) always writes pruned `events` (with spilled payload blobs rehydrated from disk before unlinking), `process_output`, and `processes` rows into gzipped JSONL archives under `<dataDir>/archives/events/` (or `ORGOPS_EVENT_RETENTION_ARCHIVE_DIR`) prior to deleting from SQLite; fails safe without deleting if archiving fails. Exposed via `POST /api/admin/retention/run`, `GET /api/admin/retention/archives`, and `GET /api/admin/retention/archives/:filename` (`?format=jsonl`).
+- **Lean plugin hooks & runner recovery:**
+  - `ORGOPS_PLUGINS` (`packages/schemas/src/plugins.ts`) registers global event shapes, runner tool families, event routing (`shouldHandleEvent`), turn isolation (`shouldIsolateTurn`), `onTurnComplete`, `onDrain`, and `recoverableEventTypes`.
+  - `apps/agent-runner/src/orphaned-turns.ts` & `drain.ts` reconcile orphaned turns on startup and perform graceful `SIGTERM`/`SIGINT` drain (`ORGOPS_RUNNER_DRAIN_MS`).
+- **ACP wrapper harness (`apps/agent-runner/src/wrapper-harness/acp.ts`):**
+  - Registered alongside `command.ts` (`harness: "acp"`), speaking JSON-RPC 2.0 over stdio (`initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/update`, `session/request_permission`) with per-channel sessions, OrgOps permission gating (`wrapper.acp.permission`), progress events (`wrapper.acp.tool_update`), and `/api/billing/usage` reporting.
+- **AWS Bedrock (`packages/llm/src/bedrock.ts`):**
+  - Native AWS Bedrock Converse API support (`bedrock:<modelId>`, preserving colons in model IDs) with `AWS_BEARER_TOKEN_BEDROCK` or AWS SigV4 (`AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` + optional `AWS_SESSION_TOKEN`) and seeded Bedrock pricing.
+- **Channel kill switch & Federated Paid Marketplace (migration `062_marketplace_federation_billing.sql`):**
+  - `POST /api/channels/:id/stop` & `GET /api/channels/:id/active-turns` halt all running CLASSIC and WRAPPED agent turns in a channel, wired to the `user-ui` header Stop button.
+  - `GET /api/marketplace` & `POST /api/marketplace/install` serve curated blueprints, local skills, and subscribed remote catalogs (`marketplace_catalogs` via `GET/POST/DELETE /api/marketplace/catalogs`).
+  - Sellers publish agents onto their public distributable catalog URL (`GET /api/marketplace/public-catalog.json`, CORS-enabled) via `GET/POST/DELETE /api/marketplace/listings` with `free`, `per_turn_credits`, or `subscription` pricing.
+  - Buyers hire remote agents via `POST /api/marketplace/hire-remote` (generates a `SCOPED` invite and calls seller's `POST /api/marketplace/public/hire`). Paid hires create a Stripe Checkout Session (`apps/api/src/stripe-client.ts`, resolving `STRIPE_SECRET_KEY`/`STRIPE_WEBHOOK_SECRET` from env or live encrypted `public` OrgOps secrets); signed `checkout.session.completed` webhooks (`POST /api/marketplace/public/stripe-webhook`) idempotently credit `marketplace_wallets` (in USD micros) and auto-redeem the buyer's scoped invite. Per-turn micropayment deductions run via `POST /api/marketplace/wallets/charge` (`402` on depletion) and `GET /api/marketplace/wallets`. Exposed via the 3-tab **Discover** modal in `user-ui` (Browse, Remote Catalogs, Publish My Agents).
+- **Google Meet & Microsoft Teams bridge (`apps/api/src/routes/meetings.ts`, `skills/meeting-agent/`):**
+  - `/api/meetings/join`, `/api/meetings`, `/api/meetings/:id/{chat,speak,leave}`, and secret-authenticated `/api/meetings/webhook/:id` bridge self-hosted open-source Attendee, Recall.ai, custom webhook workers, or stub calls into OrgOps channels via `meeting.*` events. Provider credentials (`ATTENDEE_API_URL`, `ATTENDEE_API_KEY`, etc.) resolve live from encrypted `public` OrgOps secrets without restarting the API; `skills/meeting-agent/SKILL.md` documents the self-hosted Attendee setup playbook for agents.
+- **Billing price sync:**
+  - `POST /api/billing/prices/sync` & `GET /api/billing/prices/sync/status` refresh pricing deterministically from OpenRouter + optional `ORGOPS_BILLING_PRICE_FEED_URL` with searchable/sortable billing tables in `admin-ui`.

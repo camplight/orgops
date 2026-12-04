@@ -1,4 +1,9 @@
-import type { ModelCapabilities } from "@orgops/schemas";
+import type {
+  AgentModelRouter,
+  AgentShellEnvPolicy,
+  AgentToolPolicy,
+  ModelCapabilities,
+} from "@orgops/schemas";
 
 export type Agent = {
   id?: string;
@@ -22,6 +27,9 @@ export type Agent = {
     | "OFF";
   mode?: "CLASSIC" | "RLM_REPL" | "WRAPPED";
   wrappedConfig?: Record<string, unknown>;
+  toolPolicy?: AgentToolPolicy | null;
+  shellEnvPolicy?: AgentShellEnvPolicy | null;
+  modelRouter?: AgentModelRouter | null;
   modelId: string;
   modelCapabilities?: ModelCapabilities;
   desiredState: string;

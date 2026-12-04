@@ -1500,6 +1500,7 @@ export default function App() {
           invites={data.agentInvites}
           channels={data.channels}
           humans={data.humans}
+          skills={data.skills}
           currentHumanId={userId}
           onCreateInvite={async (input) => {
             const res = await data.apiFetch("/api/agent-invites", {

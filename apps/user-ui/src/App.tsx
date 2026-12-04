@@ -3,6 +3,7 @@ import {
   type ChangeEvent,
   type ClipboardEvent,
   type CSSProperties,
+  type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
   useEffect,
   useMemo,
@@ -15,8 +16,13 @@ import type { Agent, AuthMe, Channel, ChannelParticipant, ChannelShare, EventRow
 import { CommandPalette, type PaletteChannel } from "./CommandPalette";
 import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
+import { InlineSensitiveSpan } from "./InlineSensitiveSpan";
+import { NotificationsBell } from "./NotificationsBell";
+import { AgentInvitesModal } from "./AgentInvitesModal";
+import { MarketplaceModal } from "./MarketplaceModal";
 import { hasJsonRenderBlock, splitJsonRenderMarkdown } from "./jsonRenderMarkdown";
 import { hasSecretInputBlock, splitSecretInputMarkdown } from "./secretInputMarkdown";
+import { hasInlineSensitiveData, splitInlineSensitiveText } from "./inlineSensitiveMarkdown";
 import {
   createLevelMeter,
   pickVoiceMimeType,
@@ -557,6 +563,53 @@ function participantAgentStatus(participant: ChannelParticipant, agents: Agent[]
 const COMPOSER_MIN_HEIGHT = 56;
 const COMPOSER_MAX_VIEWPORT_SHARE = 0.6;
 const COMPOSER_HEIGHT_STORAGE_KEY = "orgops.user-ui.composerHeight";
+const CHANNEL_DRAFTS_STORAGE_KEY = "orgops.user-ui.channelDrafts.v1";
+const MAX_STORED_CHANNEL_DRAFTS = 100;
+const MAX_STORED_DRAFT_CHARS = 50_000;
+
+function readStoredChannelDrafts(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(CHANNEL_DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "string" && value.length > 0) {
+        result[key] = value.slice(0, MAX_STORED_DRAFT_CHARS);
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function readStoredChannelDraft(channelId: string | null): string {
+  if (!channelId) return "";
+  return readStoredChannelDrafts()[channelId] ?? "";
+}
+
+function writeStoredChannelDraft(channelId: string | null, value: string) {
+  if (!channelId) return;
+  try {
+    const drafts = readStoredChannelDrafts();
+    if (!value) {
+      delete drafts[channelId];
+    } else {
+      delete drafts[channelId];
+      drafts[channelId] = value.slice(0, MAX_STORED_DRAFT_CHARS);
+      const keys = Object.keys(drafts);
+      while (keys.length > MAX_STORED_CHANNEL_DRAFTS) {
+        const oldest = keys.shift();
+        if (oldest) delete drafts[oldest];
+      }
+    }
+    window.localStorage.setItem(CHANNEL_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // Ignore storage quota or private-mode failures.
+  }
+}
 
 function readStoredComposerHeight(): number | null {
   try {
@@ -992,7 +1045,10 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerUserHeightRef = useRef<number | null>(readStoredComposerHeight());
+  const composerDragDepthRef = useRef(0);
   const [composerResizing, setComposerResizing] = useState(false);
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const [notificationsRefreshSignal, setNotificationsRefreshSignal] = useState(0);
   const voiceRecorderRef = useRef<MediaRecorder | null>(null);
   const voiceStreamRef = useRef<MediaStream | null>(null);
   const voiceChunksRef = useRef<Blob[]>([]);
@@ -1006,6 +1062,8 @@ export default function App() {
   const resolvedVoiceChunkIdsRef = useRef<Set<string>>(new Set());
   const messagesPinnedToBottomRef = useRef(true);
   const messagesAutoScrollUntilRef = useRef(0);
+  const lastMessagesScrollTopRef = useRef(0);
+  const messagesTouchStartYRef = useRef<number | null>(null);
   const voicePlaybackQueueRef = useRef<string[]>([]);
   const voicePlaybackActiveRef = useRef<HTMLAudioElement | null>(null);
   const liveVoiceStreamRef = useRef<MediaStream | null>(null);
@@ -1078,6 +1136,9 @@ export default function App() {
   const [showConversationDialog, setShowConversationDialog] = useState(false);
   const [showParticipantsDialog, setShowParticipantsDialog] = useState(false);
   const [showChannelManageDialog, setShowChannelManageDialog] = useState(false);
+  const [showAgentInvitesModal, setShowAgentInvitesModal] = useState(false);
+  const [showMarketplaceModal, setShowMarketplaceModal] = useState(false);
+  const [stoppingChannelTurns, setStoppingChannelTurns] = useState(false);
   const [draftHasText, setDraftHasText] = useState(false);
   const [username, setUsername] = useState("");
   const [userId, setUserId] = useState<string | null>(null);
@@ -1310,16 +1371,39 @@ export default function App() {
   const pendingVoiceForChannel = pendingVoiceNotes.filter((note) => note.channelId === activeChannelId);
   const pendingVoiceMessages = pendingVoiceForChannel.filter((note) => note.mode === "message");
 
-  const agentIsThinking = useMemo(() => {
-    let activeTurns = 0;
+  const activeRunningAgents = useMemo(() => {
+    const runningByAgent = new Map<string, boolean>();
     for (const event of events) {
-      if (event.type === "agent.turn.started") activeTurns += 1;
-      if (event.type === "agent.turn.completed" || event.type === "agent.turn.failed") {
-        activeTurns = Math.max(0, activeTurns - 1);
+      if (!event.source?.startsWith("agent:")) continue;
+      const agentName = event.source.slice("agent:".length);
+      if (event.type === "agent.turn.started") {
+        runningByAgent.set(agentName, true);
+      } else if (event.type === "agent.turn.completed" || event.type === "agent.turn.failed") {
+        runningByAgent.set(agentName, false);
       }
     }
-    return activeTurns > 0;
+    return [...runningByAgent.entries()]
+      .filter(([, running]) => running)
+      .map(([name]) => name);
   }, [events]);
+
+  const agentIsThinking = activeRunningAgents.length > 0;
+
+  async function handleStopChannelTurns() {
+    if (!activeChannelId || stoppingChannelTurns) return;
+    setStoppingChannelTurns(true);
+    try {
+      await apiJson(`/channels/${encodeURIComponent(activeChannelId)}/stop`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to stop running turns.");
+    } finally {
+      setStoppingChannelTurns(false);
+    }
+  }
   const maxChannelBillingBasis = useMemo(() => {
     return Math.max(
       0,
@@ -1629,11 +1713,17 @@ export default function App() {
 
   function scrollMessagesToBottom(behavior: ScrollBehavior = "smooth") {
     messagesPinnedToBottomRef.current = true;
-    messagesAutoScrollUntilRef.current = performance.now() + 800;
+    messagesAutoScrollUntilRef.current = behavior === "smooth" ? performance.now() + 600 : 0;
     window.requestAnimationFrame(() => {
+      if (!messagesPinnedToBottomRef.current) return;
       const panel = messagesPanelRef.current;
       if (!panel) return;
-      panel.scrollTo({ top: panel.scrollHeight, behavior });
+      if (behavior === "auto") {
+        panel.scrollTop = panel.scrollHeight;
+        lastMessagesScrollTopRef.current = panel.scrollTop;
+      } else {
+        panel.scrollTo({ top: panel.scrollHeight, behavior });
+      }
     });
   }
 
@@ -1774,7 +1864,7 @@ export default function App() {
       if (!options?.scrollToBottom && hasNewTimelineEvents && channelId === activeChannelIdRef.current) {
         if (isMessagesPanelNearBottom()) {
           setHasNewMessagesBelow(false);
-          scrollMessagesToBottom();
+          scrollMessagesToBottom("auto");
         } else {
           setHasNewMessagesBelow(true);
         }
@@ -2008,7 +2098,7 @@ export default function App() {
       if (hiddenUiAction) return;
       if (shouldAutoScroll) {
         setHasNewMessagesBelow(false);
-        scrollMessagesToBottom();
+        scrollMessagesToBottom("auto");
       } else {
         setHasNewMessagesBelow(true);
       }
@@ -2325,9 +2415,13 @@ export default function App() {
       };
       ws.onmessage = (raw) => {
         try {
-          const parsed = JSON.parse(String(raw.data)) as WsServerEventMessage;
+          const parsed = JSON.parse(String(raw.data)) as
+            | WsServerEventMessage
+            | { type: "notification.created"; data?: unknown };
           if (parsed.type === "event" && parsed.data) {
             handleIncomingRealtimeEvent(parsed.data);
+          } else if (parsed.type === "notification.created") {
+            setNotificationsRefreshSignal((n) => n + 1);
           }
         } catch {
           // Ignore malformed payloads from background topics.
@@ -2569,6 +2663,7 @@ export default function App() {
         })
       });
       draftRef.current = "";
+      writeStoredChannelDraft(activeChannelId, "");
       if (composerTextareaRef.current) {
         composerTextareaRef.current.value = "";
         resizeComposerTextarea(composerTextareaRef.current);
@@ -2590,6 +2685,70 @@ export default function App() {
     } finally {
       setSending(false);
     }
+  }
+
+  useEffect(() => {
+    const saved = readStoredChannelDraft(activeChannelId);
+    draftRef.current = saved;
+    if (composerTextareaRef.current) {
+      composerTextareaRef.current.value = saved;
+      resizeComposerTextarea(composerTextareaRef.current);
+    }
+    setDraftHasText(Boolean(saved.trim()));
+  }, [activeChannelId]);
+
+  function handleComposerDragEnter(event: ReactDragEvent<HTMLFormElement>) {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    composerDragDepthRef.current += 1;
+    if (activeChannel && !activeChannel.archivedAt && activeChannelCanPost && !sending) {
+      setComposerDragOver(true);
+    }
+  }
+
+  function handleComposerDragOver(event: ReactDragEvent<HTMLFormElement>) {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect =
+      activeChannel && !activeChannel.archivedAt && activeChannelCanPost && !sending
+        ? "copy"
+        : "none";
+  }
+
+  function handleComposerDragLeave(event: ReactDragEvent<HTMLFormElement>) {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    composerDragDepthRef.current = Math.max(0, composerDragDepthRef.current - 1);
+    if (composerDragDepthRef.current === 0) {
+      setComposerDragOver(false);
+    }
+  }
+
+  function handleComposerDrop(event: ReactDragEvent<HTMLFormElement>) {
+    composerDragDepthRef.current = 0;
+    setComposerDragOver(false);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    if (!activeChannel || activeChannel.archivedAt || !activeChannelCanPost || sending) return;
+    uploadFiles(files);
+  }
+
+  function wrapSelectionAsHiddenSensitive() {
+    const textarea = composerTextareaRef.current;
+    if (!textarea) return;
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? textarea.value.length;
+    const selected = textarea.value.slice(start, end) || "secret";
+    const wrapped = `||${selected}||`;
+    const nextValue = `${textarea.value.slice(0, start)}${wrapped}${textarea.value.slice(end)}`;
+    textarea.value = nextValue;
+    draftRef.current = nextValue;
+    writeStoredChannelDraft(activeChannelId, nextValue);
+    setDraftHasText(Boolean(nextValue.trim()));
+    resizeComposerTextarea(textarea);
+    textarea.focus();
+    textarea.setSelectionRange(start + 2, start + 2 + selected.length);
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -2905,10 +3064,21 @@ export default function App() {
     }
   }
 
+  function unpinMessagesAutoScroll() {
+    messagesPinnedToBottomRef.current = false;
+    messagesAutoScrollUntilRef.current = 0;
+  }
+
   function handleMessagesScroll() {
+    const panel = messagesPanelRef.current;
+    const currentScrollTop = panel?.scrollTop ?? 0;
+    const scrolledUp = currentScrollTop < lastMessagesScrollTopRef.current - 2;
+    lastMessagesScrollTopRef.current = currentScrollTop;
+
     const atBottom = isMessagesPanelScrolledToBottom();
-    // Smooth auto-scrolls pass through intermediate positions; those are not the user scrolling away.
-    if (performance.now() >= messagesAutoScrollUntilRef.current) {
+    if (scrolledUp && !atBottom) {
+      unpinMessagesAutoScroll();
+    } else if (performance.now() >= messagesAutoScrollUntilRef.current) {
       messagesPinnedToBottomRef.current = atBottom;
     }
     if (hasNewMessagesBelow && atBottom) {
@@ -4143,14 +4313,42 @@ export default function App() {
         </section>
 
         <section className="sidebar-section start-conversation">
-          <button
-            className="new-conversation-button"
-            onClick={() => setShowConversationDialog(true)}
-            title="New conversation"
-          >
-            <i className="sidebar-rail-icon" aria-hidden="true">+</i>
-            <span>New conversation</span>
-          </button>
+          <div className="sidebar-action-row">
+            <button
+              className="new-conversation-button"
+              onClick={() => setShowConversationDialog(true)}
+              title="New conversation"
+            >
+              <i className="sidebar-rail-icon" aria-hidden="true">+</i>
+              <span>New conversation</span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-icon-action-btn"
+              onClick={() => setShowMarketplaceModal(true)}
+              title="Discover & marketplace"
+              aria-label="Discover agents and skills"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="sidebar-icon-action-btn"
+              onClick={() => setShowAgentInvitesModal(true)}
+              title="Invite an agent"
+              aria-label="Invite an external or wrapped agent"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <line x1="19" y1="8" x2="19" y2="14" />
+                <line x1="22" y1="11" x2="16" y2="11" />
+              </svg>
+            </button>
+          </div>
         </section>
 
         <section className="sidebar-section account-actions">
@@ -4198,7 +4396,7 @@ export default function App() {
           <div>
             <span>Workspace</span>
             <div className="workspace-title-row">
-              <h1>{channelLabel(activeChannel, username)}</h1>
+              <h1 title={channelLabel(activeChannel, username)}>{channelLabel(activeChannel, username)}</h1>
             </div>
             <p>
               {activeChannel?.archivedAt
@@ -4209,6 +4407,27 @@ export default function App() {
             </p>
           </div>
           <div className="channel-actions">
+            {activeChannel && activeChannelCanPost && activeRunningAgents.length > 0 ? (
+              <button
+                type="button"
+                className="channel-kill-switch-button"
+                disabled={stoppingChannelTurns}
+                onClick={() => void handleStopChannelTurns()}
+                title={`Stop active agent turns: ${activeRunningAgents.join(", ")}`}
+              >
+                {stoppingChannelTurns
+                  ? "Stopping..."
+                  : activeRunningAgents.length === 1
+                    ? `Stop ${activeRunningAgents[0]}`
+                    : `Stop all (${activeRunningAgents.length})`}
+              </button>
+            ) : null}
+            <NotificationsBell
+              authenticated={authenticated}
+              activeChannelId={activeChannelId}
+              refreshSignal={notificationsRefreshSignal}
+              onSelectChannel={(nextChannelId) => selectChannel(nextChannelId)}
+            />
             {activeChannel && activeChannelManageable ? (
               <button type="button" onClick={() => setShowChannelManageDialog(true)}>
                 Manage channel
@@ -4238,6 +4457,19 @@ export default function App() {
             className={`messages-panel${isConversationEmpty ? " messages-panel-empty" : ""}`}
             ref={messagesPanelRef}
             onScroll={handleMessagesScroll}
+            onWheel={(event) => {
+              if (event.deltaY < 0) unpinMessagesAutoScroll();
+            }}
+            onTouchStart={(event) => {
+              messagesTouchStartYRef.current = event.touches[0]?.clientY ?? null;
+            }}
+            onTouchMove={(event) => {
+              const startY = messagesTouchStartYRef.current;
+              const currentY = event.touches[0]?.clientY;
+              if (startY !== null && currentY !== undefined && currentY - startY > 4) {
+                unpinMessagesAutoScroll();
+              }
+            }}
           >
             {!messagesLoading && hasOlderMessages ? (
               <button
@@ -4353,22 +4585,46 @@ export default function App() {
                                     spec={secretPart.spec}
                                   />
                                 ) : (
-                                  <ReactMarkdown
-                                    remarkPlugins={[remarkGfm]}
-                                    components={{
-                                      a: ({ node: _node, ...props }) => (
-                                        <a {...props} target="_blank" rel="noreferrer" />
-                                      )
-                                    }}
-                                    key={`${event.id}-markdown-${jsonIndex}-${secretIndex}`}
-                                  >
-                                    {secretPart.text}
-                                  </ReactMarkdown>
+                                  splitInlineSensitiveText(secretPart.text).map((inlinePart, inlineIndex) =>
+                                    inlinePart.kind === "sensitive" ? (
+                                      <InlineSensitiveSpan
+                                        key={`${event.id}-inline-sensitive-${jsonIndex}-${secretIndex}-${inlineIndex}`}
+                                        value={inlinePart.value}
+                                        label={inlinePart.label}
+                                      />
+                                    ) : (
+                                      <ReactMarkdown
+                                        remarkPlugins={[remarkGfm]}
+                                        components={{
+                                          a: ({ node: _node, ...props }) => (
+                                            <a {...props} target="_blank" rel="noreferrer" />
+                                          )
+                                        }}
+                                        key={`${event.id}-markdown-${jsonIndex}-${secretIndex}-${inlineIndex}`}
+                                      >
+                                        {inlinePart.text}
+                                      </ReactMarkdown>
+                                    )
+                                  )
                                 )
                               )
                             )
                           )}
                         </div>
+                      ) : hasInlineSensitiveData(text) ? (
+                        <p className="message-inline-sensitive-line">
+                          {splitInlineSensitiveText(text).map((inlinePart, inlineIndex) =>
+                            inlinePart.kind === "sensitive" ? (
+                              <InlineSensitiveSpan
+                                key={`${event.id}-plain-sensitive-${inlineIndex}`}
+                                value={inlinePart.value}
+                                label={inlinePart.label}
+                              />
+                            ) : (
+                              <span key={`${event.id}-plain-text-${inlineIndex}`}>{inlinePart.text}</span>
+                            )
+                          )}
+                        </p>
                       ) : (
                         <p>{text}</p>
                       )}
@@ -4542,9 +4798,18 @@ export default function App() {
           ) : null}
 
           <form
-            className={`composer${isConversationEmpty ? " composer-compact" : ""}${composerResizing ? " is-resizing" : ""}`}
+            className={`composer${isConversationEmpty ? " composer-compact" : ""}${composerResizing ? " is-resizing" : ""}${composerDragOver ? " is-drag-over" : ""}`}
             onSubmit={handleSubmit}
+            onDragEnter={handleComposerDragEnter}
+            onDragOver={handleComposerDragOver}
+            onDragLeave={handleComposerDragLeave}
+            onDrop={handleComposerDrop}
           >
+          {composerDragOver ? (
+            <div className="composer-drop-hint" aria-live="polite">
+              Drop files to attach to this message
+            </div>
+          ) : null}
           {!isConversationEmpty ? (
             <div
               className="composer-resize-handle"
@@ -4751,12 +5016,18 @@ export default function App() {
             ref={composerTextareaRef}
             onChange={(event) => {
               draftRef.current = event.target.value;
+              writeStoredChannelDraft(activeChannelId, event.target.value);
               const nextHasText = Boolean(event.target.value.trim());
               setDraftHasText((current) => (current === nextHasText ? current : nextHasText));
               resizeComposerTextarea(event.currentTarget);
             }}
             onPaste={handleComposerPaste}
             onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "h") {
+                event.preventDefault();
+                wrapSelectionAsHiddenSensitive();
+                return;
+              }
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 event.currentTarget.form?.requestSubmit();
@@ -4829,6 +5100,17 @@ export default function App() {
                       }}
                     >
                       Attach files
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-secondary"
+                      disabled={!activeChannel || Boolean(activeChannel.archivedAt) || !activeChannelCanPost || sending}
+                      onClick={() => {
+                        setVoiceMenuOpen(false);
+                        wrapSelectionAsHiddenSensitive();
+                      }}
+                    >
+                      Hide sensitive inline (||…||)
                     </button>
                     {hasVoiceControls ? voiceControls : null}
                   </div>
@@ -5430,6 +5712,23 @@ export default function App() {
           </section>
         </div>
       ) : null}
+
+      <AgentInvitesModal
+        open={showAgentInvitesModal}
+        onClose={() => setShowAgentInvitesModal(false)}
+        activeChannelId={activeChannelId}
+        channels={activeChannels.map((ch) => ({ id: ch.id, name: ch.name }))}
+      />
+
+      <MarketplaceModal
+        open={showMarketplaceModal}
+        onClose={() => setShowMarketplaceModal(false)}
+        activeChannelId={activeChannelId}
+        activeChannelName={activeChannel?.name ?? null}
+        onInstalled={() => {
+          void loadShell();
+        }}
+      />
     </main>
   );
 }

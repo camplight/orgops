@@ -1,0 +1,585 @@
+import { createHash, createHmac } from "node:crypto";
+import type { GenerateOptions, GenerateResult, LlmMessage, LlmTool, LlmUsage } from "./index";
+
+export type BedrockEnv = Record<string, string | undefined>;
+
+export type BedrockGenerateDeps = {
+  toolJsonSchema: (tool: LlmTool) => Promise<Record<string, unknown>>;
+  fetchImpl?: typeof fetch;
+  now?: () => Date;
+};
+
+type BedrockContentBlock =
+  | { text: string }
+  | { image: { format: "png" | "jpeg" | "gif" | "webp"; source: { bytes: string } } }
+  | { toolUse: { toolUseId: string; name: string; input: Record<string, unknown> } }
+  | {
+      toolResult: {
+        toolUseId: string;
+        content: Array<{ text?: string; json?: unknown }>;
+        status?: "success" | "error";
+      };
+    };
+
+type BedrockMessage = {
+  role: "user" | "assistant";
+  content: BedrockContentBlock[];
+};
+
+function sha256Hex(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function hmacSha256(key: string | Buffer, data: string): Buffer {
+  return createHmac("sha256", key).update(data, "utf8").digest();
+}
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/**
+ * AWS SigV4 canonical URI for non-S3 services (including `bedrock`):
+ * each path segment must be URI-encoded again so already-encoded chars like `%3A`
+ * become `%253A` in the canonical request.
+ */
+export function buildBedrockCanonicalUri(pathname: string): string {
+  if (!pathname || pathname === "/") return "/";
+  return pathname
+    .split("/")
+    .map((segment) => encodeRfc3986(segment))
+    .join("/");
+}
+
+export function buildCanonicalQueryString(searchParams: URLSearchParams): string {
+  const entries: Array<[string, string]> = [];
+  for (const [key, value] of searchParams.entries()) {
+    entries.push([encodeRfc3986(key), encodeRfc3986(value)]);
+  }
+  entries.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+  return entries.map(([k, v]) => `${k}=${v}`).join("&");
+}
+
+export function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
+  const iso = date.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  return {
+    amzDate: iso,
+    dateStamp: iso.slice(0, 8),
+  };
+}
+
+export function signAwsV4Request(input: {
+  method: string;
+  url: string;
+  body: string;
+  region: string;
+  service: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+  contentType?: string;
+  now?: Date;
+}): Record<string, string> {
+  const parsed = new URL(input.url);
+  const { amzDate, dateStamp } = formatAmzDate(input.now ?? new Date());
+  const payloadHash = sha256Hex(input.body);
+  const headersToSign: Record<string, string> = {
+    "content-type": input.contentType ?? "application/json",
+    host: parsed.host,
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate,
+  };
+  if (input.sessionToken) {
+    headersToSign["x-amz-security-token"] = input.sessionToken;
+  }
+
+  const sortedHeaderKeys = Object.keys(headersToSign).sort();
+  const canonicalHeaders = sortedHeaderKeys
+    .map((key) => `${key}:${headersToSign[key].trim().replace(/\s+/g, " ")}\n`)
+    .join("");
+  const signedHeaders = sortedHeaderKeys.join(";");
+
+  const canonicalRequest = [
+    input.method.toUpperCase(),
+    buildBedrockCanonicalUri(parsed.pathname),
+    buildCanonicalQueryString(parsed.searchParams),
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+
+  const credentialScope = `${dateStamp}/${input.region}/${input.service}/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const kDate = hmacSha256(`AWS4${input.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, input.region);
+  const kService = hmacSha256(kRegion, input.service);
+  const kSigning = hmacSha256(kService, "aws4_request");
+  const signature = createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+
+  const headers: Record<string, string> = {
+    "Content-Type": input.contentType ?? "application/json",
+    "X-Amz-Date": amzDate,
+    "X-Amz-Content-Sha256": payloadHash,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${input.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+  if (input.sessionToken) {
+    headers["X-Amz-Security-Token"] = input.sessionToken;
+  }
+  return headers;
+}
+
+function inferImageFormat(mediaType?: string): "png" | "jpeg" | "gif" | "webp" {
+  const normalized = (mediaType ?? "").toLowerCase();
+  if (normalized.includes("png")) return "png";
+  if (normalized.includes("gif")) return "gif";
+  if (normalized.includes("webp")) return "webp";
+  return "jpeg";
+}
+
+function encodeImageToBase64(image: unknown, mediaType?: string): {
+  format: "png" | "jpeg" | "gif" | "webp";
+  bytes: string;
+} | null {
+  if (typeof image === "string") {
+    const dataUrlMatch = /^data:image\/([a-z0-9+.-]+);base64,(.+)$/i.exec(image.trim());
+    if (dataUrlMatch) {
+      return {
+        format: inferImageFormat(dataUrlMatch[1]),
+        bytes: dataUrlMatch[2],
+      };
+    }
+    if (!image.startsWith("http://") && !image.startsWith("https://")) {
+      return {
+        format: inferImageFormat(mediaType),
+        bytes: image,
+      };
+    }
+    return null;
+  }
+  if (image instanceof Uint8Array) {
+    return {
+      format: inferImageFormat(mediaType),
+      bytes: Buffer.from(image).toString("base64"),
+    };
+  }
+  if (image instanceof ArrayBuffer) {
+    return {
+      format: inferImageFormat(mediaType),
+      bytes: Buffer.from(new Uint8Array(image)).toString("base64"),
+    };
+  }
+  return null;
+}
+
+function toBedrockMessages(messages: LlmMessage[]): {
+  system: Array<{ text: string }>;
+  bedrockMessages: BedrockMessage[];
+} {
+  const system: Array<{ text: string }> = [];
+  const bedrockMessages: BedrockMessage[] = [];
+
+  const pushMessage = (role: "user" | "assistant", blocks: BedrockContentBlock[]) => {
+    if (blocks.length === 0) return;
+    const prev = bedrockMessages[bedrockMessages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      bedrockMessages.push({ role, content: blocks });
+    }
+  };
+
+  for (const message of messages) {
+    if (message.role === "system") {
+      const text =
+        typeof message.content === "string"
+          ? message.content.trim()
+          : (message.content as Array<{ type?: string; text?: string }>)
+              .filter((p) => p.type === "text" && typeof p.text === "string")
+              .map((p) => p.text)
+              .join("\n")
+              .trim();
+      if (text) system.push({ text });
+      continue;
+    }
+
+    if (message.role === "user") {
+      const blocks: BedrockContentBlock[] = [];
+      if (typeof message.content === "string") {
+        if (message.content) blocks.push({ text: message.content });
+      } else if (Array.isArray(message.content)) {
+        for (const part of message.content as unknown as Array<Record<string, unknown>>) {
+          if (part.type === "text" && typeof part.text === "string" && part.text) {
+            blocks.push({ text: part.text });
+          } else if (part.type === "image") {
+            const encoded = encodeImageToBase64(part.image, part.mediaType as string | undefined);
+            if (encoded) {
+              blocks.push({
+                image: {
+                  format: encoded.format,
+                  source: { bytes: encoded.bytes },
+                },
+              });
+            }
+          }
+        }
+      }
+      pushMessage("user", blocks);
+      continue;
+    }
+
+    if (message.role === "assistant") {
+      const blocks: BedrockContentBlock[] = [];
+      if (typeof message.content === "string") {
+        if (message.content) blocks.push({ text: message.content });
+      } else if (Array.isArray(message.content)) {
+        for (const part of message.content as unknown as Array<Record<string, unknown>>) {
+          if (part.type === "text" && typeof part.text === "string" && part.text) {
+            blocks.push({ text: part.text });
+          } else if (part.type === "tool-call") {
+            const input =
+              part.input && typeof part.input === "object" && !Array.isArray(part.input)
+                ? (part.input as Record<string, unknown>)
+                : part.args && typeof part.args === "object" && !Array.isArray(part.args)
+                  ? (part.args as Record<string, unknown>)
+                  : {};
+            blocks.push({
+              toolUse: {
+                toolUseId: String(part.toolCallId ?? ""),
+                name: String(part.toolName ?? ""),
+                input,
+              },
+            });
+          }
+        }
+      }
+      pushMessage("assistant", blocks);
+      continue;
+    }
+
+    if (message.role === "tool") {
+      const blocks: BedrockContentBlock[] = [];
+      const contentArray = Array.isArray(message.content)
+        ? (message.content as Array<Record<string, unknown>>)
+        : [];
+      for (const part of contentArray) {
+        if (part.type !== "tool-result") continue;
+        const output = part.output as Record<string, unknown> | undefined;
+        let resultText = "";
+        let isError = false;
+        if (output && typeof output === "object") {
+          if (output.type === "text" && typeof output.value === "string") {
+            resultText = output.value;
+          } else if (output.type === "json") {
+            resultText = JSON.stringify(output.value);
+          } else if (output.type === "error-text" && typeof output.value === "string") {
+            resultText = output.value;
+            isError = true;
+          } else if (output.type === "error-json") {
+            resultText = JSON.stringify(output.value);
+            isError = true;
+          } else {
+            resultText = JSON.stringify(output);
+          }
+        } else {
+          resultText = JSON.stringify(part.result ?? "");
+        }
+        blocks.push({
+          toolResult: {
+            toolUseId: String(part.toolCallId ?? ""),
+            content: [{ text: resultText || "(empty)" }],
+            status: isError ? "error" : "success",
+          },
+        });
+      }
+      pushMessage("user", blocks);
+    }
+  }
+
+  if (bedrockMessages.length === 0 && system.length > 0) {
+    bedrockMessages.push({
+      role: "user",
+      content: [{ text: system.map((s) => s.text).join("\n\n") }],
+    });
+    system.length = 0;
+  }
+
+  return { system, bedrockMessages };
+}
+
+function addUsage(acc: LlmUsage, raw: Record<string, unknown> | undefined): LlmUsage {
+  if (!raw) return acc;
+  const input = typeof raw.inputTokens === "number" ? raw.inputTokens : 0;
+  const output = typeof raw.outputTokens === "number" ? raw.outputTokens : 0;
+  const total = typeof raw.totalTokens === "number" ? raw.totalTokens : input + output;
+  const cached = typeof raw.cacheReadInputTokens === "number" ? raw.cacheReadInputTokens : 0;
+  return {
+    inputTokens: (acc.inputTokens ?? 0) + input,
+    outputTokens: (acc.outputTokens ?? 0) + output,
+    totalTokens: (acc.totalTokens ?? 0) + total,
+    ...(cached > 0 || (acc.cachedInputTokens ?? 0) > 0
+      ? { cachedInputTokens: (acc.cachedInputTokens ?? 0) + cached }
+      : {}),
+  };
+}
+
+export async function generateWithBedrock(
+  modelName: string,
+  messages: LlmMessage[],
+  options: GenerateOptions,
+  env: BedrockEnv,
+  deps: BedrockGenerateDeps,
+): Promise<GenerateResult> {
+  const region = (env.AWS_REGION || env.AWS_DEFAULT_REGION || "us-east-1").trim();
+  const bearerToken = env.AWS_BEARER_TOKEN_BEDROCK?.trim();
+  const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+  const sessionToken = env.AWS_SESSION_TOKEN?.trim();
+
+  if (!bearerToken && (!accessKeyId || !secretAccessKey)) {
+    throw new Error(
+      "AWS Bedrock requires either AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY.",
+    );
+  }
+
+  const endpointBase = (
+    env.AWS_BEDROCK_ENDPOINT?.trim() || `https://bedrock-runtime.${region}.amazonaws.com`
+  ).replace(/\/+$/, "");
+  const url = `${endpointBase}/model/${encodeURIComponent(modelName)}/converse`;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+
+  const { system, bedrockMessages } = toBedrockMessages(messages);
+  const toolsRecord = options.tools ?? {};
+  const toolEntries = Object.entries(toolsRecord);
+  const toolConfig =
+    toolEntries.length > 0
+      ? {
+          tools: await Promise.all(
+            toolEntries.map(async ([name, tool]) => ({
+              toolSpec: {
+                name,
+                description: tool.description || name,
+                inputSchema: {
+                  json: await deps.toolJsonSchema(tool),
+                },
+              },
+            })),
+          ),
+        }
+      : undefined;
+
+  const maxSteps =
+    options.maxSteps !== undefined && Number.isFinite(options.maxSteps) && options.maxSteps > 0
+      ? Math.floor(options.maxSteps)
+      : 10;
+
+  const allToolCalls: Array<{ toolCallId: string; toolName: string; input: Record<string, unknown> }> = [];
+  const allToolResults: Array<{ toolCallId: string; toolName: string; output: unknown }> = [];
+  const responseMessages: LlmMessage[] = [];
+  let accumulatedUsage: LlmUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  let finalText = "";
+  let finishReason = "stop";
+
+  for (let step = 0; step < maxSteps; step++) {
+    if (step > 0 && options.pullMessages) {
+      const injected = await options.pullMessages();
+      if (injected && injected.length > 0) {
+        const converted = toBedrockMessages(injected);
+        for (const s of converted.system) system.push(s);
+        for (const m of converted.bedrockMessages) {
+          const prev = bedrockMessages[bedrockMessages.length - 1];
+          if (prev && prev.role === m.role) {
+            prev.content.push(...m.content);
+          } else {
+            bedrockMessages.push(m);
+          }
+        }
+      }
+    }
+
+    const inferenceConfig: Record<string, unknown> = {};
+    if (options.temperature !== undefined) inferenceConfig.temperature = options.temperature;
+    if (options.maxTokens !== undefined) inferenceConfig.maxTokens = options.maxTokens;
+
+    const payload: Record<string, unknown> = {
+      messages: bedrockMessages,
+      ...(system.length > 0 ? { system } : {}),
+      ...(Object.keys(inferenceConfig).length > 0 ? { inferenceConfig } : {}),
+      ...(toolConfig ? { toolConfig } : {}),
+    };
+
+    const bodyStr = JSON.stringify(payload);
+    const headers: Record<string, string> = bearerToken
+      ? {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+        }
+      : signAwsV4Request({
+          method: "POST",
+          url,
+          body: bodyStr,
+          region,
+          service: "bedrock",
+          accessKeyId: accessKeyId!,
+          secretAccessKey: secretAccessKey!,
+          sessionToken,
+          now: deps.now?.(),
+        });
+
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: bodyStr,
+      signal: options.abortSignal,
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      throw new Error(
+        `AWS Bedrock Converse failed (${response.status}): ${errText.slice(0, 600)}`,
+      );
+    }
+
+    const data = (await response.json()) as {
+      output?: { message?: { role?: string; content?: BedrockContentBlock[] } };
+      stopReason?: string;
+      usage?: Record<string, unknown>;
+    };
+
+    accumulatedUsage = addUsage(accumulatedUsage, data.usage);
+    finishReason = data.stopReason ?? "end_turn";
+
+    const assistantBlocks = data.output?.message?.content ?? [];
+    bedrockMessages.push({
+      role: "assistant",
+      content: assistantBlocks,
+    });
+
+    const textParts: string[] = [];
+    const stepToolUses: Array<{ toolUseId: string; name: string; input: Record<string, unknown> }> = [];
+    const responseAssistantContent: Array<Record<string, unknown>> = [];
+
+    for (const block of assistantBlocks) {
+      if ("text" in block && typeof block.text === "string") {
+        textParts.push(block.text);
+        responseAssistantContent.push({ type: "text", text: block.text });
+      } else if ("toolUse" in block && block.toolUse) {
+        stepToolUses.push(block.toolUse);
+        responseAssistantContent.push({
+          type: "tool-call",
+          toolCallId: block.toolUse.toolUseId,
+          toolName: block.toolUse.name,
+          input: block.toolUse.input ?? {},
+        });
+      }
+    }
+
+    responseMessages.push({
+      role: "assistant",
+      content: responseAssistantContent as any,
+    });
+
+    finalText = textParts.join("\n").trim();
+
+    if (stepToolUses.length === 0 || finishReason !== "tool_use") {
+      break;
+    }
+
+    const toolResultBlocks: BedrockContentBlock[] = [];
+    const responseToolContent: Array<Record<string, unknown>> = [];
+
+    for (const call of stepToolUses) {
+      allToolCalls.push({
+        toolCallId: call.toolUseId,
+        toolName: call.name,
+        input: call.input ?? {},
+      });
+      const toolDef = toolsRecord[call.name];
+      if (!toolDef || typeof toolDef.execute !== "function") {
+        const errMsg = `Unknown tool: ${call.name}`;
+        toolResultBlocks.push({
+          toolResult: {
+            toolUseId: call.toolUseId,
+            content: [{ text: errMsg }],
+            status: "error",
+          },
+        });
+        responseToolContent.push({
+          type: "tool-result",
+          toolCallId: call.toolUseId,
+          toolName: call.name,
+          output: { type: "error-text", value: errMsg },
+        });
+        continue;
+      }
+
+      try {
+        const result = await toolDef.execute(call.input ?? {});
+        allToolResults.push({
+          toolCallId: call.toolUseId,
+          toolName: call.name,
+          output: result,
+        });
+        const serialized = typeof result === "string" ? result : JSON.stringify(result);
+        toolResultBlocks.push({
+          toolResult: {
+            toolUseId: call.toolUseId,
+            content: [{ text: serialized || "(empty)" }],
+            status: "success",
+          },
+        });
+        responseToolContent.push({
+          type: "tool-result",
+          toolCallId: call.toolUseId,
+          toolName: call.name,
+          output:
+            typeof result === "string"
+              ? { type: "text", value: result }
+              : { type: "json", value: result },
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        toolResultBlocks.push({
+          toolResult: {
+            toolUseId: call.toolUseId,
+            content: [{ text: errMsg }],
+            status: "error",
+          },
+        });
+        responseToolContent.push({
+          type: "tool-result",
+          toolCallId: call.toolUseId,
+          toolName: call.name,
+          output: { type: "error-text", value: errMsg },
+        });
+      }
+    }
+
+    bedrockMessages.push({
+      role: "user",
+      content: toolResultBlocks,
+    });
+    responseMessages.push({
+      role: "tool",
+      content: responseToolContent as any,
+    });
+  }
+
+  return {
+    text: finalText,
+    responseMessages,
+    toolCalls: allToolCalls,
+    toolResults: allToolResults,
+    finishReason,
+    usage: accumulatedUsage,
+    providerMetadata: { bedrock: { region, modelName } },
+  };
+}

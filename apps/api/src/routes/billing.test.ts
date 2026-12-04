@@ -201,4 +201,84 @@ describe("billing routes", () => {
     }
   });
 
+  it("syncs live OpenRouter model pricing and reprices unpriced usage", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "orgops-billing-sync-"));
+    const db = openDb(":memory:");
+    const runnerToken = "runner-billing-sync-token";
+    const mockFetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "acme/live-model-1",
+              pricing: {
+                prompt: "0.000002",
+                completion: "0.000008",
+                input_cache_read: "0.0000005",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const engine = createApp({
+      db,
+      dataDir,
+      adminUser: "admin",
+      adminPass: "admin",
+      runnerToken,
+      systemAgentModel: "",
+      billingPriceFetch: mockFetch as unknown as typeof fetch,
+    });
+    const headers = {
+      "content-type": "application/json",
+      "x-orgops-runner-token": runnerToken,
+    };
+
+    try {
+      const beforeUsage = await engine.app.request("http://localhost/api/billing/usage", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          modelId: "openrouter:acme/live-model-1",
+          inputTokens: 1_000_000,
+          outputTokens: 500_000,
+        }),
+      });
+      expect(await beforeUsage.json()).toMatchObject({ priceFound: false, costUsdMicros: 0 });
+
+      const syncResponse = await engine.app.request("http://localhost/api/billing/prices/sync", {
+        method: "POST",
+        headers,
+      });
+      expect(syncResponse.status).toBe(200);
+      expect(await syncResponse.json()).toMatchObject({
+        syncedCount: 1,
+        sources: [{ name: "openrouter", count: 1 }],
+      });
+
+      const statusResponse = await engine.app.request(
+        "http://localhost/api/billing/prices/sync/status",
+        { headers },
+      );
+      expect(statusResponse.status).toBe(200);
+      expect(await statusResponse.json()).toMatchObject({
+        syncedCount: 1,
+        lastError: null,
+      });
+
+      const orm = createDrizzleDb(db);
+      const repriced = orm
+        .select()
+        .from(schema.llmUsage)
+        .where(eq(schema.llmUsage.model_id, "openrouter:acme/live-model-1"))
+        .get();
+      // 1M * $2 + 0.5M * $8 = $6 = 6_000_000 micros
+      expect(repriced?.cost_usd_micros).toBe(6_000_000);
+    } finally {
+      db.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -62,12 +62,26 @@ export function inferModelCapabilities(providerInput: string, modelNameInput: st
     modelName.includes("gpt-5") ||
     modelName.includes("claude-3") ||
     modelName.includes("claude-4") ||
+    modelName.includes("claude-sonnet-4") ||
+    modelName.includes("claude-opus-4") ||
+    modelName.includes("claude-haiku-4") ||
+    modelName.includes("claude-5") ||
+    modelName.includes("nova-pro") ||
+    modelName.includes("nova-lite") ||
+    modelName.includes("nova-premier") ||
     modelName.includes("mistral") ||
     modelName.includes("pixtral") ||
     modelName.includes("gemini") ||
     (provider === "liquid" && (modelName.includes("vl") || modelName.includes("vision")))
   ) {
     capabilities.imageInput = true;
+  }
+
+  if (
+    (provider === "bedrock" || provider === "aws-bedrock" || provider === "amazon-bedrock") &&
+    (modelName.includes("claude-3") || modelName.includes("claude-4") || modelName.includes("claude-sonnet-4") || modelName.includes("claude-opus-4"))
+  ) {
+    capabilities.contextWindowTokens = 200_000;
   }
 
   if (provider === "openai" && modelName.includes("realtime")) {

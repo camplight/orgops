@@ -258,6 +258,15 @@ export function registerAuthRoutes(app: Hono<any>, deps: AuthDeps) {
     if (c.req.path.startsWith("/api/agent-invites/public/")) {
       return next();
     }
+    if (c.req.path.startsWith("/api/meetings/webhook/")) {
+      return next();
+    }
+    if (
+      c.req.path === "/api/marketplace/public-catalog.json" ||
+      c.req.path.startsWith("/api/marketplace/public/")
+    ) {
+      return next();
+    }
     if (
       /^\/api\/federation\/channels\/[^/]+\/events$/.test(c.req.path) ||
       /^\/api\/federation\/channels\/[^/]+\/participants$/.test(c.req.path) ||
