@@ -1146,12 +1146,12 @@ Security note: wrapped `source`, `setup.command`, and `runtime.command` are host
 - Admin UI build/runtime config:
   - `VITE_API_BASE_URL`
   - `VITE_WS_BASE_URL`
-  - `VITE_UI_BASE_PATH`
+  - `VITE_ADMIN_UI_BASE_PATH` (falls back to `VITE_UI_BASE_PATH`, default `/`)
   - optional runtime override: `window.__ORGOPS_UI_CONFIG__ = { apiBaseUrl, wsBaseUrl }`
 - User UI build/runtime config:
   - `VITE_API_BASE_URL`
   - `VITE_WS_BASE_URL`
-  - `VITE_UI_BASE_PATH`
+  - `VITE_USER_UI_BASE_PATH` (falls back to `VITE_UI_BASE_PATH`, default `/`)
   - optional runtime override: `window.__ORGOPS_USER_UI_CONFIG__ = { apiBaseUrl, wsBaseUrl }`
 - Container entrypoint controls:
   - `ORGOPS_COMPONENTS`

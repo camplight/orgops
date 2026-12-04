@@ -99,7 +99,9 @@ used for seeding the `system` agent, voice features and `opscli chat`.
 | --- | --- | --- |
 | `VITE_API_BASE_URL` | `/api` | API base, relative or absolute |
 | `VITE_WS_BASE_URL` | `/ws` | WebSocket base (derived from the API URL when it is absolute) |
-| `VITE_UI_BASE_PATH` | — | Base path the UI is served from |
+| `VITE_UI_BASE_PATH` | `/` | Fallback base path for both UIs |
+| `VITE_ADMIN_UI_BASE_PATH` | `VITE_UI_BASE_PATH` / `/` | Base path for `admin-ui` (e.g. `/admin/` when served behind a reverse proxy alongside `user-ui`) |
+| `VITE_USER_UI_BASE_PATH` | `VITE_UI_BASE_PATH` / `/` | Base path for `user-ui` |
 
 Runtime overrides without rebuilding: `window.__ORGOPS_UI_CONFIG__` (admin UI) and
 `window.__ORGOPS_USER_UI_CONFIG__` (user UI), both `{ apiBaseUrl, wsBaseUrl }`.
