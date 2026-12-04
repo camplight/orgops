@@ -17,7 +17,7 @@ import { CommandPalette, type PaletteChannel } from "./CommandPalette";
 import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
 import { InlineSensitiveSpan } from "./InlineSensitiveSpan";
-import { NotificationsBell } from "./NotificationsBell";
+import { NotificationsBell, type NotificationItem } from "./NotificationsBell";
 import { AgentInvitesModal } from "./AgentInvitesModal";
 import { MarketplaceModal } from "./MarketplaceModal";
 import { hasJsonRenderBlock, splitJsonRenderMarkdown } from "./jsonRenderMarkdown";
@@ -1049,6 +1049,18 @@ export default function App() {
   const [composerResizing, setComposerResizing] = useState(false);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [notificationsRefreshSignal, setNotificationsRefreshSignal] = useState(0);
+  const [pendingJumpTarget, setPendingJumpTarget] = useState<NotificationItem | null>(null);
+  const pendingJumpTargetRef = useRef<NotificationItem | null>(null);
+  const fetchedJumpEventIdsRef = useRef<Set<string>>(new Set());
+  const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null);
+  const highlightClearTimerRef = useRef<number | null>(null);
+  const [focusedNotificationDetail, setFocusedNotificationDetail] = useState<{
+    channelName: string;
+    source: string;
+    createdAt: number;
+    content: string;
+    eventType?: string;
+  } | null>(null);
   const voiceRecorderRef = useRef<MediaRecorder | null>(null);
   const voiceStreamRef = useRef<MediaStream | null>(null);
   const voiceChunksRef = useRef<Blob[]>([]);
@@ -1857,7 +1869,7 @@ export default function App() {
         previousNewestTimelineAt,
         nextNewestTimelineAt
       );
-      if (options?.scrollToBottom) {
+      if (options?.scrollToBottom && pendingJumpTargetRef.current?.channelId !== channelId) {
         forceScrollToBottomOnLoadRef.current = true;
         setHasNewMessagesBelow(false);
         scrollMessagesToBottom(options.scrollBehavior);
@@ -2409,6 +2421,12 @@ export default function App() {
           ws.send(JSON.stringify({ type: "subscribe", topic }));
         }
         const liveChannelId = activeChannelIdRef.current;
+        ws.send(
+          JSON.stringify({
+            type: "presence",
+            activeChannelId: document.visibilityState === "visible" ? liveChannelId : null,
+          }),
+        );
         if (liveChannelId) {
           void loadMessages(liveChannelId);
         }
@@ -2455,6 +2473,9 @@ export default function App() {
   useEffect(() => {
     if (!authenticated || mustChangePassword) return;
     const desiredTopics = new Set<string>();
+    if (username) {
+      desiredTopics.add(`human:${username}`);
+    }
     for (const channel of visibleChannels) {
       desiredTopics.add(`channel:${channel.id}`);
     }
@@ -2475,7 +2496,129 @@ export default function App() {
         }
       }
     }
-  }, [authenticated, mustChangePassword, visibleChannels]);
+  }, [authenticated, mustChangePassword, visibleChannels, username]);
+
+  useEffect(() => {
+    if (!authenticated || mustChangePassword) return;
+    const publishPresence = () => {
+      const ws = wsRef.current;
+      if (ws?.readyState !== WebSocket.OPEN) return;
+      const visibleChannelId =
+        document.visibilityState === "visible" ? activeChannelIdRef.current : null;
+      ws.send(JSON.stringify({ type: "presence", activeChannelId: visibleChannelId }));
+    };
+    publishPresence();
+    document.addEventListener("visibilitychange", publishPresence);
+    return () => {
+      document.removeEventListener("visibilitychange", publishPresence);
+    };
+  }, [authenticated, mustChangePassword, wsConnected, activeChannelId]);
+
+  function handleSelectNotification(item: NotificationItem) {
+    fetchedJumpEventIdsRef.current.delete(item.eventId);
+    setFocusedNotificationDetail(null);
+    pendingJumpTargetRef.current = item;
+    setPendingJumpTarget(item);
+    if (activeChannelIdRef.current !== item.channelId) {
+      selectChannel(item.channelId);
+    }
+  }
+
+  useEffect(() => {
+    if (!pendingJumpTarget) return;
+    if (activeChannelId !== pendingJumpTarget.channelId || messagesLoading) return;
+
+    const panel = messagesPanelRef.current;
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(pendingJumpTarget.eventId)
+        : pendingJumpTarget.eventId.replace(/["\\]/g, "\\$&");
+    const targetEl = panel?.querySelector(`[data-event-id="${escapedId}"]`) as HTMLElement | null;
+    if (targetEl) {
+      messagesPinnedToBottomRef.current = false;
+      setHasNewMessagesBelow(false);
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedEventId(pendingJumpTarget.eventId);
+      if (highlightClearTimerRef.current) {
+        window.clearTimeout(highlightClearTimerRef.current);
+      }
+      highlightClearTimerRef.current = window.setTimeout(() => {
+        setHighlightedEventId((current) =>
+          current === pendingJumpTarget.eventId ? null : current,
+        );
+      }, 4500);
+      pendingJumpTargetRef.current = null;
+      setPendingJumpTarget(null);
+      return;
+    }
+
+    if (fetchedJumpEventIdsRef.current.has(pendingJumpTarget.eventId)) return;
+    fetchedJumpEventIdsRef.current.add(pendingJumpTarget.eventId);
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const fetched = await apiJson<EventRow>(
+          `/api/events/${encodeURIComponent(pendingJumpTarget.eventId)}`,
+        );
+        if (cancelled || activeChannelIdRef.current !== pendingJumpTarget.channelId) return;
+        if (isVisibleTimelineEvent(fetched)) {
+          let contextRows: EventRow[] = [];
+          if (typeof fetched.createdAt === "number" && Number.isFinite(fetched.createdAt)) {
+            try {
+              contextRows = await apiJson<EventRow[]>(
+                `/api/events?channelId=${encodeURIComponent(pendingJumpTarget.channelId)}&limit=25&order=desc&before=${fetched.createdAt + 1}`,
+              );
+            } catch {
+              contextRows = [];
+            }
+          }
+          if (cancelled || activeChannelIdRef.current !== pendingJumpTarget.channelId) return;
+          const visibleContext = [...contextRows, fetched].filter(isVisibleTimelineEvent);
+          setEvents((current) => {
+            const merged = mergeEventsChronologically(current, visibleContext);
+            channelEventsCacheRef.current[pendingJumpTarget.channelId] = merged;
+            return merged;
+          });
+          return;
+        }
+        const payloadObj =
+          fetched.payload && typeof fetched.payload === "object" && !Array.isArray(fetched.payload)
+            ? (fetched.payload as Record<string, unknown>)
+            : null;
+        const fullText =
+          (typeof payloadObj?.text === "string" && payloadObj.text.trim()) ||
+          (typeof payloadObj?.summary === "string" && payloadObj.summary.trim()) ||
+          shortJson(fetched.payload) ||
+          pendingJumpTarget.preview ||
+          fetched.type;
+        setFocusedNotificationDetail({
+          channelName: pendingJumpTarget.channelName || pendingJumpTarget.channelId,
+          source: fetched.source || pendingJumpTarget.source || "system",
+          createdAt: fetched.createdAt ?? pendingJumpTarget.createdAt,
+          content: fullText,
+          eventType: fetched.type,
+        });
+        pendingJumpTargetRef.current = null;
+        setPendingJumpTarget(null);
+      } catch {
+        if (!cancelled) {
+          setFocusedNotificationDetail({
+            channelName: pendingJumpTarget.channelName || pendingJumpTarget.channelId,
+            source: pendingJumpTarget.source || "system",
+            createdAt: pendingJumpTarget.createdAt,
+            content: pendingJumpTarget.preview || "Referenced message could not be loaded.",
+          });
+          pendingJumpTargetRef.current = null;
+          setPendingJumpTarget(null);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingJumpTarget, activeChannelId, messagesLoading, events]);
 
   useEffect(() => {
     if (!authenticated || mustChangePassword || wsConnected) return;
@@ -4427,7 +4570,7 @@ export default function App() {
               authenticated={authenticated}
               activeChannelId={activeChannelId}
               refreshSignal={notificationsRefreshSignal}
-              onSelectChannel={(nextChannelId) => selectChannel(nextChannelId)}
+              onSelectNotification={handleSelectNotification}
             />
             {activeChannel && activeChannelManageable ? (
               <button type="button" onClick={() => setShowChannelManageDialog(true)}>
@@ -4452,6 +4595,28 @@ export default function App() {
 
         {error ? <div className="notice error">{error}</div> : null}
         {loading ? <div className="notice">Loading OrgOps...</div> : null}
+        {focusedNotificationDetail ? (
+          <section className="notification-jump-banner" aria-label="Notification message">
+            <div className="notification-jump-banner-head">
+              <div>
+                <strong>#{focusedNotificationDetail.channelName}</strong>
+                <span> · {sourceLabel(focusedNotificationDetail.source)}</span>
+                {focusedNotificationDetail.eventType ? (
+                  <span> · {focusedNotificationDetail.eventType}</span>
+                ) : null}
+                <span> · {formatTime(focusedNotificationDetail.createdAt)}</span>
+              </div>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setFocusedNotificationDetail(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+            <p className="notification-jump-banner-body">{focusedNotificationDetail.content}</p>
+          </section>
+        ) : null}
 
         <section className="chat-stack">
           <section
@@ -4498,7 +4663,11 @@ export default function App() {
                   const rawText = turnFailureText(event);
                   const failure = classifyTurnFailure(rawText);
                   return (
-                    <article className="message message-error" key={item.id}>
+                    <article
+                      className={`message message-error${highlightedEventId === event.id ? " message-highlighted" : ""}`}
+                      data-event-id={event.id}
+                      key={item.id}
+                    >
                       <div className="message-meta">
                         <strong>System · {sourceLabel(event.source)}</strong>
                         <span>{formatTime(event.createdAt)}</span>
@@ -4535,7 +4704,11 @@ export default function App() {
                   const revealPassword = sensitiveRevealPasswords[event.id] ?? "";
                   const revealing = revealingSensitiveEventId === event.id;
                   return (
-                    <article className={`message message-${role}`} key={item.id}>
+                    <article
+                      className={`message message-${role}${highlightedEventId === event.id ? " message-highlighted" : ""}`}
+                      data-event-id={event.id}
+                      key={item.id}
+                    >
                       <div className="message-meta">
                         <strong>{sourceLabel(event.source)}</strong>
                         <span>{formatTime(messageDisplayTime(event))}</span>

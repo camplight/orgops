@@ -21,7 +21,7 @@ type NotificationsBellProps = {
   authenticated: boolean;
   activeChannelId: string | null;
   refreshSignal: number;
-  onSelectChannel: (channelId: string) => void;
+  onSelectNotification: (item: NotificationItem) => void;
 };
 
 function formatNotificationReason(reason: string): string {
@@ -53,7 +53,7 @@ export function NotificationsBell({
   authenticated,
   activeChannelId,
   refreshSignal,
-  onSelectChannel,
+  onSelectNotification,
 }: NotificationsBellProps) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<"unread" | "read" | "all">("unread");
@@ -249,7 +249,7 @@ export function NotificationsBell({
                     className="notification-row-main"
                     onClick={() => {
                       if (!item.readAt) void markRead(item.id);
-                      onSelectChannel(item.channelId);
+                      onSelectNotification(item);
                       setOpen(false);
                     }}
                   >

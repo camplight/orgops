@@ -221,6 +221,53 @@ describe("unified notifications inbox & per-channel settings (M4)", () => {
         })
       ).json();
       expect(humanInbox.unreadCount).toBe(1);
+
+      // 7) Active-tab presence suppresses notifications for the channel currently open
+      await engine.app.request(
+        `http://localhost/api/channels/${group.id}/notification-settings`,
+        {
+          method: "PATCH",
+          headers: humanHeaders,
+          body: JSON.stringify({ notifyMode: "ALL" }),
+        },
+      );
+      engine.activeChannelPresence.setActiveChannel("tab-1", "admin", group.id);
+      await engine.app.request("http://localhost/api/events", {
+        method: "POST",
+        headers: runnerHeaders,
+        body: JSON.stringify({
+          type: "message.created",
+          channelId: group.id,
+          source: "agent:notify-agent",
+          payload: { text: "@admin while viewing this channel" },
+        }),
+      });
+      humanInbox = await (
+        await engine.app.request("http://localhost/api/notifications?status=unread", {
+          headers: humanHeaders,
+        })
+      ).json();
+      expect(humanInbox.unreadCount).toBe(1);
+
+      // Clearing presence (e.g. switching tabs or closing tab) resumes notifications
+      engine.activeChannelPresence.clearConnection("tab-1");
+      await engine.app.request("http://localhost/api/events", {
+        method: "POST",
+        headers: runnerHeaders,
+        body: JSON.stringify({
+          type: "message.created",
+          channelId: group.id,
+          source: "agent:notify-agent",
+          payload: { text: "@admin after switching away" },
+        }),
+      });
+      humanInbox = await (
+        await engine.app.request("http://localhost/api/notifications?status=unread", {
+          headers: humanHeaders,
+        })
+      ).json();
+      expect(humanInbox.unreadCount).toBe(2);
+      expect(humanInbox.items[0].preview).toContain("after switching away");
     } finally {
       db.close();
       rmSync(dataDir, { recursive: true, force: true });

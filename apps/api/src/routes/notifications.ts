@@ -39,6 +39,7 @@ type NotificationRouteDeps = {
   jsonResponse: (c: any, data: unknown, status?: number) => Response;
   requireAuth: (c: any, next: any) => Response | Promise<Response>;
   registerEventObserver: (observer: (input: any, row: any) => void) => void;
+  isHumanViewingChannel?: (username: string, channelId: string) => boolean;
 };
 
 function isBookkeepingEventType(type: string): boolean {
@@ -105,7 +106,7 @@ function resolveRecipientFromUser(
 }
 
 export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDeps) {
-  const { orm, bus, access, jsonResponse, requireAuth, registerEventObserver } = deps;
+  const { orm, bus, access, jsonResponse, requireAuth, registerEventObserver, isHumanViewingChannel } = deps;
 
   registerEventObserver((input, row) => {
     const channelId = typeof row?.channel_id === "string" ? row.channel_id : "";
@@ -278,6 +279,14 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
       }
 
       if (!reason) continue;
+
+      if (
+        sub.subscriberType === "HUMAN" &&
+        resolvedHumanUsername &&
+        isHumanViewingChannel?.(resolvedHumanUsername, channelId)
+      ) {
+        continue;
+      }
 
       const recipientId =
         sub.subscriberType === "HUMAN" ? resolvedHumanUsername : sub.subscriberId;

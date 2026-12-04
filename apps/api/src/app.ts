@@ -989,11 +989,39 @@ export function createApp(config: AppConfig = {}) {
     access,
   });
 
+  const activeChannelByConnection = new Map<string, { username: string; channelId: string }>();
+  const activeChannelPresence = {
+    setActiveChannel(connectionId: string, username: string, activeChannelId: string | null) {
+      if (!activeChannelId) {
+        activeChannelByConnection.delete(connectionId);
+        return;
+      }
+      activeChannelByConnection.set(connectionId, {
+        username: username.trim().toLowerCase(),
+        channelId: activeChannelId,
+      });
+    },
+    clearConnection(connectionId: string) {
+      activeChannelByConnection.delete(connectionId);
+    },
+    isHumanViewingChannel(username: string, channelId: string): boolean {
+      const normalized = username.trim().toLowerCase();
+      if (!normalized || !channelId) return false;
+      for (const entry of activeChannelByConnection.values()) {
+        if (entry.username === normalized && entry.channelId === channelId) return true;
+      }
+      return false;
+    },
+  };
+
   registerWsRoutes(app as any, {
     canViewProcess: (user,id) => {
       const row=orm.select().from(schema.processes).where(eq(schema.processes.id,id)).get();
       return Boolean(row&&access.canViewAgent(user,row.agent_name)&&(!row.channel_id||access.canViewChannel(user,row.channel_id)));
     },
+    onPresenceChange: (connectionId, username, activeChannelId) =>
+      activeChannelPresence.setActiveChannel(connectionId, username, activeChannelId),
+    onPresenceClear: (connectionId) => activeChannelPresence.clearConnection(connectionId),
     bus,
     upgradeWebSocket,
     resolveRequestUser: (c: any) => {
@@ -1078,6 +1106,8 @@ export function createApp(config: AppConfig = {}) {
     jsonResponse,
     requireAuth,
     registerEventObserver,
+    isHumanViewingChannel: (username, channelId) =>
+      activeChannelPresence.isHumanViewingChannel(username, channelId),
   });
 
   const retentionConfig = readEventRetentionConfig();
@@ -1153,7 +1183,7 @@ export function createApp(config: AppConfig = {}) {
     });
   });
 
-  return { app, db, bus, injectWebSocket, voiceTranscriber, recurringScheduler, eventRetention };
+  return { app, db, bus, injectWebSocket, voiceTranscriber, recurringScheduler, eventRetention, activeChannelPresence };
 }
 
 const SYSTEM_AGENT_NAME = "system";

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 
 import type { EventBus } from "@orgops/event-bus";
@@ -6,11 +7,13 @@ import type { AccessControl, RequestUser } from "./access";
 type WsMessage =
   | { type: "subscribe"; topic: string }
   | { type: "unsubscribe"; topic: string }
+  | { type: "presence"; activeChannelId: string | null }
   | { type: "ping" };
 
 export type WsServerMessage =
   | { type: "subscribed"; topic: string }
   | { type: "event"; topic: string; data: unknown }
+  | { type: "notification.created"; topic: string; data: unknown }
   | { type: "process_output"; topic: string; data: unknown }
   | { type: "agent_status"; topic: string; data: unknown }
   | { type: "dashboard_refresh"; topic: string; data: unknown }
@@ -18,6 +21,8 @@ export type WsServerMessage =
 
 type WsDeps = {
   canViewProcess?: (user: RequestUser, id: string) => boolean;
+  onPresenceChange?: (connectionId: string, username: string, activeChannelId: string | null) => void;
+  onPresenceClear?: (connectionId: string) => void;
   bus: EventBus<WsServerMessage>;
   upgradeWebSocket: (createEvents: any) => any;
   resolveRequestUser: (c: any) => RequestUser | null;
@@ -54,12 +59,18 @@ export function registerWsRoutes(app: Hono<any>, deps: WsDeps) {
   const canSubscribe = (user:RequestUser, topic:string) => {
     if(topic.startsWith('channel:'))return access.canViewChannel(user,topic.slice(8));
     if(topic.startsWith('agent:'))return access.canViewAgent(user,topic.slice(6));
+    if(topic.startsWith('human:'))return typeof user.username==='string'&&user.username.toLowerCase()===topic.slice(6).toLowerCase();
     if(topic.startsWith('process:'))return deps.canViewProcess?.(user,topic.slice(8)) ?? false;
     return ['org:events','org:dashboard','org:agentStatus','pong'].includes(topic);
   };
   const canReceive = (user:RequestUser, payload:WsServerMessage) => {
     if(payload.type==='error')return true;
     if(!canSubscribe(user,payload.topic))return false;
+    if(payload.type==='notification.created'){
+      if(user.username==='runner')return true;
+      const data=payload.data as {recipientType?:unknown;recipientId?:unknown} | null;
+      return typeof user.username==='string'&&data?.recipientType==='HUMAN'&&typeof data?.recipientId==='string'&&data.recipientId.toLowerCase()===user.username.toLowerCase();
+    }
     if(payload.type==='event'){
       const data=payload.data as {channelId?:unknown} | null;
       if(typeof data?.channelId==='string')return access.canViewChannel(user,data.channelId);
@@ -76,6 +87,7 @@ export function registerWsRoutes(app: Hono<any>, deps: WsDeps) {
     "/ws",
     upgradeWebSocket((c: any) => {
       const user = resolveRequestUser(c);
+      const connectionId = randomUUID();
       const subscriptions = new Set<string>();
       const unsubscribeByTopic = new Map<string, () => void>();
       const deferredSendTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -111,6 +123,18 @@ export function registerWsRoutes(app: Hono<any>, deps: WsDeps) {
           if(!message||typeof message!=='object')return;
           if (message.type === "ping") {
             return send(ws, { type: "subscribed", topic: "pong" });
+          }
+          if (message.type === "presence") {
+            const current = resolveRequestUser(c);
+            if (!current || !current.username || current.username === "runner") return;
+            const rawChannelId =
+              typeof message.activeChannelId === "string" && message.activeChannelId.trim()
+                ? message.activeChannelId.trim()
+                : null;
+            const nextChannelId =
+              rawChannelId && access.canViewChannel(current, rawChannelId) ? rawChannelId : null;
+            deps.onPresenceChange?.(connectionId, current.username, nextChannelId);
+            return;
           }
           if (message.type === "subscribe") {
             if (typeof message.topic!=='string'||message.topic.length>256||!canSubscribe(resolveRequestUser(c)!,message.topic)) {
@@ -155,6 +179,7 @@ export function registerWsRoutes(app: Hono<any>, deps: WsDeps) {
           }
         },
         onClose: () => {
+          deps.onPresenceClear?.(connectionId);
           for (const topic of subscriptions) {
             const handler = unsubscribeByTopic.get(topic);
             if (handler) handler();
