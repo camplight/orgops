@@ -1167,6 +1167,7 @@ export default function App() {
   const [updatingChannelVisibility, setUpdatingChannelVisibility] = useState(false);
   const [archiveDraft, setArchiveDraft] = useState(false);
   const [expandedTraceEventId, setExpandedTraceEventId] = useState<string | null>(null);
+  const [expandedTraceGroupIds, setExpandedTraceGroupIds] = useState<Record<string, boolean>>({});
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -4742,29 +4743,55 @@ export default function App() {
                   );
                 }
                 const selectedEvent = item.traceEvents.find((event) => event.id === expandedTraceEventId) ?? null;
+                const TRACE_COLLAPSE_THRESHOLD = 24;
+                const TRACE_HEAD_COUNT = 6;
+                const TRACE_TAIL_COUNT = 12;
+                const isGroupExpanded = Boolean(expandedTraceGroupIds[item.id]);
+                const shouldCollapseTrace = !isGroupExpanded && item.traceEvents.length > TRACE_COLLAPSE_THRESHOLD;
+                const hiddenTraceCount = shouldCollapseTrace
+                  ? item.traceEvents.length - TRACE_HEAD_COUNT - TRACE_TAIL_COUNT
+                  : 0;
+                const renderTraceChip = (event: EventRow) => {
+                  const selected = event.id === expandedTraceEventId;
+                  const summary = traceTitle(event);
+                  return (
+                    <button
+                      key={event.id}
+                      className={`trace-chip trace-chip-${traceChipTone(event)} ${
+                        selected ? "trace-chip-active" : ""
+                      }`}
+                      title={`${summary}${event.createdAt ? ` • ${formatTime(event.createdAt)}` : ""}`}
+                      type="button"
+                      onClick={() =>
+                        setExpandedTraceEventId((current) => (current === event.id ? null : event.id))
+                      }
+                      aria-label={summary}
+                    >
+                      <span>{traceChipCode(event)}</span>
+                    </button>
+                  );
+                };
                 return (
                   <article className={`trace-group trace-group-${item.tone}`} key={item.id}>
                     <div className="trace-chips" role="list" aria-label="Agent activity trace">
-                      {item.traceEvents.map((event) => {
-                        const selected = event.id === expandedTraceEventId;
-                        const summary = traceTitle(event);
-                        return (
+                      {shouldCollapseTrace ? (
+                        <>
+                          {item.traceEvents.slice(0, TRACE_HEAD_COUNT).map(renderTraceChip)}
                           <button
-                            key={event.id}
-                            className={`trace-chip trace-chip-${traceChipTone(event)} ${
-                              selected ? "trace-chip-active" : ""
-                            }`}
-                            title={`${summary}${event.createdAt ? ` • ${formatTime(event.createdAt)}` : ""}`}
                             type="button"
+                            className="trace-chip trace-chip-muted trace-chip-overflow"
+                            title={`Show ${hiddenTraceCount} hidden trace events`}
                             onClick={() =>
-                              setExpandedTraceEventId((current) => (current === event.id ? null : event.id))
+                              setExpandedTraceGroupIds((current) => ({ ...current, [item.id]: true }))
                             }
-                            aria-label={summary}
                           >
-                            <span>{traceChipCode(event)}</span>
+                            +{hiddenTraceCount}
                           </button>
-                        );
-                      })}
+                          {item.traceEvents.slice(-TRACE_TAIL_COUNT).map(renderTraceChip)}
+                        </>
+                      ) : (
+                        item.traceEvents.map(renderTraceChip)
+                      )}
                     </div>
                     {selectedEvent ? (
                       <div className="trace-detail-card">

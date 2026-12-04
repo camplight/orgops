@@ -160,7 +160,7 @@ export const shellToolDefs: ToolDef[] = [
   ],
   [
     "shell_start",
-    "Start a long-running shell command asynchronously (appears in processes UI as ASYNC). By default stdout/stderr is recorded for shell_tail and only process.exited wakes you; set wakeOnOutput: true (optionally wakeDebounceMs, default 3000) for watchers/daemons whose output should wake you.",
+    "Start a long-running shell command asynchronously (appears in processes UI as ASYNC). By default stdout/stderr is recorded for shell_tail and the Processes UI without broadcasting process.output events to the channel, and only process.exited wakes you; set wakeOnOutput: true (optionally wakeDebounceMs, default 3000) for watchers/daemons whose output should broadcast and wake you.",
     shellStartSchema,
   ],
   ["shell_stop", "Stop a tracked shell process by processId.", processRefSchema],
@@ -438,6 +438,7 @@ function spawnTrackedProcess(
           text,
           ts: Date.now(),
           source: PROCESS_EVENT_SOURCE,
+          emitEvent: shouldWake,
           ...(shouldWake ? {} : { status: "DELIVERED" as const }),
         }),
       });

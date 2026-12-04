@@ -1431,6 +1431,13 @@ button {
   color: #64748b;
 }
 
+.trace-chip-overflow {
+  width: auto;
+  min-width: 34px;
+  padding: 0 7px;
+  font-weight: 700;
+}
+
 .trace-chip-active {
   border-color: #0f766e;
   box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.14);

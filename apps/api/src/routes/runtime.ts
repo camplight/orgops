@@ -372,24 +372,26 @@ export function registerRuntimeRoutes(app: Hono<any>, deps: RuntimeDeps) {
       })
       .run();
     publishProcessOutput(processId, { seq: body.seq, stream: body.stream, text: body.text });
-    insertEvent({
-      type: "process.output",
-      payload: {
-        processId,
-        seq: body.seq,
-        stream: body.stream,
-        text: body.text,
-        ...(processContext?.agentName
-          ? {
-              ownerAgentName: processContext.agentName,
-              targetAgentName: processContext.agentName,
-            }
-          : {}),
-      },
-      source: body.source ?? PROCESS_EVENT_SOURCE,
-      channelId: processContext?.channelId ?? undefined,
-      status: body.status === "DELIVERED" ? "DELIVERED" : undefined,
-    });
+    if (body.emitEvent !== false) {
+      insertEvent({
+        type: "process.output",
+        payload: {
+          processId,
+          seq: body.seq,
+          stream: body.stream,
+          text: body.text,
+          ...(processContext?.agentName
+            ? {
+                ownerAgentName: processContext.agentName,
+                targetAgentName: processContext.agentName,
+              }
+            : {}),
+        },
+        source: body.source ?? PROCESS_EVENT_SOURCE,
+        channelId: processContext?.channelId ?? undefined,
+        status: body.status === "DELIVERED" ? "DELIVERED" : undefined,
+      });
+    }
     return jsonResponse(c, { ok: true }, 201);
   });
 

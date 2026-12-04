@@ -270,25 +270,26 @@ describe("shell tool", () => {
     expect(result.stdout.trim()).toBe("agent-key");
   });
 
-  it("records shell_run process events as delivered so they never wake the agent again", async () => {
+  it("records shell_run process events as delivered and skips broadcasting process.output unless wakeOnOutput is enabled", async () => {
     const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
     createdDirs.push(workspace);
     const ctx = createTestContext(workspace, {});
     const emitted: Array<{ type: string; status?: string }> = [];
-    const posted: Array<{ path: string; status?: string }> = [];
+    const posted: Array<{ path: string; status?: string; emitEvent?: boolean }> = [];
     ctx.emitEvent = async (event) => {
       emitted.push(event as { type: string; status?: string });
     };
     ctx.apiFetch = async (path, init) => {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
-      posted.push({ path, status: body.status });
+      posted.push({ path, status: body.status, emitEvent: body.emitEvent });
       return new Response("{}", { status: 200 });
     };
     await execute(ctx, "shell_run", { cmd: 'node -e "console.log(1)"', cwd: workspace });
     // The tool result already carries the output, so a restarted runner must not treat these
-    // lifecycle events as new work.
+    // lifecycle events as new work, and stdout chunks must not broadcast process.output to UI.
     expect(emitted.find((event) => event.type === "process.started")?.status).toBe("DELIVERED");
     expect(posted.find((call) => call.path.endsWith("/output"))?.status).toBe("DELIVERED");
+    expect(posted.find((call) => call.path.endsWith("/output"))?.emitEvent).toBe(false);
     expect(posted.find((call) => call.path.endsWith("/exit"))?.status).toBe("DELIVERED");
 
     emitted.length = 0;
@@ -297,6 +298,7 @@ describe("shell tool", () => {
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect(emitted.find((event) => event.type === "process.started")?.status).toBeUndefined();
     expect(posted.find((call) => call.path.endsWith("/output"))?.status).toBe("DELIVERED");
+    expect(posted.find((call) => call.path.endsWith("/output"))?.emitEvent).toBe(false);
     expect(posted.find((call) => call.path.endsWith("/exit"))?.status).toBeUndefined();
   });
 
@@ -305,13 +307,13 @@ describe("shell tool", () => {
     createdDirs.push(workspace);
     const ctx = createTestContext(workspace, {});
     const emitted: Array<{ type: string; status?: string; payload?: Record<string, unknown> }> = [];
-    const posted: Array<{ path: string; status?: string; text?: string }> = [];
+    const posted: Array<{ path: string; status?: string; text?: string; emitEvent?: boolean }> = [];
     ctx.emitEvent = async (event) => {
       emitted.push(event as { type: string; status?: string; payload?: Record<string, unknown> });
     };
     ctx.apiFetch = async (path, init) => {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
-      posted.push({ path, status: body.status, text: body.text });
+      posted.push({ path, status: body.status, text: body.text, emitEvent: body.emitEvent });
       return new Response("{}", { status: 200 });
     };
 
@@ -326,9 +328,10 @@ describe("shell tool", () => {
     await new Promise((resolve) => setTimeout(resolve, 700));
     const outputPosts = posted.filter((call) => call.path.endsWith("/output"));
     expect(outputPosts.length).toBeGreaterThanOrEqual(2);
-    // Leading chunk wakes immediately (status undefined), rapid follow-up chunks within debounce are DELIVERED.
+    // Leading chunk wakes & broadcasts immediately; rapid follow-up chunks within debounce skip event broadcast.
     expect(outputPosts[0]?.status).toBeUndefined();
-    expect(outputPosts.slice(1).every((call) => call.status === "DELIVERED")).toBe(true);
+    expect(outputPosts[0]?.emitEvent).toBe(true);
+    expect(outputPosts.slice(1).every((call) => call.status === "DELIVERED" && call.emitEvent === false)).toBe(true);
     // One coalesced trailing wake event fires after the debounce window settles.
     expect(
       emitted.some(

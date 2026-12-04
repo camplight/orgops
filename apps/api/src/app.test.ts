@@ -6279,6 +6279,39 @@ describe("api app", () => {
     expect(receipt?.status).toBe("DELIVERED");
     expect(typeof receipt?.delivered_at).toBe("number");
 
+    // When emitEvent is false, output is persisted to process_output (for shell_tail/Processes UI)
+    // without inserting or broadcasting a channel process.output event.
+    const quietRes = await app.request(
+      `http://localhost/api/processes/${processId}/output`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          id: randomUUID(),
+          seq: 2,
+          stream: "STDOUT",
+          text: "quiet chunk\n",
+          source: "system:process-runner",
+          status: "DELIVERED",
+          emitEvent: false,
+        }),
+      },
+    );
+    expect(quietRes.status).toBe(201);
+    const allProcessOutputEvents = orm
+      .select()
+      .from(schema.events)
+      .where(eq(schema.events.type, "process.output"))
+      .all();
+    expect(allProcessOutputEvents).toHaveLength(1);
+    const tailRes = await app.request(
+      `http://localhost/api/processes/${processId}/output`,
+      { headers: { cookie } },
+    );
+    expect(tailRes.status).toBe(200);
+    const tailRows = (await tailRes.json()) as Array<{ seq: number; text: string }>;
+    expect(tailRows.map((row) => row.text)).toEqual(["gateway ready\n", "quiet chunk\n"]);
+
     rmSync(dataDir, { recursive: true, force: true });
   });
 
