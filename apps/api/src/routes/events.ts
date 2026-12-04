@@ -2,7 +2,11 @@ import type { Hono } from "hono";
 import {federationFetch} from '../federation-transport';
 import { openDb, schema, type OrgOpsDrizzleDb } from "@orgops/db";
 import type { SkillMeta, SkillRoot } from "@orgops/skills";
-import type { EventShapeDefinition } from "@orgops/schemas";
+import {
+  collectPluginEventShapes,
+  loadOrgOpsPlugins,
+  type EventShapeDefinition,
+} from "@orgops/schemas";
 import { decryptSecret, encryptSecret, parseMasterKey } from "@orgops/crypto";
 import { z } from "zod";
 import { mkdtempSync, readFileSync, rmSync, openSync, closeSync, fstatSync, readSync } from "node:fs";
@@ -199,12 +203,96 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
       return array.findIndex((candidate) => candidate.name === skill.name) === index;
     });
     const loaded = await loadSkillEventShapes(dedupedSkills);
+    const loadedPlugins = await loadOrgOpsPlugins();
+    const pluginShapes = collectPluginEventShapes(loadedPlugins.plugins);
     eventShapesCache = {
       expiresAt: now + EVENT_SHAPES_CACHE_TTL_MS,
-      shapes: [...getCoreEventShapes(), ...loaded.shapes],
-      loadErrors: loaded.errors,
+      shapes: [...getCoreEventShapes(), ...loaded.shapes, ...pluginShapes],
+      loadErrors: [
+        ...loaded.errors,
+        ...loadedPlugins.errors.map((err) => ({
+          skill: `plugin:${err.spec}`,
+          error: err.error,
+        })),
+      ],
     };
     return eventShapesCache;
+  }
+
+  const TARGET_MEMBERSHIP_EXEMPT_PREFIXES = [
+    "process.",
+    "agent.control.",
+    "agent.turn.",
+    "agent.context.",
+    "agent.lifecycle.",
+    "wrapper.",
+    "audit.",
+    "telemetry.",
+    "tool.",
+    "voice.",
+    "memory.",
+    "scheduler.",
+  ];
+
+  function extractTargetedAgentNames(payload: unknown): string[] {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
+    const record = payload as { targetAgentName?: unknown; targetAgentNames?: unknown };
+    const names = new Set<string>();
+    if (typeof record.targetAgentName === "string" && record.targetAgentName.trim()) {
+      names.add(record.targetAgentName.trim());
+    }
+    if (Array.isArray(record.targetAgentNames)) {
+      for (const entry of record.targetAgentNames) {
+        if (typeof entry === "string" && entry.trim()) {
+          names.add(entry.trim());
+        }
+      }
+    }
+    return [...names];
+  }
+
+  function targetAgentMembershipError(
+    type: string,
+    channelId: string | undefined,
+    payload: unknown,
+  ): string | null {
+    const scheduledError = scheduledTriggerMembershipError(type, channelId, payload);
+    if (scheduledError) return scheduledError;
+    if (type === "agent.scheduled.trigger") return null;
+    if (!channelId) return null;
+    if (type === "noop" || type === "event.deadlettered") return null;
+    if (TARGET_MEMBERSHIP_EXEMPT_PREFIXES.some((prefix) => type.startsWith(prefix))) {
+      return null;
+    }
+    const targetNames = extractTargetedAgentNames(payload);
+    if (targetNames.length === 0) return null;
+    const channel = orm
+      .select({ id: schema.channels.id })
+      .from(schema.channels)
+      .where(eq(schema.channels.id, channelId))
+      .get() as { id: string } | undefined;
+    if (!channel) return null;
+    const subscribed = new Set(
+      orm
+        .select({ subscriberId: schema.channelSubscriptions.subscriber_id })
+        .from(schema.channelSubscriptions)
+        .where(
+          and(
+            eq(schema.channelSubscriptions.channel_id, channelId),
+            eq(schema.channelSubscriptions.subscriber_type, "AGENT"),
+            inArray(schema.channelSubscriptions.subscriber_id, targetNames),
+          ),
+        )
+        .all()
+        .map((row) => row.subscriberId),
+    );
+    const missing = targetNames.filter((name) => !subscribed.has(name));
+    if (missing.length > 0) {
+      return missing.length === 1
+        ? `Target agent "${missing[0]}" is not an AGENT participant in channel "${channelId}".`
+        : `Target agents ${missing.map((name) => `"${name}"`).join(", ")} are not AGENT participants in channel "${channelId}".`;
+    }
+    return null;
   }
 
   function scheduledTriggerMembershipError(
@@ -960,7 +1048,7 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
         400,
       );
     }
-    const postMembershipError = scheduledTriggerMembershipError(
+    const postMembershipError = targetAgentMembershipError(
       type,
       parsed.data.channelId,
       normalizedPayload,

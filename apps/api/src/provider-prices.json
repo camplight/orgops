@@ -179,6 +179,51 @@
       "source": "anthropic-docs",
       "sourceUrl": "https://platform.claude.com/docs/en/about-claude/pricing",
       "effectiveAt": "2026-11-07T00:00:00.000Z"
+    },
+    {
+      "modelId": "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+      "inputPricePerMillion": 3,
+      "outputPricePerMillion": 15,
+      "cachedInputPricePerMillion": 0.3,
+      "source": "aws-bedrock-pricing",
+      "sourceUrl": "https://aws.amazon.com/bedrock/pricing/",
+      "effectiveAt": "2026-11-07T00:00:00.000Z"
+    },
+    {
+      "modelId": "bedrock:anthropic.claude-sonnet-4-5-20250929-v1:0",
+      "inputPricePerMillion": 3,
+      "outputPricePerMillion": 15,
+      "cachedInputPricePerMillion": 0.3,
+      "source": "aws-bedrock-pricing",
+      "sourceUrl": "https://aws.amazon.com/bedrock/pricing/",
+      "effectiveAt": "2026-11-07T00:00:00.000Z"
+    },
+    {
+      "modelId": "bedrock:us.anthropic.claude-haiku-4-5-20251001-v1:0",
+      "inputPricePerMillion": 1,
+      "outputPricePerMillion": 5,
+      "cachedInputPricePerMillion": 0.1,
+      "source": "aws-bedrock-pricing",
+      "sourceUrl": "https://aws.amazon.com/bedrock/pricing/",
+      "effectiveAt": "2026-11-07T00:00:00.000Z"
+    },
+    {
+      "modelId": "bedrock:amazon.nova-pro-v1:0",
+      "inputPricePerMillion": 0.8,
+      "outputPricePerMillion": 3.2,
+      "cachedInputPricePerMillion": 0.2,
+      "source": "aws-bedrock-pricing",
+      "sourceUrl": "https://aws.amazon.com/bedrock/pricing/",
+      "effectiveAt": "2026-11-07T00:00:00.000Z"
+    },
+    {
+      "modelId": "bedrock:amazon.nova-lite-v1:0",
+      "inputPricePerMillion": 0.06,
+      "outputPricePerMillion": 0.24,
+      "cachedInputPricePerMillion": 0.015,
+      "source": "aws-bedrock-pricing",
+      "sourceUrl": "https://aws.amazon.com/bedrock/pricing/",
+      "effectiveAt": "2026-11-07T00:00:00.000Z"
     }
   ]
 }

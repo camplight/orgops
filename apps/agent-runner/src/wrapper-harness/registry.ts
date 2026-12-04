@@ -1,7 +1,8 @@
 import { commandWrapperHarness } from "./command";
+import { acpWrapperHarness } from "./acp";
 import type { NormalizedWrappedConfig, WrapperHarness } from "./types";
 
-const builtInHarnesses: WrapperHarness[] = [commandWrapperHarness];
+const builtInHarnesses: WrapperHarness[] = [acpWrapperHarness, commandWrapperHarness];
 
 export function getWrapperHarness(config: NormalizedWrappedConfig): WrapperHarness {
   const harness = builtInHarnesses.find((candidate) => candidate.canHandle(config));

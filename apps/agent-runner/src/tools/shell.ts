@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { matchesWildcardPattern, type AgentShellEnvPolicy } from "@orgops/schemas";
 import type { ExecuteContext, ToolDef } from "./types";
 import { resolveAgentPath } from "./path-access";
 import { getShellLaunch } from "./shell-launch";
@@ -11,6 +12,9 @@ const MAX_TIMEOUT_MS = 45_000;
 const DEFAULT_TIMEOUT_MS = 45_000;
 const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT_KILL_GRACE_MS = 5_000;
+const DEFAULT_WAKE_ON_OUTPUT_DEBOUNCE_MS = 3_000;
+const MIN_WAKE_ON_OUTPUT_DEBOUNCE_MS = 250;
+const MAX_WAKE_ON_OUTPUT_DEBOUNCE_MS = 60_000;
 const PROVIDER_SECRET_ENV_KEYS = [
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
@@ -22,7 +26,107 @@ const PROVIDER_SECRET_ENV_KEYS = [
   "OPENAI_COMPATIBLE_BASE_URL",
   "GOOGLE_API_KEY",
   "GEMINI_API_KEY",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
 ] as const;
+const RUNNER_INTERNAL_SECRET_ENV_KEYS = [
+  "ORGOPS_ADMIN_PASS",
+  "ORGOPS_SECRET_ENCRYPTION_KEY",
+  "ORGOPS_MASTER_KEY",
+  "ORGOPS_SESSION_SECRET",
+] as const;
+const BASE_SHELL_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "LC_ALL",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "PWD",
+  "SHLVL",
+  "NODE_ENV",
+  "ORGOPS_API_URL",
+  "ORGOPS_AGENT_NAME",
+  "ORGOPS_AGENT_WORKSPACE",
+  "ORGOPS_CHANNEL_ID",
+]);
+
+export function buildShellEnv(input: {
+  processEnv: NodeJS.ProcessEnv;
+  agentEnv: Record<string, string>;
+  injectionEnv: Record<string, string>;
+  explicitEnv: Record<string, string>;
+  policy?: AgentShellEnvPolicy | null;
+}): Record<string, string> {
+  const policy = input.policy ?? null;
+  const allowedPatterns = Array.isArray(policy?.allowedKeys) ? policy.allowedKeys : [];
+  const deniedPatterns = Array.isArray(policy?.deniedKeys) ? policy.deniedKeys : [];
+  const inheritProcessEnv = policy?.inheritProcessEnv !== false;
+
+  const isExplicitlyAllowed = (key: string) =>
+    allowedPatterns.length > 0 && allowedPatterns.some((pattern) => matchesWildcardPattern(key, pattern));
+  const isExplicitlyDenied = (key: string) =>
+    deniedPatterns.length > 0 && deniedPatterns.some((pattern) => matchesWildcardPattern(key, pattern));
+
+  const mergedEnv: Record<string, string> = {};
+  if (inheritProcessEnv) {
+    for (const [key, value] of Object.entries(input.processEnv)) {
+      if (value === undefined) continue;
+      if (allowedPatterns.length > 0 && !BASE_SHELL_ENV_KEYS.has(key) && !isExplicitlyAllowed(key)) {
+        continue;
+      }
+      mergedEnv[key] = value;
+    }
+  } else {
+    for (const [key, value] of Object.entries(input.processEnv)) {
+      if (value === undefined) continue;
+      if (BASE_SHELL_ENV_KEYS.has(key) || isExplicitlyAllowed(key)) {
+        mergedEnv[key] = value;
+      }
+    }
+  }
+
+  for (const [key, value] of Object.entries(input.agentEnv)) {
+    mergedEnv[key] = value;
+  }
+
+  for (const [key, value] of Object.entries(input.injectionEnv)) {
+    if (allowedPatterns.length > 0 && !isExplicitlyAllowed(key)) continue;
+    mergedEnv[key] = value;
+  }
+
+  for (const [key, value] of Object.entries(input.explicitEnv)) {
+    mergedEnv[key] = value;
+  }
+
+  // Strip provider & runner internal keys unless explicitly allowed by policy or passed via injection/input env.
+  for (const key of [...PROVIDER_SECRET_ENV_KEYS, ...RUNNER_INTERNAL_SECRET_ENV_KEYS]) {
+    const allowedByPolicy = isExplicitlyAllowed(key);
+    const passedByInjection =
+      key in input.injectionEnv && (allowedPatterns.length === 0 || allowedByPolicy);
+    const passedExplicitly = key in input.explicitEnv;
+    if (!allowedByPolicy && !passedByInjection && !passedExplicitly) {
+      delete mergedEnv[key];
+    }
+  }
+
+  // Explicit deniedKeys always win.
+  if (deniedPatterns.length > 0) {
+    for (const key of Object.keys(mergedEnv)) {
+      if (isExplicitlyDenied(key)) {
+        delete mergedEnv[key];
+      }
+    }
+  }
+
+  return mergedEnv;
+}
 const shellRunSchema = z.object({
   cmd: z.string().min(1),
   cwd: z.string().optional(),
@@ -38,6 +142,13 @@ const shellStartSchema = z.object({
   cmd: z.string().min(1),
   cwd: z.string().optional(),
   env: envSchema,
+  wakeOnOutput: z.boolean().optional(),
+  wakeDebounceMs: z
+    .number()
+    .int()
+    .min(MIN_WAKE_ON_OUTPUT_DEBOUNCE_MS)
+    .max(MAX_WAKE_ON_OUTPUT_DEBOUNCE_MS)
+    .optional(),
 });
 const processRefSchema = z.object({ processId: z.string().min(1) });
 
@@ -49,7 +160,7 @@ export const shellToolDefs: ToolDef[] = [
   ],
   [
     "shell_start",
-    "Start a long-running shell command asynchronously. Use this for servers/watchers; appears in processes UI as ASYNC.",
+    "Start a long-running shell command asynchronously (appears in processes UI as ASYNC). By default stdout/stderr is recorded for shell_tail and the Processes UI without broadcasting process.output events to the channel, and only process.exited wakes you; set wakeOnOutput: true (optionally wakeDebounceMs, default 3000) for watchers/daemons whose output should broadcast and wake you.",
     shellStartSchema,
   ],
   ["shell_stop", "Stop a tracked shell process by processId.", processRefSchema],
@@ -234,28 +345,34 @@ function spawnTrackedProcess(
     cwd: string;
     env: Record<string, string>;
     executionMode: "SYNC" | "ASYNC";
+    wakeOnOutput?: boolean;
+    wakeDebounceMs?: number;
   },
 ) {
   const processId = randomUUID();
   const shell = getShellLaunch(input.cmd);
   // shell_run returns the output in its tool result, so its lifecycle events are history only.
   // Recording them as delivered keeps them from waking the agent for another turn, including
-  // after a runner restart. shell_start exits still wake the agent.
+  // after a runner restart. shell_start exits still wake the agent; stdout/stderr only wakes
+  // when wakeOnOutput: true is explicitly opted in (with debounce coalescing).
   const deliveredStatus = input.executionMode === "SYNC" ? { status: "DELIVERED" as const } : {};
-  const mergedEnv: Record<string, string> = {
-    ...(process.env as Record<string, string>),
-    ORGOPS_AGENT_NAME: ctx.agent.name,
-    ORGOPS_AGENT_WORKSPACE: resolveAgentPath(ctx.agent, ctx.agent.workspacePath, ctx.extraAllowedRoots ?? []),
-    // Lets tools such as connected-app helpers attribute their work to the turn's chat.
-    ...(ctx.channelId ? { ORGOPS_CHANNEL_ID: ctx.channelId } : {}),
-    ...ctx.injectionEnv,
-    ...input.env,
-  };
-  for (const key of PROVIDER_SECRET_ENV_KEYS) {
-    if (!(key in ctx.injectionEnv) && !(key in input.env)) {
-      delete mergedEnv[key];
-    }
-  }
+  const wakeOnOutput = input.executionMode === "ASYNC" && Boolean(input.wakeOnOutput);
+  const wakeDebounceMs = input.wakeDebounceMs ?? DEFAULT_WAKE_ON_OUTPUT_DEBOUNCE_MS;
+  let lastWakeAt = 0;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSuppressedChunk: { stream: "STDOUT" | "STDERR"; text: string } | null = null;
+  const mergedEnv = buildShellEnv({
+    processEnv: process.env,
+    agentEnv: {
+      ORGOPS_AGENT_NAME: ctx.agent.name,
+      ORGOPS_AGENT_WORKSPACE: resolveAgentPath(ctx.agent, ctx.agent.workspacePath, ctx.extraAllowedRoots ?? []),
+      // Lets tools such as connected-app helpers attribute their work to the turn's chat.
+      ...(ctx.channelId ? { ORGOPS_CHANNEL_ID: ctx.channelId } : {}),
+    },
+    injectionEnv: ctx.injectionEnv,
+    explicitEnv: input.env,
+    policy: ctx.agent.shellEnvPolicy,
+  });
   const child = spawn(shell.command, shell.args, {
     cwd: input.cwd,
     env: mergedEnv,
@@ -302,7 +419,11 @@ function spawnTrackedProcess(
     });
   })();
 
-  const handleChunk = async (stream: "STDOUT" | "STDERR", chunk: Buffer) => {
+  const postOutputChunk = async (
+    stream: "STDOUT" | "STDERR",
+    text: string,
+    shouldWake: boolean,
+  ) => {
     const entry = processes.get(processId);
     if (!entry) return;
     entry.seq += 1;
@@ -314,10 +435,11 @@ function spawnTrackedProcess(
           id: randomUUID(),
           seq: entry.seq,
           stream,
-          text: chunk.toString("utf-8"),
+          text,
           ts: Date.now(),
           source: PROCESS_EVENT_SOURCE,
-          ...deliveredStatus,
+          emitEvent: shouldWake,
+          ...(shouldWake ? {} : { status: "DELIVERED" as const }),
         }),
       });
     } catch (error) {
@@ -328,9 +450,63 @@ function spawnTrackedProcess(
     }
   };
 
+  const handleChunk = async (stream: "STDOUT" | "STDERR", chunk: Buffer) => {
+    const text = chunk.toString("utf-8");
+    if (!wakeOnOutput) {
+      await postOutputChunk(stream, text, false);
+      return;
+    }
+
+    const now = Date.now();
+    if (now - lastWakeAt >= wakeDebounceMs) {
+      lastWakeAt = now;
+      lastSuppressedChunk = null;
+      if (wakeTimer) {
+        clearTimeout(wakeTimer);
+        wakeTimer = null;
+      }
+      await postOutputChunk(stream, text, true);
+      return;
+    }
+
+    // Within debounce window: persist immediately for UI/shell_tail as DELIVERED,
+    // and schedule one trailing wake once the burst settles.
+    await postOutputChunk(stream, text, false);
+    lastSuppressedChunk = { stream, text };
+    if (!wakeTimer) {
+      const delay = Math.max(50, wakeDebounceMs - (now - lastWakeAt));
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        const trailing = lastSuppressedChunk;
+        lastSuppressedChunk = null;
+        if (!trailing || !processes.has(processId)) return;
+        lastWakeAt = Date.now();
+        void ctx.emitEvent({
+          type: "process.output",
+          payload: {
+            processId,
+            stream: trailing.stream,
+            text: trailing.text,
+            coalesced: true,
+            ownerAgentName: ctx.agent.name,
+            targetAgentName: ctx.agent.name,
+          },
+          source: PROCESS_EVENT_SOURCE,
+          channelId: ctx.channelId,
+        });
+      }, delay);
+      wakeTimer.unref?.();
+    }
+  };
+
   child.stdout?.on("data", (chunk) => void handleChunk("STDOUT", chunk));
   child.stderr?.on("data", (chunk) => void handleChunk("STDERR", chunk));
   child.on("exit", async (code, signal) => {
+    if (wakeTimer) {
+      clearTimeout(wakeTimer);
+      wakeTimer = null;
+    }
+    lastSuppressedChunk = null;
     const exitState = signal ? "TERMINATED" : "EXITED";
     try {
       await registrationPromise;
@@ -389,9 +565,15 @@ export async function execute(
       cwd,
       env,
       executionMode: "ASYNC",
+      wakeOnOutput: parsed.wakeOnOutput,
+      wakeDebounceMs: parsed.wakeDebounceMs,
     });
     await started.ready;
-    return { processId: started.processId, pid: started.child.pid ?? null };
+    return {
+      processId: started.processId,
+      pid: started.child.pid ?? null,
+      wakeOnOutput: Boolean(parsed.wakeOnOutput),
+    };
   }
 
   if (tool === "shell_stop") {

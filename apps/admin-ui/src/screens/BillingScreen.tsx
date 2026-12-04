@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { apiJson } from "../api";
+import { apiFetch, apiJson } from "../api";
 import { Button, Card, Input, Select } from "../components/ui";
 import type { Channel } from "../types";
 
@@ -142,6 +142,9 @@ export function BillingScreen() {
   const [customUntil, setCustomUntil] = useState(() => toDateTimeLocalValue(Date.now()));
   const [usage, setUsage] = useState<BillingUsageResponse | null>(null);
   const [prices, setPrices] = useState<BillingPrice[]>([]);
+  const [priceSearch, setPriceSearch] = useState("");
+  const [syncingPrices, setSyncingPrices] = useState(false);
+  const [syncSummary, setSyncSummary] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -214,7 +217,12 @@ export function BillingScreen() {
     return groups;
   }, [usage?.groups, usageSort]);
   const sortedPrices = useMemo(() => {
-    const rows = [...prices];
+    const query = priceSearch.trim().toLowerCase();
+    const rows = query
+      ? prices.filter((price) =>
+          `${price.modelId} ${price.provider} ${price.source}`.toLowerCase().includes(query),
+        )
+      : [...prices];
     rows.sort((left, right) => {
       const result =
         priceSort.key === "modelId" || priceSort.key === "provider" || priceSort.key === "source"
@@ -223,7 +231,32 @@ export function BillingScreen() {
       return priceSort.direction === "asc" ? result : -result;
     });
     return rows;
-  }, [priceSort, prices]);
+  }, [priceSearch, priceSort, prices]);
+
+  const handleSyncPrices = async () => {
+    setSyncingPrices(true);
+    setError(null);
+    setSyncSummary(null);
+    try {
+      const response = await apiFetch("/api/billing/prices/sync", { method: "POST" });
+      const result = (await response.json()) as {
+        syncedCount: number;
+        syncedAt: number;
+        sources: Array<{ name: string; count: number; error?: string }>;
+      };
+      const failed = result.sources.filter((s) => s.error);
+      setSyncSummary(
+        `Synced ${result.syncedCount} live model prices${
+          failed.length > 0 ? ` (${failed.map((f) => `${f.name}: ${f.error}`).join("; ")})` : ""
+        }.`,
+      );
+      await refresh(groupBy, { silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingPrices(false);
+    }
+  };
   const changeUsageSort = (key: BillingGroupSortKey) => {
     setUsageSort((current) => ({ key, direction: sortDirectionFor(current, key) }));
   };
@@ -392,10 +425,34 @@ export function BillingScreen() {
       </Card>
 
       <Card>
-        <h2 className="text-lg font-semibold text-slate-100">Known price snapshots</h2>
-        <p className="text-xs text-slate-500">
-          Loaded from the provider price catalog bundled with this OrgOps release.
-        </p>
+        <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-100">
+              Known price snapshots ({sortedPrices.length})
+            </h2>
+            <p className="text-xs text-slate-500">
+              Bundled catalog plus automated live provider price sync.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              placeholder="Filter models or providers..."
+              value={priceSearch}
+              onChange={(event) => setPriceSearch(event.target.value)}
+              className="w-56"
+            />
+            <Button
+              variant="secondary"
+              onClick={() => void handleSyncPrices()}
+              disabled={syncingPrices}
+            >
+              {syncingPrices ? "Syncing..." : "Sync live prices"}
+            </Button>
+          </div>
+        </div>
+        {syncSummary ? (
+          <div className="mb-3 text-xs text-emerald-300">{syncSummary}</div>
+        ) : null}
         <div className="overflow-x-auto">
           <table className="min-w-full text-sm">
             <thead className="text-left text-xs uppercase tracking-wide text-slate-500">

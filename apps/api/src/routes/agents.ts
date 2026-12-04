@@ -10,7 +10,16 @@ import { basename, dirname, extname, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import { AGENT_VISIBILITY, isAgentVisibility, schema, type OrgOpsDrizzleDb } from "@orgops/db";
-import { resolveModelCapabilities, type ModelCapabilities } from "@orgops/schemas";
+import {
+  AgentModelRouterSchema,
+  AgentShellEnvPolicySchema,
+  AgentToolPolicySchema,
+  resolveModelCapabilities,
+  type AgentModelRouter,
+  type AgentShellEnvPolicy,
+  type AgentToolPolicy,
+  type ModelCapabilities,
+} from "@orgops/schemas";
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import type { EventBus } from "@orgops/event-bus";
 import type { AccessControl, RequestUser } from "./access";
@@ -52,7 +61,36 @@ const AGENT_AUTHORITY_FIELDS = [
   "ownerHumanId",
   "allowOwnerHumanSecrets",
   "visibility",
+  "toolPolicy",
+  "shellEnvPolicy",
 ] as const;
+
+function parseJsonValueSafe<T>(raw: string | null | undefined): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function parseOptionalAgentPolicy<T>(
+  input: unknown,
+  schemaDef: { safeParse: (v: unknown) => { success: true; data: T } | { success: false; error: { issues: Array<{ message: string }> } } },
+  fieldName: string,
+): { ok: true; value: T | null } | { ok: false; error: string } {
+  if (input === null || input === undefined || input === "") {
+    return { ok: true, value: null };
+  }
+  const parsed = schemaDef.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: `${fieldName} is invalid: ${parsed.error.issues[0]?.message ?? "invalid value"}`,
+    };
+  }
+  return { ok: true, value: parsed.data };
+}
 
 function normalizeAgentRole(value: unknown, fallback = "STANDARD") {
   const raw = typeof value === "string" ? value.trim().toUpperCase() : "";
@@ -478,6 +516,9 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         memoryContextMode: getAgentMemoryContextMode(row),
         mode: row.mode ?? "CLASSIC",
         wrappedConfig: parseJsonRecordSafe(row.wrapped_config_json) ?? {},
+        toolPolicy: parseJsonValueSafe<AgentToolPolicy>(row.tool_policy_json),
+        shellEnvPolicy: parseJsonValueSafe<AgentShellEnvPolicy>(row.shell_env_policy_json),
+        modelRouter: parseJsonValueSafe<AgentModelRouter>(row.model_router_json),
         assignedRunnerId: row.assigned_runner_id ?? null,
         desiredState: row.desired_state,
         runtimeState: row.runtime_state,
@@ -623,6 +664,24 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
       ownerHumanId && body.allowOwnerHumanSecrets !== undefined
         ? Boolean(body.allowOwnerHumanSecrets)
         : false;
+    const toolPolicyParsed = parseOptionalAgentPolicy(
+      body.toolPolicy,
+      AgentToolPolicySchema,
+      "toolPolicy",
+    );
+    if (!toolPolicyParsed.ok) return jsonResponse(c, { error: toolPolicyParsed.error }, 400);
+    const shellEnvPolicyParsed = parseOptionalAgentPolicy(
+      body.shellEnvPolicy,
+      AgentShellEnvPolicySchema,
+      "shellEnvPolicy",
+    );
+    if (!shellEnvPolicyParsed.ok) return jsonResponse(c, { error: shellEnvPolicyParsed.error }, 400);
+    const modelRouterParsed = parseOptionalAgentPolicy(
+      body.modelRouter,
+      AgentModelRouterSchema,
+      "modelRouter",
+    );
+    if (!modelRouterParsed.ok) return jsonResponse(c, { error: modelRouterParsed.error }, 400);
     orm
       .insert(schema.agents)
       .values({
@@ -644,6 +703,11 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         memory_context_mode: mode === "WRAPPED" ? "OFF" : memoryContextModeParsed.value,
         mode,
         wrapped_config_json: JSON.stringify(wrappedConfigParsed.value),
+        tool_policy_json: toolPolicyParsed.value !== null ? JSON.stringify(toolPolicyParsed.value) : null,
+        shell_env_policy_json:
+          shellEnvPolicyParsed.value !== null ? JSON.stringify(shellEnvPolicyParsed.value) : null,
+        model_router_json:
+          modelRouterParsed.value !== null ? JSON.stringify(modelRouterParsed.value) : null,
         visibility,
         owner_human_id: ownerHumanId,
         assigned_runner_id: effectiveAssignedRunnerId,
@@ -694,6 +758,9 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
       memoryContextMode: getAgentMemoryContextMode(row),
       mode: row.mode ?? "CLASSIC",
       wrappedConfig: parseJsonRecordSafe(row.wrapped_config_json) ?? {},
+      toolPolicy: parseJsonValueSafe<AgentToolPolicy>(row.tool_policy_json),
+      shellEnvPolicy: parseJsonValueSafe<AgentShellEnvPolicy>(row.shell_env_policy_json),
+      modelRouter: parseJsonValueSafe<AgentModelRouter>(row.model_router_json),
       assignedRunnerId: row.assigned_runner_id ?? null,
       desiredState: row.desired_state,
       runtimeState: row.runtime_state,
@@ -835,6 +902,31 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
     if (wrappedConfigParsed && !wrappedConfigParsed.ok) {
       return jsonResponse(c, { error: wrappedConfigParsed.error }, 400);
     }
+    const toolPolicyParsed =
+      body.toolPolicy !== undefined
+        ? parseOptionalAgentPolicy(body.toolPolicy, AgentToolPolicySchema, "toolPolicy")
+        : null;
+    if (toolPolicyParsed && !toolPolicyParsed.ok) {
+      return jsonResponse(c, { error: toolPolicyParsed.error }, 400);
+    }
+    const shellEnvPolicyParsed =
+      body.shellEnvPolicy !== undefined
+        ? parseOptionalAgentPolicy(
+            body.shellEnvPolicy,
+            AgentShellEnvPolicySchema,
+            "shellEnvPolicy",
+          )
+        : null;
+    if (shellEnvPolicyParsed && !shellEnvPolicyParsed.ok) {
+      return jsonResponse(c, { error: shellEnvPolicyParsed.error }, 400);
+    }
+    const modelRouterParsed =
+      body.modelRouter !== undefined
+        ? parseOptionalAgentPolicy(body.modelRouter, AgentModelRouterSchema, "modelRouter")
+        : null;
+    if (modelRouterParsed && !modelRouterParsed.ok) {
+      return jsonResponse(c, { error: modelRouterParsed.error }, 400);
+    }
     const mode = normalizeAgentMode(body.mode, existing.mode ?? "CLASSIC");
     const agentRole =
       body.agentRole !== undefined
@@ -936,6 +1028,21 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         wrapped_config_json: wrappedConfigParsed
           ? JSON.stringify(wrappedConfigParsed.value)
           : existing.wrapped_config_json,
+        tool_policy_json: toolPolicyParsed
+          ? toolPolicyParsed.value !== null
+            ? JSON.stringify(toolPolicyParsed.value)
+            : null
+          : existing.tool_policy_json ?? null,
+        shell_env_policy_json: shellEnvPolicyParsed
+          ? shellEnvPolicyParsed.value !== null
+            ? JSON.stringify(shellEnvPolicyParsed.value)
+            : null
+          : existing.shell_env_policy_json ?? null,
+        model_router_json: modelRouterParsed
+          ? modelRouterParsed.value !== null
+            ? JSON.stringify(modelRouterParsed.value)
+            : null
+          : existing.model_router_json ?? null,
         visibility:
           visibility !== undefined
             ? visibility
@@ -1208,6 +1315,9 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         memory_context_mode: source.memory_context_mode ?? "PER_CHANNEL_CROSS_CHANNEL",
         mode: source.mode ?? "CLASSIC",
         wrapped_config_json: source.wrapped_config_json ?? "{}",
+        tool_policy_json: source.tool_policy_json ?? null,
+        shell_env_policy_json: source.shell_env_policy_json ?? null,
+        model_router_json: source.model_router_json ?? null,
         visibility: source.visibility ?? AGENT_VISIBILITY.PUBLIC,
         owner_human_id: source.owner_human_id ?? null,
         assigned_runner_id: assignedRunnerId,

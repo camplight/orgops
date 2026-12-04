@@ -1,3 +1,4 @@
+import { getRegisteredOrgOpsPlugins } from "@orgops/schemas";
 import type { Agent, Event } from "./types";
 
 function getPayloadTargetAgentName(payload: unknown): string {
@@ -26,6 +27,12 @@ function isRealtimeVoiceTranscript(payload: unknown): boolean {
 
 export function shouldHandleEventForAgent(agent: Agent, event: Event): boolean {
   if (event.payloadTruncated) return false;
+  for (const plugin of getRegisteredOrgOpsPlugins()) {
+    if (!plugin.shouldHandleEvent) continue;
+    const verdict = plugin.shouldHandleEvent(agent, event);
+    if (verdict === "allow") return true;
+    if (verdict === "ignore") return false;
+  }
   if (event.type?.startsWith("agent.control.")) return false;
   if (event.type?.startsWith("agent.context.")) return false;
   // Turn lifecycle events are runner bookkeeping, not actionable input.

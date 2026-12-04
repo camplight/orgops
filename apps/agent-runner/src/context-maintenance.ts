@@ -13,6 +13,40 @@ const MAX_CROSS_CHANNEL_INPUTS = 80;
 const DEFAULT_MEMORY_SUMMARY_MAX_CHARS = 24_000;
 const DEFAULT_MEMORY_PROMPT_SUMMARY_MAX_CHARS = 16_000;
 const DEFAULT_MEMORY_SUMMARY_MAX_TOKENS = 4_096;
+const DEFAULT_MEMORY_EVENT_PAYLOAD_MAX_CHARS = 12_000;
+const MEMORY_EVENT_STRING_KEEP_EACH = 1_000;
+
+function clipMiddle(text: string, keepEach: number): string {
+  if (keepEach <= 0 || text.length <= keepEach * 2 + 40) return text;
+  const omitted = text.length - keepEach * 2;
+  return `${text.slice(0, keepEach)}\n...[truncated ${omitted} chars]...\n${text.slice(-keepEach)}`;
+}
+
+function capPayloadStrings(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return clipMiddle(value, MEMORY_EVENT_STRING_KEEP_EACH);
+  if (depth >= 8) return value;
+  if (Array.isArray(value)) return value.map((entry) => capPayloadStrings(entry, depth + 1));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+        key,
+        capPayloadStrings(entry, depth + 1),
+      ]),
+    );
+  }
+  return value;
+}
+
+function capEventPayload(payload: unknown): unknown {
+  const maxChars = readPositiveIntEnv(
+    process.env.ORGOPS_MEMORY_EVENT_PAYLOAD_MAX_CHARS,
+    DEFAULT_MEMORY_EVENT_PAYLOAD_MAX_CHARS,
+  );
+  const capped = capPayloadStrings(payload ?? {});
+  const serialized = JSON.stringify(capped);
+  if (!serialized || serialized.length <= maxChars) return capped;
+  return clipMiddle(serialized, Math.max(256, Math.floor(maxChars / 2)));
+}
 
 function normalizeTimestamp(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : 0;
@@ -56,7 +90,7 @@ function compactEvent(event: Event) {
     type: event.type,
     source: event.source,
     channelId: event.channelId,
-    payload: event.payload ?? {},
+    payload: capEventPayload(event.payload),
   };
 }
 

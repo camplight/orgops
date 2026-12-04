@@ -23,6 +23,37 @@ export type Agent = {
     | "OFF";
   mode?: "CLASSIC" | "RLM_REPL" | "WRAPPED";
   wrappedConfig?: Record<string, unknown>;
+  toolPolicy?:
+    | string
+    | { profile?: string; allow?: string[]; deny?: string[] }
+    | null;
+  shellEnvPolicy?: {
+    allowedKeys?: string[];
+    deniedKeys?: string[];
+    inheritProcessEnv?: boolean;
+  } | null;
+  modelRouter?: {
+    enabled?: boolean;
+    broker:
+      | { kind: "llm"; modelId: string; timeoutMs?: number }
+      | {
+          kind: "system-one";
+          model: string;
+          baseUrl?: string;
+          secretKey?: string;
+          minConfidence?: number;
+          timeoutMs?: number;
+        }
+      | {
+          kind: "http";
+          url: string;
+          secretKey?: string;
+          timeoutMs?: number;
+        };
+    instructions?: string;
+    candidates: Array<{ modelId: string; label?: string; notes?: string }>;
+    fallbackModelId?: string;
+  } | null;
   visibility?: "PUBLIC" | "PRIVATE";
   ownerHumanId?: string | null;
   assignedRunnerId?: string | null;

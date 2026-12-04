@@ -13,7 +13,7 @@ export type EventDraft = {
 export type EventShapeDefinition = {
   type: string;
   description: string;
-  source?: "core" | `skill:${string}`;
+  source?: "core" | `skill:${string}` | `plugin:${string}`;
   payloadSchema?: z.ZodTypeAny;
   eventSchema?: z.ZodTypeAny;
   payloadExample?: unknown;
@@ -466,6 +466,26 @@ const coreEventShapes: EventShapeDefinition[] = [
     }),
   },
   {
+    type: "agent.turn.model_routed",
+    description: "Agent input broker selected a turn-scoped model override.",
+    source: "core",
+    eventSchema: z.object({
+      channelId: z.string().min(1),
+      source: sourceSchema,
+      payload: z
+        .object({
+          triggerEventId: z.string().min(1),
+          selectedModelId: z.string().min(1),
+          savedModelId: z.string().min(1),
+          brokerKind: z.string().min(1),
+          reason: z.string().optional(),
+          confidence: z.number().optional(),
+          fallbackUsed: z.boolean().optional(),
+        })
+        .passthrough(),
+    }),
+  },
+  {
     type: "agent.turn.phase",
     description: "Agent emitted intermediate turn progress for UI status.",
     source: "core",
@@ -610,6 +630,102 @@ const coreEventShapes: EventShapeDefinition[] = [
     description: "Wrapped runtime command failed for a turn.",
     source: "core",
     payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
+    type: "wrapper.lifecycle.ready",
+    description: "Wrapped runtime initialized and ready to serve turns.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
+    type: "wrapper.acp.permission",
+    description: "ACP permission request decision recorded by the OrgOps ACP harness.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
+    type: "wrapper.acp.tool_update",
+    description: "ACP tool call progress update streamed during a turn.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
+    type: "meeting.join.requested",
+    description: "Request for a meeting bot/agent to join a Google Meet or Microsoft Teams call.",
+    source: "core",
+    payloadSchema: z
+      .object({
+        meetingId: z.string().min(1),
+        meetingUrl: z.string().url(),
+        platform: z.enum(["google_meet", "microsoft_teams"]),
+        provider: z.string().min(1),
+        botName: z.string().min(1).optional(),
+      })
+      .passthrough(),
+  },
+  {
+    type: "meeting.status.updated",
+    description: "Lifecycle status update for an active Google Meet or Microsoft Teams bot session.",
+    source: "core",
+    payloadSchema: z
+      .object({
+        meetingId: z.string().min(1),
+        platform: z.enum(["google_meet", "microsoft_teams"]),
+        provider: z.string().min(1),
+        status: z.enum(["joining", "in_waiting_room", "in_call", "leaving", "ended", "failed"]),
+        detail: z.string().optional(),
+      })
+      .passthrough(),
+  },
+  {
+    type: "meeting.transcript.chunk",
+    description: "Live transcript utterance streamed from a Google Meet or Microsoft Teams call.",
+    source: "core",
+    payloadSchema: z
+      .object({
+        meetingId: z.string().min(1),
+        platform: z.enum(["google_meet", "microsoft_teams"]).optional(),
+        speaker: z.string().min(1),
+        text: z.string().min(1),
+        timestampMs: z.number().optional(),
+        isFinal: z.boolean().optional(),
+        language: z.string().optional(),
+      })
+      .passthrough(),
+  },
+  {
+    type: "meeting.chat.send",
+    description: "Chat message sent by an OrgOps agent into a Google Meet or Microsoft Teams call.",
+    source: "core",
+    payloadSchema: z
+      .object({
+        meetingId: z.string().min(1),
+        text: z.string().min(1),
+      })
+      .passthrough(),
+  },
+  {
+    type: "meeting.speak.requested",
+    description: "Spoken audio utterance sent by an OrgOps agent into a live meeting call.",
+    source: "core",
+    payloadSchema: z
+      .object({
+        meetingId: z.string().min(1),
+        text: z.string().min(1),
+        voice: z.string().optional(),
+      })
+      .passthrough(),
+  },
+  {
+    type: "meeting.leave.requested",
+    description: "Request for the meeting bot to leave a Google Meet or Microsoft Teams call.",
+    source: "core",
+    payloadSchema: z
+      .object({
+        meetingId: z.string().min(1),
+        reason: z.string().optional(),
+      })
+      .passthrough(),
   },
   {
     type: "channel.event.created",

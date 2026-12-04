@@ -33,6 +33,28 @@ type AgentForm = {
   alwaysPreloadedSkills: string[];
   wrappedConfigJson: string;
   wrappedConfig?: Record<string, unknown>;
+  // M3 Tool Policy
+  toolPolicyProfile: string;
+  toolPolicyAllow: string;
+  toolPolicyDeny: string;
+  toolPolicy?: Agent["toolPolicy"];
+  // S1 Shell Env Policy
+  shellEnvAllowedKeys: string;
+  shellEnvDeniedKeys: string;
+  shellEnvInheritProcessEnv: boolean;
+  shellEnvPolicy?: Agent["shellEnvPolicy"];
+  // B5 Model Router
+  modelRouterEnabled: boolean;
+  modelRouterKind: "llm" | "system-one" | "http";
+  modelRouterBrokerModel: string;
+  modelRouterBrokerUrl: string;
+  modelRouterSecretKey: string;
+  modelRouterMinConfidence: string;
+  modelRouterTimeoutMs: string;
+  modelRouterCandidatesText: string;
+  modelRouterInstructions: string;
+  modelRouterFallbackModelId: string;
+  modelRouter?: Agent["modelRouter"];
 };
 
 const DEFAULT_WRAPPED_CONFIG = JSON.stringify(
@@ -70,8 +92,127 @@ const DEFAULT_AGENT_FORM: AgentForm = {
   soulContents: "",
   enabledSkills: [],
   alwaysPreloadedSkills: [],
-  wrappedConfigJson: DEFAULT_WRAPPED_CONFIG
+  wrappedConfigJson: DEFAULT_WRAPPED_CONFIG,
+  toolPolicyProfile: "",
+  toolPolicyAllow: "",
+  toolPolicyDeny: "",
+  shellEnvAllowedKeys: "",
+  shellEnvDeniedKeys: "",
+  shellEnvInheritProcessEnv: true,
+  modelRouterEnabled: false,
+  modelRouterKind: "llm",
+  modelRouterBrokerModel: "openai:gpt-4o-mini",
+  modelRouterBrokerUrl: "",
+  modelRouterSecretKey: "",
+  modelRouterMinConfidence: "",
+  modelRouterTimeoutMs: "5000",
+  modelRouterCandidatesText: "",
+  modelRouterInstructions: "",
+  modelRouterFallbackModelId: ""
 };
+
+function parseListInput(value: string): string[] {
+  return value
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function buildToolPolicyPayload(form: AgentForm): Agent["toolPolicy"] {
+  const profile = form.toolPolicyProfile.trim();
+  const allow = parseListInput(form.toolPolicyAllow);
+  const deny = parseListInput(form.toolPolicyDeny);
+  if (!profile && allow.length === 0 && deny.length === 0) return null;
+  return {
+    ...(profile ? { profile } : {}),
+    ...(allow.length > 0 ? { allow } : {}),
+    ...(deny.length > 0 ? { deny } : {}),
+  };
+}
+
+function buildShellEnvPolicyPayload(form: AgentForm): Agent["shellEnvPolicy"] {
+  const allowedKeys = parseListInput(form.shellEnvAllowedKeys);
+  const deniedKeys = parseListInput(form.shellEnvDeniedKeys);
+  if (
+    allowedKeys.length === 0 &&
+    deniedKeys.length === 0 &&
+    form.shellEnvInheritProcessEnv
+  ) {
+    return null;
+  }
+  return {
+    ...(allowedKeys.length > 0 ? { allowedKeys } : {}),
+    ...(deniedKeys.length > 0 ? { deniedKeys } : {}),
+    inheritProcessEnv: form.shellEnvInheritProcessEnv,
+  };
+}
+
+function buildModelRouterPayload(form: AgentForm): Agent["modelRouter"] {
+  if (!form.modelRouterEnabled) return null;
+  const candidates = form.modelRouterCandidatesText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [modelIdRaw, labelRaw, notesRaw] = line.split("|").map((p) => p.trim());
+      return {
+        modelId: modelIdRaw ?? "",
+        ...(labelRaw ? { label: labelRaw } : {}),
+        ...(notesRaw ? { notes: notesRaw } : {}),
+      };
+    })
+    .filter((c) => c.modelId.length > 0);
+  if (candidates.length === 0) {
+    throw new Error("Model router requires at least one candidate model (one per line).");
+  }
+  const timeoutMsRaw = form.modelRouterTimeoutMs.trim();
+  const timeoutMs = timeoutMsRaw ? parseOptionalPositiveIntInput(timeoutMsRaw, "Router timeout") : null;
+  const secretKey = form.modelRouterSecretKey.trim() || undefined;
+  let broker: NonNullable<Agent["modelRouter"]>["broker"];
+  if (form.modelRouterKind === "llm") {
+    const modelId = form.modelRouterBrokerModel.trim();
+    if (!modelId) throw new Error("Model router broker modelId is required for llm adapter.");
+    broker = { kind: "llm", modelId, ...(timeoutMs ? { timeoutMs } : {}) };
+  } else if (form.modelRouterKind === "system-one") {
+    const model = form.modelRouterBrokerModel.trim();
+    if (!model) throw new Error("Model router broker model is required for system-one adapter.");
+    const minConfidenceNum = form.modelRouterMinConfidence.trim()
+      ? Number(form.modelRouterMinConfidence.trim())
+      : undefined;
+    if (
+      minConfidenceNum !== undefined &&
+      (!Number.isFinite(minConfidenceNum) || minConfidenceNum < 0 || minConfidenceNum > 1)
+    ) {
+      throw new Error("Router minConfidence must be a number between 0 and 1.");
+    }
+    broker = {
+      kind: "system-one",
+      model,
+      ...(form.modelRouterBrokerUrl.trim() ? { baseUrl: form.modelRouterBrokerUrl.trim() } : {}),
+      ...(secretKey ? { secretKey } : {}),
+      ...(minConfidenceNum !== undefined ? { minConfidence: minConfidenceNum } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+    };
+  } else {
+    const url = form.modelRouterBrokerUrl.trim();
+    if (!url) throw new Error("Model router broker URL is required for http adapter.");
+    broker = {
+      kind: "http",
+      url,
+      ...(secretKey ? { secretKey } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+    };
+  }
+  return {
+    enabled: true,
+    broker,
+    candidates,
+    ...(form.modelRouterInstructions.trim() ? { instructions: form.modelRouterInstructions.trim() } : {}),
+    ...(form.modelRouterFallbackModelId.trim()
+      ? { fallbackModelId: form.modelRouterFallbackModelId.trim() }
+      : {}),
+  };
+}
 
 function parseOptionalPositiveIntInput(
   value: string,
@@ -138,8 +279,8 @@ type AgentsScreenProps = {
   runners: RunnerNode[];
   skills: SkillMeta[];
   federationInstances?: FederationInstance[];
-  onCreateAgent: (agent: AgentForm) => Promise<void>;
-  onUpdateAgent: (name: string, agent: Omit<AgentForm, "name">) => Promise<void>;
+  onCreateAgent: (agent: Record<string, unknown>) => Promise<void>;
+  onUpdateAgent: (name: string, agent: Record<string, unknown>) => Promise<void>;
   onDeleteAgent: (name: string) => Promise<void>;
   onCopyAgent?: (
     sourceName: string,
@@ -373,7 +514,12 @@ export function AgentsScreen({
       llmStyle: selectedAgent.llmStyle === "THINK" ? "THINK" : "DO",
       openaiCompatibleReasoningEffort:
         selectedAgent.openaiCompatibleReasoningEffort ?? "",
-      memoryContextMode: selectedAgent.memoryContextMode ?? "PER_CHANNEL_CROSS_CHANNEL",
+      memoryContextMode:
+        selectedAgent.memoryContextMode === "PER_CHANNEL_CROSS_CHANNEL" ||
+        selectedAgent.memoryContextMode === "FULL_CHANNEL_EVENTS" ||
+        selectedAgent.memoryContextMode === "OFF"
+          ? selectedAgent.memoryContextMode
+          : "PER_CHANNEL_CROSS_CHANNEL",
       emitAuditEvents: selectedAgent.emitAuditEvents !== false,
       llmCallTimeoutMs:
         selectedAgent.llmCallTimeoutMs && selectedAgent.llmCallTimeoutMs > 0
@@ -391,7 +537,54 @@ export function AgentsScreen({
       soulContents: selectedAgent.soulContents ?? "",
       enabledSkills: selectedAgent.enabledSkills ?? [],
       alwaysPreloadedSkills: selectedAgent.alwaysPreloadedSkills ?? [],
-      wrappedConfigJson: stringifyWrappedConfig(selectedAgent.wrappedConfig)
+      wrappedConfigJson: stringifyWrappedConfig(selectedAgent.wrappedConfig),
+      toolPolicyProfile:
+        typeof selectedAgent.toolPolicy === "string"
+          ? selectedAgent.toolPolicy
+          : selectedAgent.toolPolicy?.profile ?? "",
+      toolPolicyAllow:
+        selectedAgent.toolPolicy && typeof selectedAgent.toolPolicy === "object"
+          ? (selectedAgent.toolPolicy.allow ?? []).join(", ")
+          : "",
+      toolPolicyDeny:
+        selectedAgent.toolPolicy && typeof selectedAgent.toolPolicy === "object"
+          ? (selectedAgent.toolPolicy.deny ?? []).join(", ")
+          : "",
+      shellEnvAllowedKeys: (selectedAgent.shellEnvPolicy?.allowedKeys ?? []).join(", "),
+      shellEnvDeniedKeys: (selectedAgent.shellEnvPolicy?.deniedKeys ?? []).join(", "),
+      shellEnvInheritProcessEnv: selectedAgent.shellEnvPolicy?.inheritProcessEnv !== false,
+      modelRouterEnabled: Boolean(selectedAgent.modelRouter && selectedAgent.modelRouter.enabled !== false),
+      modelRouterKind: selectedAgent.modelRouter?.broker?.kind ?? "llm",
+      modelRouterBrokerModel:
+        selectedAgent.modelRouter?.broker?.kind === "llm"
+          ? selectedAgent.modelRouter.broker.modelId
+          : selectedAgent.modelRouter?.broker?.kind === "system-one"
+            ? selectedAgent.modelRouter.broker.model
+            : "openai:gpt-4o-mini",
+      modelRouterBrokerUrl:
+        selectedAgent.modelRouter?.broker?.kind === "http"
+          ? selectedAgent.modelRouter.broker.url
+          : selectedAgent.modelRouter?.broker?.kind === "system-one"
+            ? selectedAgent.modelRouter.broker.baseUrl ?? ""
+            : "",
+      modelRouterSecretKey:
+        selectedAgent.modelRouter?.broker?.kind === "system-one" ||
+        selectedAgent.modelRouter?.broker?.kind === "http"
+          ? selectedAgent.modelRouter.broker.secretKey ?? ""
+          : "",
+      modelRouterMinConfidence:
+        selectedAgent.modelRouter?.broker?.kind === "system-one" &&
+        selectedAgent.modelRouter.broker.minConfidence !== undefined
+          ? String(selectedAgent.modelRouter.broker.minConfidence)
+          : "",
+      modelRouterTimeoutMs: selectedAgent.modelRouter?.broker?.timeoutMs
+        ? String(selectedAgent.modelRouter.broker.timeoutMs)
+        : "5000",
+      modelRouterCandidatesText: (selectedAgent.modelRouter?.candidates ?? [])
+        .map((c) => [c.modelId, c.label ?? "", c.notes ?? ""].filter(Boolean).join(" | "))
+        .join("\n"),
+      modelRouterInstructions: selectedAgent.modelRouter?.instructions ?? "",
+      modelRouterFallbackModelId: selectedAgent.modelRouter?.fallbackModelId ?? ""
     });
   }, [isCreating, selectedAgent, isFormDirty]);
 
@@ -812,9 +1005,12 @@ export function AgentsScreen({
       const memoryContextMode = isWrappedMode ? "OFF" : form.memoryContextMode;
       const emitAuditEvents = isWrappedMode ? true : form.emitAuditEvents;
       const soulContents = isWrappedMode ? "" : form.soulContents;
-      const enabledSkills = isWrappedMode ? [] : form.enabledSkills;
+      const enabledSkills = form.enabledSkills;
       const alwaysPreloadedSkills = isWrappedMode ? [] : form.alwaysPreloadedSkills;
       const allowOutsideWorkspace = isWrappedMode ? false : form.allowOutsideWorkspace;
+      const toolPolicy = isWrappedMode ? null : buildToolPolicyPayload(form);
+      const shellEnvPolicy = isWrappedMode ? null : buildShellEnvPolicyPayload(form);
+      const modelRouter = isWrappedMode ? null : buildModelRouterPayload(form);
       if (isCreating) {
         const normalizedName = form.name.trim();
         await onCreateAgent({
@@ -835,7 +1031,10 @@ export function AgentsScreen({
           enabledSkills,
           alwaysPreloadedSkills,
           wrappedConfigJson: JSON.stringify(wrappedConfig),
-          wrappedConfig
+          wrappedConfig,
+          toolPolicy,
+          shellEnvPolicy,
+          modelRouter
         });
         setIsCreating(false);
         setSelectedAgentName(normalizedName);
@@ -868,7 +1067,10 @@ export function AgentsScreen({
         enabledSkills,
         alwaysPreloadedSkills,
         wrappedConfigJson: JSON.stringify(wrappedConfig),
-        wrappedConfig
+        wrappedConfig,
+        toolPolicy,
+        shellEnvPolicy,
+        modelRouter
       });
       setIsFormDirty(false);
       setSaveStatus({
@@ -1790,8 +1992,325 @@ export function AgentsScreen({
                     </label>
                     ) : null}
                     {!isWrappedMode ? (
+                      <div className="space-y-3 rounded border border-slate-800 bg-slate-950/70 p-3">
+                        <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                          Tool Restrictions (M3) &amp; Shell Env Policy (S1)
+                        </div>
+                        <div className="grid gap-3 sm:grid-cols-3">
+                          <div className="space-y-1">
+                            <div className="text-xs text-slate-400">Tool profile preset</div>
+                            <select
+                              className="w-full rounded border border-slate-800 bg-slate-950 px-2 py-2 text-sm text-slate-100"
+                              value={form.toolPolicyProfile}
+                              onChange={(e) => {
+                                setIsFormDirty(true);
+                                setSaveStatus(null);
+                                setForm((prev) => ({
+                                  ...prev,
+                                  toolPolicyProfile: e.target.value
+                                }));
+                              }}
+                            >
+                              <option value="">Unrestricted (default)</option>
+                              <option value="comms">comms (events, memory, search)</option>
+                              <option value="exec">exec (shell, fs, events, memory)</option>
+                              <option value="delegate">delegate (events, memory, agents)</option>
+                              <option value="chat-only">chat-only (events, memory)</option>
+                              <option value="read-only">read-only (read/list/search only)</option>
+                              <option value="workspace-dev">workspace-dev (shell, fs, events)</option>
+                              <option value="full">full (*)</option>
+                            </select>
+                          </div>
+                          <div className="space-y-1">
+                            <div className="text-xs text-slate-400">Allow tool globs</div>
+                            <Input
+                              value={form.toolPolicyAllow}
+                              onChange={(e) => {
+                                setIsFormDirty(true);
+                                setSaveStatus(null);
+                                setForm((prev) => ({
+                                  ...prev,
+                                  toolPolicyAllow: e.target.value
+                                }));
+                              }}
+                              placeholder="events_*, memory_*"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="text-xs text-slate-400">Deny tool globs</div>
+                            <Input
+                              value={form.toolPolicyDeny}
+                              onChange={(e) => {
+                                setIsFormDirty(true);
+                                setSaveStatus(null);
+                                setForm((prev) => ({
+                                  ...prev,
+                                  toolPolicyDeny: e.target.value
+                                }));
+                              }}
+                              placeholder="shell_*, agents_delete"
+                            />
+                          </div>
+                        </div>
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <div className="text-xs text-slate-400">Shell allowed env keys (wildcards ok)</div>
+                            <Input
+                              value={form.shellEnvAllowedKeys}
+                              onChange={(e) => {
+                                setIsFormDirty(true);
+                                setSaveStatus(null);
+                                setForm((prev) => ({
+                                  ...prev,
+                                  shellEnvAllowedKeys: e.target.value
+                                }));
+                              }}
+                              placeholder="PATH, HOME, MY_APP_*"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="text-xs text-slate-400">Shell denied env keys (wildcards ok)</div>
+                            <Input
+                              value={form.shellEnvDeniedKeys}
+                              onChange={(e) => {
+                                setIsFormDirty(true);
+                                setSaveStatus(null);
+                                setForm((prev) => ({
+                                  ...prev,
+                                  shellEnvDeniedKeys: e.target.value
+                                }));
+                              }}
+                              placeholder="AWS_*, STRIPE_*"
+                            />
+                          </div>
+                        </div>
+                        <label className="flex items-center gap-2 text-xs text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={form.shellEnvInheritProcessEnv}
+                            onChange={(e) => {
+                              setIsFormDirty(true);
+                              setSaveStatus(null);
+                              setForm((prev) => ({
+                                ...prev,
+                                shellEnvInheritProcessEnv: e.target.checked
+                              }));
+                            }}
+                          />
+                          <span>Inherit non-secret host process env in shell tools</span>
+                        </label>
+                      </div>
+                    ) : null}
+                    {!isWrappedMode ? (
+                      <div className="space-y-3 rounded border border-slate-800 bg-slate-950/70 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                            Per-Turn Model Router (B5)
+                          </div>
+                          <label className="flex items-center gap-2 text-xs text-slate-200">
+                            <input
+                              type="checkbox"
+                              checked={form.modelRouterEnabled}
+                              onChange={(e) => {
+                                setIsFormDirty(true);
+                                setSaveStatus(null);
+                                setForm((prev) => ({
+                                  ...prev,
+                                  modelRouterEnabled: e.target.checked
+                                }));
+                              }}
+                            />
+                            <span>Enable per-turn routing</span>
+                          </label>
+                        </div>
+                        {form.modelRouterEnabled ? (
+                          <div className="space-y-3">
+                            <div className="grid gap-3 sm:grid-cols-3">
+                              <div className="space-y-1">
+                                <div className="text-xs text-slate-400">Broker adapter</div>
+                                <select
+                                  className="w-full rounded border border-slate-800 bg-slate-950 px-2 py-2 text-sm text-slate-100"
+                                  value={form.modelRouterKind}
+                                  onChange={(e) => {
+                                    setIsFormDirty(true);
+                                    setSaveStatus(null);
+                                    setForm((prev) => ({
+                                      ...prev,
+                                      modelRouterKind: e.target.value as "llm" | "system-one" | "http"
+                                    }));
+                                  }}
+                                >
+                                  <option value="llm">llm (@orgops/llm classifier)</option>
+                                  <option value="system-one">system-one (TypeSafe / OpenRouter Decisions)</option>
+                                  <option value="http">http (custom webhook classifier)</option>
+                                </select>
+                              </div>
+                              {form.modelRouterKind !== "http" ? (
+                                <div className="space-y-1">
+                                  <div className="text-xs text-slate-400">
+                                    {form.modelRouterKind === "llm" ? "Broker modelId" : "System One model"}
+                                  </div>
+                                  <Input
+                                    value={form.modelRouterBrokerModel}
+                                    onChange={(e) => {
+                                      setIsFormDirty(true);
+                                      setSaveStatus(null);
+                                      setForm((prev) => ({
+                                        ...prev,
+                                        modelRouterBrokerModel: e.target.value
+                                      }));
+                                    }}
+                                    placeholder={
+                                      form.modelRouterKind === "llm"
+                                        ? "openai:gpt-4o-mini"
+                                        : "typesafe/system-one"
+                                    }
+                                  />
+                                </div>
+                              ) : null}
+                              {form.modelRouterKind !== "llm" ? (
+                                <div className="space-y-1">
+                                  <div className="text-xs text-slate-400">
+                                    {form.modelRouterKind === "http" ? "Classifier URL *" : "Base URL (optional)"}
+                                  </div>
+                                  <Input
+                                    value={form.modelRouterBrokerUrl}
+                                    onChange={(e) => {
+                                      setIsFormDirty(true);
+                                      setSaveStatus(null);
+                                      setForm((prev) => ({
+                                        ...prev,
+                                        modelRouterBrokerUrl: e.target.value
+                                      }));
+                                    }}
+                                    placeholder={
+                                      form.modelRouterKind === "system-one"
+                                        ? "https://api.typesafe.ai/v1/systemone"
+                                        : "https://router.example.com/route"
+                                    }
+                                  />
+                                </div>
+                              ) : null}
+                              <div className="space-y-1">
+                                <div className="text-xs text-slate-400">Timeout (ms)</div>
+                                <Input
+                                  value={form.modelRouterTimeoutMs}
+                                  onChange={(e) => {
+                                    setIsFormDirty(true);
+                                    setSaveStatus(null);
+                                    setForm((prev) => ({
+                                      ...prev,
+                                      modelRouterTimeoutMs: e.target.value
+                                    }));
+                                  }}
+                                  placeholder="5000"
+                                />
+                              </div>
+                            </div>
+                            {form.modelRouterKind !== "llm" ? (
+                              <div className="grid gap-3 sm:grid-cols-2">
+                                <div className="space-y-1">
+                                  <div className="text-xs text-slate-400">Secret key name (optional)</div>
+                                  <Input
+                                    value={form.modelRouterSecretKey}
+                                    onChange={(e) => {
+                                      setIsFormDirty(true);
+                                      setSaveStatus(null);
+                                      setForm((prev) => ({
+                                        ...prev,
+                                        modelRouterSecretKey: e.target.value
+                                      }));
+                                    }}
+                                    placeholder="SYSTEM_ONE_API_KEY"
+                                  />
+                                </div>
+                                {form.modelRouterKind === "system-one" ? (
+                                  <div className="space-y-1">
+                                    <div className="text-xs text-slate-400">Min confidence (0..1, optional)</div>
+                                    <Input
+                                      value={form.modelRouterMinConfidence}
+                                      onChange={(e) => {
+                                        setIsFormDirty(true);
+                                        setSaveStatus(null);
+                                        setForm((prev) => ({
+                                          ...prev,
+                                          modelRouterMinConfidence: e.target.value
+                                        }));
+                                      }}
+                                      placeholder="0.6"
+                                    />
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            <div className="space-y-1">
+                              <div className="text-xs text-slate-400">
+                                Candidate models (one per line: <code>provider:model | label | notes</code>)
+                              </div>
+                              <Textarea
+                                rows={3}
+                                value={form.modelRouterCandidatesText}
+                                onChange={(e) => {
+                                  setIsFormDirty(true);
+                                  setSaveStatus(null);
+                                  setForm((prev) => ({
+                                    ...prev,
+                                    modelRouterCandidatesText: e.target.value
+                                  }));
+                                }}
+                                placeholder={"openai:gpt-5.6-luna | fast | Simple Q&A and quick lookups\nanthropic:claude-sonnet-5-5 | coding | Deep code analysis and edits"}
+                              />
+                            </div>
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              <div className="space-y-1">
+                                <div className="text-xs text-slate-400">Routing instructions (optional)</div>
+                                <Textarea
+                                  rows={2}
+                                  value={form.modelRouterInstructions}
+                                  onChange={(e) => {
+                                    setIsFormDirty(true);
+                                    setSaveStatus(null);
+                                    setForm((prev) => ({
+                                      ...prev,
+                                      modelRouterInstructions: e.target.value
+                                    }));
+                                  }}
+                                  placeholder="Prefer fast cheap models for simple messages; escalate to reasoning models for architecture or debugging."
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <div className="text-xs text-slate-400">Fallback modelId (optional)</div>
+                                <Input
+                                  value={form.modelRouterFallbackModelId}
+                                  onChange={(e) => {
+                                    setIsFormDirty(true);
+                                    setSaveStatus(null);
+                                    setForm((prev) => ({
+                                      ...prev,
+                                      modelRouterFallbackModelId: e.target.value
+                                    }));
+                                  }}
+                                  placeholder="Defaults to agent's primary model"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-500">
+                            Disabled: every turn uses the agent&apos;s primary Model ID above.
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
                     <div className="space-y-2">
-                      <div className="text-sm text-slate-400">Enabled skills</div>
+                      <div className="text-sm text-slate-400">
+                        Enabled skills
+                        {isWrappedMode ? (
+                          <span className="ml-2 text-xs text-slate-500">
+                            (exposed to wrapped agents via /api/agents/:name and /api/skills/:name)
+                          </span>
+                        ) : null}
+                      </div>
                       <div className="grid gap-2 sm:grid-cols-2">
                         {configurableSkills.map((skill) => (
                           <div
@@ -1812,6 +2331,7 @@ export function AgentsScreen({
                                 />
                                 <span>Enabled</span>
                               </label>
+                              {!isWrappedMode ? (
                               <label className="flex items-center gap-2 text-xs text-slate-300">
                                 <input
                                   type="checkbox"
@@ -1821,12 +2341,12 @@ export function AgentsScreen({
                                 />
                                 <span>Always pre-load into context</span>
                               </label>
+                              ) : null}
                             </div>
                           </div>
                         ))}
                       </div>
                     </div>
-                    ) : null}
                     {!isWrappedMode ? (
                     <div className="space-y-1">
                       <div className="text-sm text-slate-400">SOUL contents</div>

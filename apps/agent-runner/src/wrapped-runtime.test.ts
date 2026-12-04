@@ -763,4 +763,62 @@ describe("wrapped runtime", () => {
     expect(failedEvent?.payload?.timedOut).toBe(true);
     expect(String(failedEvent?.payload?.terminationReason ?? "")).toContain("timed out");
   });
+
+  it("delivers large wrapped messages via ORGOPS_WRAPPED_MESSAGE_FILE without overflowing env", async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), "orgops-wrapped-big-"));
+    const emitted: unknown[] = [];
+    const hugeText = `BEGIN_${"A".repeat(40_000)}_END`;
+    const agent: Agent = {
+      name: "wrapped-big-test",
+      workspacePath,
+      modelId: "wrapped:none",
+      desiredState: "RUNNING",
+      runtimeState: "RUNNING",
+      mode: "WRAPPED",
+      wrappedConfig: {
+        kind: "test",
+        runtime: {
+          command:
+            'node -e "const fs=require(\'node:fs\'); const full=fs.readFileSync(process.env.ORGOPS_WRAPPED_MESSAGE_FILE,\'utf8\'); process.stdout.write(JSON.stringify({payloads:[{text:JSON.stringify({len:full.length,starts:full.startsWith(\'BEGIN_\'),ends:full.endsWith(\'_END\'),truncated:process.env.ORGOPS_WRAPPED_MESSAGE_TRUNCATED,envLen:(process.env.ORGOPS_WRAPPED_MESSAGE||\'\').length})}]}))"',
+          parse: "json-payloads",
+        },
+      },
+    };
+    const event: Event = {
+      id: "evt-big-1",
+      type: "message.created",
+      payload: { text: hugeText },
+      source: "human:alice",
+      channelId: "chan-big",
+      createdAt: Date.now(),
+    };
+
+    try {
+      await runWrappedAgentTurn(
+        {
+          projectRoot: workspacePath,
+          api: {
+            emitEvent: async (outbound: unknown) => {
+              emitted.push(outbound);
+            },
+            getPackageSecretsEnv: async () => ({}),
+          },
+        },
+        agent,
+        [event],
+      );
+    } finally {
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+
+    const msg = emitted.find((outbound) => (outbound as any).type === "message.created") as
+      | { payload?: { text?: string } }
+      | undefined;
+    const summary = JSON.parse(msg?.payload?.text ?? "{}");
+    expect(summary.len).toBe(hugeText.length);
+    expect(summary.starts).toBe(true);
+    expect(summary.ends).toBe(true);
+    expect(summary.truncated).toBe("1");
+    expect(summary.envLen).toBeLessThan(500);
+  });
 });

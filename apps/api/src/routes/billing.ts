@@ -4,6 +4,7 @@ import { schema, type OrgOpsDrizzleDb } from "@orgops/db";
 import { and, asc, desc, eq, gte, lte } from "drizzle-orm";
 import { z } from "zod";
 import providerPriceCatalog from "../provider-prices.json" with { type: "json" };
+import { collectLiveProviderPrices, type PriceSyncResult } from "../billing-price-sync";
 import type { AccessControl, RequestUser } from "./access";
 
 type BillingDeps = {
@@ -12,6 +13,7 @@ type BillingDeps = {
   access: AccessControl;
   requireAuth: (c: any, next: any) => Response | Promise<Response>;
   requireRunnerAuth: (c: any, next: any) => Response | Promise<Response>;
+  billingPriceFetch?: typeof fetch;
 };
 
 type PriceTier = {
@@ -340,6 +342,85 @@ export function registerBillingRoutes(app: Hono<any>, deps: BillingDeps) {
   for (const price of STATIC_PRICES) upsertPrice(price, seededAt);
   repriceUnpricedUsage();
 
+  let lastSyncResult: PriceSyncResult | null = null;
+  let lastSyncError: string | null = null;
+  let syncInFlight: Promise<PriceSyncResult> | null = null;
+
+  async function runPriceSync(options?: {
+    openRouterUrl?: string;
+    customFeedUrl?: string;
+    includeOpenRouter?: boolean;
+  }): Promise<PriceSyncResult> {
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = (async () => {
+      try {
+        const { entries, sources } = await collectLiveProviderPrices({
+          fetchImpl: deps.billingPriceFetch,
+          openRouterUrl: options?.openRouterUrl ?? process.env.ORGOPS_OPENROUTER_MODELS_URL,
+          customFeedUrl: options?.customFeedUrl ?? process.env.ORGOPS_BILLING_PRICE_FEED_URL,
+          includeOpenRouter: options?.includeOpenRouter,
+        });
+        const now = Date.now();
+        for (const entry of entries) {
+          upsertPrice(
+            {
+              provider: entry.provider,
+              modelId: entry.modelId,
+              modelName: entry.modelName,
+              currency: entry.currency,
+              inputPricePerMillion: entry.inputPricePerMillion,
+              outputPricePerMillion: entry.outputPricePerMillion,
+              cachedInputPricePerMillion: entry.cachedInputPricePerMillion ?? null,
+              source: entry.source,
+              sourceUrl: entry.sourceUrl,
+              effectiveAt: entry.effectiveAt,
+            },
+            now,
+          );
+        }
+        if (entries.length > 0) {
+          repriceUnpricedUsage();
+        }
+        const result: PriceSyncResult = {
+          syncedAt: now,
+          syncedCount: entries.length,
+          sources,
+        };
+        lastSyncResult = result;
+        const errors = sources.filter((s) => s.error).map((s) => `${s.name}: ${s.error}`);
+        lastSyncError = errors.length > 0 ? errors.join("; ") : null;
+        return result;
+      } catch (error) {
+        lastSyncError = error instanceof Error ? error.message : String(error);
+        throw error;
+      } finally {
+        syncInFlight = null;
+      }
+    })();
+    return syncInFlight;
+  }
+
+  const autoSyncIntervalMs = Math.max(
+    60_000,
+    Number(process.env.ORGOPS_BILLING_PRICE_SYNC_INTERVAL_MS ?? 24 * 60 * 60 * 1000) ||
+      24 * 60 * 60 * 1000,
+  );
+  const autoSyncEnabled =
+    process.env.ORGOPS_BILLING_AUTO_SYNC === "1" ||
+    (process.env.ORGOPS_BILLING_AUTO_SYNC !== "0" &&
+      process.env.NODE_ENV !== "test" &&
+      !process.env.VITEST);
+  if (autoSyncEnabled) {
+    const initialTimer = setTimeout(() => {
+      void runPriceSync().catch(() => {});
+    }, 15_000);
+    initialTimer.unref?.();
+    const periodicTimer = setInterval(() => {
+      void runPriceSync().catch(() => {});
+    }, autoSyncIntervalMs);
+    periodicTimer.unref?.();
+  }
+
   app.get("/api/billing/prices", requireAuth, (c) => {
     const rows = orm
       .select()
@@ -347,6 +428,35 @@ export function registerBillingRoutes(app: Hono<any>, deps: BillingDeps) {
       .orderBy(schema.llmModelPrices.provider, schema.llmModelPrices.model_id)
       .all() as any[];
     return jsonResponse(c, rows.map(normalizePriceRow));
+  });
+
+  app.get("/api/billing/prices/sync/status", requireAuth, (c) => {
+    return jsonResponse(c, {
+      autoSyncEnabled,
+      intervalMs: autoSyncIntervalMs,
+      lastSyncedAt: lastSyncResult?.syncedAt ?? null,
+      syncedCount: lastSyncResult?.syncedCount ?? 0,
+      sources: lastSyncResult?.sources ?? [],
+      lastError: lastSyncError,
+      inProgress: Boolean(syncInFlight),
+    });
+  });
+
+  app.post("/api/billing/prices/sync", requireAuth, async (c) => {
+    const user = (c as any).get("user") as RequestUser | undefined;
+    if (!user || (user.username === "runner" && user.runnerScope?.mode === "SCOPED")) {
+      return jsonResponse(c, { error: "Forbidden" }, 403);
+    }
+    try {
+      const result = await runPriceSync();
+      return jsonResponse(c, result, 200);
+    } catch (error) {
+      return jsonResponse(
+        c,
+        { error: error instanceof Error ? error.message : "Failed to sync prices" },
+        502,
+      );
+    }
   });
 
   app.post("/api/billing/usage", requireRunnerAuth, async (c) => {

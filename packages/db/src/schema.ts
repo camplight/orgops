@@ -55,7 +55,10 @@ export const agents = sqliteTable("agents", {
   allow_owner_human_secrets: integer("allow_owner_human_secrets")
     .notNull()
     .default(0),
-  wrapped_config_json: text("wrapped_config_json").notNull().default("{}")
+  wrapped_config_json: text("wrapped_config_json").notNull().default("{}"),
+  tool_policy_json: text("tool_policy_json"),
+  shell_env_policy_json: text("shell_env_policy_json"),
+  model_router_json: text("model_router_json")
 });
 
 export const runnerNodes = sqliteTable("runner_nodes", {
@@ -169,6 +172,7 @@ export const agentInvites = sqliteTable(
     token_hash: text("token_hash").notNull().unique(),
     token_prefix: text("token_prefix").notNull(),
     channel_ids_json: text("channel_ids_json").notNull().default("[]"),
+    enabled_skills_json: text("enabled_skills_json").notNull().default("[]"),
     allow_channel_expansion: integer("allow_channel_expansion")
       .notNull()
       .default(0),
@@ -286,13 +290,49 @@ export const channelSubscriptions = sqliteTable(
   {
     channel_id: text("channel_id").notNull(),
     subscriber_type: text("subscriber_type").notNull(),
-    subscriber_id: text("subscriber_id").notNull()
+    subscriber_id: text("subscriber_id").notNull(),
+    notify_mode: text("notify_mode"),
   },
   (table) => ({
     pk: primaryKey({
       columns: [table.channel_id, table.subscriber_type, table.subscriber_id]
     })
   })
+);
+
+export const notifications = sqliteTable(
+  "notifications",
+  {
+    id: text("id").primaryKey(),
+    recipient_type: text("recipient_type").notNull(),
+    recipient_id: text("recipient_id").notNull(),
+    channel_id: text("channel_id").notNull(),
+    event_id: text("event_id").notNull(),
+    reason: text("reason").notNull(),
+    preview: text("preview"),
+    source: text("source"),
+    created_at: integer("created_at").notNull(),
+    read_at: integer("read_at"),
+  },
+  (table) => ({
+    uidxNotificationsRecipientEvent: uniqueIndex("uidx_notifications_recipient_event").on(
+      table.recipient_type,
+      table.recipient_id,
+      table.event_id,
+    ),
+    idxNotificationsRecipientUnread: index("idx_notifications_recipient_unread").on(
+      table.recipient_type,
+      table.recipient_id,
+      table.read_at,
+      table.created_at,
+    ),
+    idxNotificationsRecipientChannel: index("idx_notifications_recipient_channel").on(
+      table.recipient_type,
+      table.recipient_id,
+      table.channel_id,
+      table.created_at,
+    ),
+  }),
 );
 
 export const channelViewers = sqliteTable(
@@ -767,6 +807,92 @@ export const embedConversations = sqliteTable(
   })
 );
 
+export const marketplaceCatalogs = sqliteTable("marketplace_catalogs", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  url: text("url").notNull().unique(),
+  enabled: integer("enabled").notNull().default(1),
+  created_by_human_id: text("created_by_human_id"),
+  created_at: integer("created_at").notNull(),
+  last_synced_at: integer("last_synced_at"),
+  last_error: text("last_error"),
+});
+
+export const marketplaceListings = sqliteTable("marketplace_listings", {
+  id: text("id").primaryKey(),
+  agent_name: text("agent_name").notNull().unique(),
+  title: text("title").notNull(),
+  summary: text("summary").notNull().default(""),
+  category: text("category").notNull().default("Community"),
+  tags_json: text("tags_json").notNull().default("[]"),
+  pricing_model: text("pricing_model").notNull().default("free"),
+  price_cents_per_turn: integer("price_cents_per_turn").notNull().default(0),
+  monthly_price_cents: integer("monthly_price_cents").notNull().default(0),
+  top_up_min_cents: integer("top_up_min_cents").notNull().default(500),
+  currency: text("currency").notNull().default("usd"),
+  published: integer("published").notNull().default(1),
+  created_by_human_id: text("created_by_human_id"),
+  created_at: integer("created_at").notNull(),
+  updated_at: integer("updated_at").notNull(),
+});
+
+export const marketplaceWallets = sqliteTable("marketplace_wallets", {
+  id: text("id").primaryKey(),
+  buyer_key: text("buyer_key").notNull().unique(),
+  buyer_email: text("buyer_email"),
+  stripe_customer_id: text("stripe_customer_id"),
+  balance_micros: integer("balance_micros").notNull().default(0),
+  currency: text("currency").notNull().default("usd"),
+  created_at: integer("created_at").notNull(),
+  updated_at: integer("updated_at").notNull(),
+});
+
+export const marketplaceLedger = sqliteTable(
+  "marketplace_ledger",
+  {
+    id: text("id").primaryKey(),
+    wallet_id: text("wallet_id").notNull(),
+    kind: text("kind").notNull(),
+    amount_micros: integer("amount_micros").notNull(),
+    stripe_session_id: text("stripe_session_id"),
+    listing_id: text("listing_id"),
+    agent_name: text("agent_name"),
+    channel_id: text("channel_id"),
+    note: text("note"),
+    created_at: integer("created_at").notNull(),
+  },
+  (table) => ({
+    uidxStripeSession: uniqueIndex("uidx_marketplace_ledger_stripe_session")
+      .on(table.stripe_session_id)
+      .where(sql`${table.stripe_session_id} IS NOT NULL`),
+    idxWalletCreated: index("idx_marketplace_ledger_wallet_created").on(
+      table.wallet_id,
+      table.created_at,
+    ),
+  }),
+);
+
+export const marketplaceHires = sqliteTable(
+  "marketplace_hires",
+  {
+    id: text("id").primaryKey(),
+    listing_id: text("listing_id").notNull(),
+    agent_name: text("agent_name").notNull(),
+    buyer_key: text("buyer_key").notNull(),
+    buyer_email: text("buyer_email"),
+    buyer_instance_url: text("buyer_instance_url"),
+    invite_url: text("invite_url").notNull(),
+    status: text("status").notNull().default("PENDING_PAYMENT"),
+    stripe_checkout_session_id: text("stripe_checkout_session_id"),
+    redeemed_runner_id: text("redeemed_runner_id"),
+    created_at: integer("created_at").notNull(),
+    updated_at: integer("updated_at").notNull(),
+  },
+  (table) => ({
+    idxSession: index("idx_marketplace_hires_session").on(table.stripe_checkout_session_id),
+  }),
+);
+
 export const schema = {
   migrations,
   agents,
@@ -784,6 +910,7 @@ export const schema = {
   teamMemberships,
   channels,
   channelSubscriptions,
+  notifications,
   channelViewers,
   channelShareLinks,
   conversations,
@@ -806,5 +933,10 @@ export const schema = {
   channelMemoryFull,
   crossChannelMemoryRecent,
   crossChannelMemoryFull,
-  embedConversations
+  embedConversations,
+  marketplaceCatalogs,
+  marketplaceListings,
+  marketplaceWallets,
+  marketplaceLedger,
+  marketplaceHires,
 };

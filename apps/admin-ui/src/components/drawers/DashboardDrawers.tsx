@@ -65,8 +65,8 @@ type DashboardDrawersProps = {
   onFocusAgentApplied: () => void;
   onFocusEventApplied: () => void;
   onSelectProcess: (id: string | null) => void;
-  onCreateAgent: (agent: AgentForm) => Promise<void>;
-  onUpdateAgent: (name: string, agent: Omit<AgentForm, "name">) => Promise<void>;
+  onCreateAgent: (agent: Record<string, unknown>) => Promise<void>;
+  onUpdateAgent: (name: string, agent: Record<string, unknown>) => Promise<void>;
   onDeleteAgent: (name: string) => Promise<void>;
   onCopyAgent: (
     sourceName: string,

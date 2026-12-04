@@ -388,6 +388,30 @@ describe("llm", () => {
     expect(generateTextInput).not.toHaveProperty("messages");
   });
 
+  it("preserves post-conversation system events in chronological order so Gemini requests do not end with an assistant turn", async () => {
+    process.env.ORGOPS_LLM_STUB = "0";
+    await generate(
+      "google:gemini-4-neon",
+      [
+        { role: "system", content: "You are meeting-agent." },
+        { role: "user", content: "Install Attendee locally" },
+        { role: "assistant", content: "Started building Attendee." },
+        { role: "system", content: '{"type":"process.output","text":"Step 14/20 done"}' },
+      ],
+      { env: { GOOGLE_API_KEY: "google-key" } },
+    );
+
+    const call = mocks.generateText.mock.calls.at(-1)?.[0] as {
+      system?: string;
+      messages?: Array<{ role: string; content: unknown }>;
+    };
+    expect(call.system).toBe("You are meeting-agent.");
+    expect(call.messages?.at(-1)).toEqual({
+      role: "user",
+      content: '{"type":"process.output","text":"Step 14/20 done"}',
+    });
+  });
+
   it("rejects empty prompts before calling the SDK", async () => {
     process.env.ORGOPS_LLM_STUB = "0";
     await expect(generate("openai:gpt-4o-mini", [])).rejects.toThrow(

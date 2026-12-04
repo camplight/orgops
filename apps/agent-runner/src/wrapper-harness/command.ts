@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -51,6 +51,7 @@ type SidecarEntry = {
 const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_RUNTIME_COMMAND_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_SIDECAR_RESTART_DELAY_MS = 2_000;
+const DEFAULT_WRAPPED_MAX_INLINE_MESSAGE_BYTES = 32 * 1024;
 const sidecars = new Map<string, SidecarEntry>();
 const PROVIDER_SECRET_ENV_KEYS = [
   "OPENAI_API_KEY",
@@ -196,7 +197,7 @@ async function runCommand(
     onStdout?: (chunk: Buffer | string) => void;
     onStderr?: (chunk: Buffer | string) => void;
   },
-  options?: { strictProviderEnv?: boolean },
+  options?: { strictProviderEnv?: boolean; abortSignal?: AbortSignal },
 ): Promise<CommandResult> {
   const mergedEnv = mergeEnv(process.env, env, commandConfig.env);
   if (options?.strictProviderEnv) {
@@ -235,6 +236,20 @@ async function runCommand(
       }
       child.kill(signal);
     };
+    const onAbort = () => {
+      killRequested = true;
+      killChild("SIGTERM");
+      forceKillTimeout = setTimeout(() => {
+        killChild("SIGKILL");
+      }, 2000);
+    };
+    if (options?.abortSignal) {
+      if (options.abortSignal.aborted) {
+        onAbort();
+      } else {
+        options.abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
     hooks?.onSpawn?.({ pid: child.pid });
     const timeout =
       commandConfig.timeoutMs > 0
@@ -260,11 +275,13 @@ async function runCommand(
     child.on("error", (error) => {
       if (timeout) clearTimeout(timeout);
       if (forceKillTimeout) clearTimeout(forceKillTimeout);
+      options?.abortSignal?.removeEventListener("abort", onAbort);
       rejectPromise(error);
     });
     child.on("close", (exitCode, signal) => {
       if (timeout) clearTimeout(timeout);
       if (forceKillTimeout) clearTimeout(forceKillTimeout);
+      options?.abortSignal?.removeEventListener("abort", onAbort);
       const result: CommandResult = {
         exitCode,
         signal,
@@ -841,6 +858,42 @@ export const commandWrapperHarness: WrapperHarness = {
         }),
       });
     }
+    const maxInlineMessageBytes = readPositiveInt(
+      process.env.ORGOPS_WRAPPED_MAX_INLINE_MESSAGE_BYTES,
+      DEFAULT_WRAPPED_MAX_INLINE_MESSAGE_BYTES,
+    );
+    const inputDir = join(agent.workspacePath, ".orgops-wrapped-inputs");
+    mkdirSync(inputDir, { recursive: true });
+    const safeTriggerId = triggerEvent.id.replace(/[^a-zA-Z0-9._-]/g, "-");
+    const messageFilePath = join(inputDir, `${safeTriggerId}-${randomUUID()}.txt`);
+    const rawAttachments =
+      triggerEvent.payload &&
+      typeof triggerEvent.payload === "object" &&
+      !Array.isArray(triggerEvent.payload) &&
+      Array.isArray((triggerEvent.payload as { attachments?: unknown }).attachments)
+        ? ((triggerEvent.payload as { attachments: Array<Record<string, unknown>> }).attachments)
+        : [];
+    const attachmentsSummary = rawAttachments.map((entry) => {
+      const fileId = typeof entry.fileId === "string" ? entry.fileId : "";
+      const apiBase = ctx.runtimeAuth?.apiBaseUrl?.replace(/\/+$/, "") ?? "";
+      return {
+        fileId,
+        name: typeof entry.name === "string" ? entry.name : fileId,
+        mime: typeof entry.mime === "string" ? entry.mime : undefined,
+        size: typeof entry.size === "number" ? entry.size : undefined,
+        ...(apiBase && fileId ? { downloadUrl: `${apiBase}/api/files/${encodeURIComponent(fileId)}` } : {}),
+      };
+    });
+    const fullTurnMessage =
+      attachmentsSummary.length > 0
+        ? `${message}\n\n[Attachments (${attachmentsSummary.length}) — fetch with x-orgops-runner-token: ${JSON.stringify(attachmentsSummary)}]`
+        : message;
+    writeFileSync(messageFilePath, fullTurnMessage, "utf8");
+    const messageByteLength = Buffer.byteLength(fullTurnMessage, "utf8");
+    const messageTooLargeForEnv = messageByteLength > maxInlineMessageBytes;
+    const inlineMessageValue = messageTooLargeForEnv
+      ? `[Message too large for environment variable (${messageByteLength} bytes); read full input from ORGOPS_WRAPPED_MESSAGE_FILE: ${messageFilePath}]`
+      : fullTurnMessage;
     let result: CommandResult | null = null;
     try {
       result = await runCommand(
@@ -853,7 +906,12 @@ export const commandWrapperHarness: WrapperHarness = {
           ORGOPS_WRAPPED_WORKSPACE_PATH: agent.workspacePath,
           ORGOPS_WRAPPED_CHANNEL_ID: channelId,
           ORGOPS_WRAPPED_SESSION_ID: sessionId,
-          ORGOPS_WRAPPED_MESSAGE: message,
+          ORGOPS_WRAPPED_MESSAGE: inlineMessageValue,
+          ORGOPS_WRAPPED_MESSAGE_FILE: messageFilePath,
+          ...(attachmentsSummary.length > 0
+            ? { ORGOPS_WRAPPED_ATTACHMENTS_JSON: JSON.stringify(attachmentsSummary) }
+            : {}),
+          ...(messageTooLargeForEnv ? { ORGOPS_WRAPPED_MESSAGE_TRUNCATED: "1" } : {}),
           ORGOPS_WRAPPED_TRIGGER_EVENT_ID: triggerEvent.id,
           ...(ctx.runtimeAuth?.apiBaseUrl ? { ORGOPS_API_URL: ctx.runtimeAuth.apiBaseUrl } : {}),
           ...(ctx.runtimeAuth?.runnerToken ? { ORGOPS_RUNNER_TOKEN: ctx.runtimeAuth.runnerToken } : {}),
@@ -863,9 +921,14 @@ export const commandWrapperHarness: WrapperHarness = {
           onStdout: (chunk) => streamRuntimeOutput("STDOUT", chunk),
           onStderr: (chunk) => streamRuntimeOutput("STDERR", chunk),
         },
-        { strictProviderEnv: true },
+        { strictProviderEnv: true, abortSignal: input.abortSignal },
       );
     } finally {
+      try {
+        rmSync(messageFilePath, { force: true });
+      } catch {
+        // Ignore cleanup errors for temporary wrapped input files.
+      }
       if (ctx.api.apiFetch && runtimeProcessId) {
         await ctx.api
           .apiFetch(`/api/processes/${runtimeProcessId}/exit`, {

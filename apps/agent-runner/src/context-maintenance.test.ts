@@ -551,4 +551,61 @@ describe("context-boundary memory maintenance", () => {
     await refreshChannelRecentMemory({ agent, channelId, apiFetch, getEnv: async () => ({}) });
     expect(putCount).toBe(4);
   });
+
+  it("caps oversized event payloads before sending them to memory summarization", async () => {
+    const now = Date.now();
+    const hugeText = `HEAD_MARKER_${"x".repeat(60_000)}_TAIL_MARKER`;
+    let capturedPrompt = "";
+    generateMock.mockImplementation(async (_model: string, messages: Array<{ content: string }>) => {
+      capturedPrompt = messages[1]?.content ?? "";
+      return { text: "summarized oversized event", usage: {} };
+    });
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) {
+        return new Response(JSON.stringify({ id: "chan-big", archivedAt: null }), { status: 200 });
+      }
+      if (path.startsWith("/api/memory/channel/full") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ record: null }), { status: 200 });
+      }
+      if (path.startsWith("/api/memory/channel/full") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({
+            record: { ...body, version: 1, createdAt: now, updatedAt: now },
+          }),
+          { status: 200 },
+        );
+      }
+      if (path.startsWith("/api/events") && path.includes("agent.context.")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (path.startsWith("/api/events")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "evt-huge",
+              type: "message.created",
+              source: "human:admin",
+              channelId: "chan-big",
+              payload: { text: hugeText },
+              createdAt: now,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    await refreshChannelFullMemory({
+      agent,
+      channelId: "chan-big",
+      apiFetch,
+      getEnv: async () => ({}),
+    });
+    expect(capturedPrompt.length).toBeLessThan(15_000);
+    expect(capturedPrompt).toContain("HEAD_MARKER_");
+    expect(capturedPrompt).toContain("_TAIL_MARKER");
+    expect(capturedPrompt).toContain("[truncated ");
+  });
 });

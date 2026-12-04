@@ -1,10 +1,13 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { getRegisteredOrgOpsPlugins, loadOrgOpsPlugins } from "@orgops/schemas";
 import { resolveSkillRoots } from "@orgops/skills";
 import { stopAllRunningProcesses } from "./tools/shell";
 import { createChannelLoopManager } from "./channel-loop";
 import { createTurnCancellations, listBusyChannelEvents } from "./turn-cancel";
 import { shouldHandleEventForAgent } from "./event-routing";
+import { clearDrainMarkers, drainRunner } from "./drain";
+import { reconcileOrphanedTurns, recoverTriggerEvent } from "./orphaned-turns";
 import { createMaintenanceLoop } from "./maintenance-loop";
 import { stopAllRlmChildren } from "./rlm-process";
 import { createRunnerState } from "./runner/state";
@@ -205,6 +208,8 @@ const workspacePublicationSync = createWorkspacePublicationSync({
 });
 
 const channelLoopManager = createChannelLoopManager({
+  shouldIsolateTurn: (event) =>
+    getRegisteredOrgOpsPlugins().some((plugin) => Boolean(plugin.shouldIsolateTurn?.(event))),
   processBatch: async (agent, channelId, channelEvents) => {
     const key = agentChannelKey(agent.name, channelId);
     const startedAt = Date.now();
@@ -225,6 +230,21 @@ const channelLoopManager = createChannelLoopManager({
           console.error("runner.event_ack_failed", summarizeError(acknowledgement.reason));
         }
       }
+      for (const plugin of getRegisteredOrgOpsPlugins()) {
+        if (!plugin.onTurnComplete) continue;
+        try {
+          await plugin.onTurnComplete({
+            agent,
+            channelId,
+            events: channelEvents,
+            outcome: "completed",
+            apiFetch: api.apiFetch,
+            emitEvent: api.emitEvent,
+          });
+        } catch (pluginError) {
+          console.error(`runner.plugin.onTurnComplete_failed (${plugin.name})`, summarizeError(pluginError));
+        }
+      }
     } finally {
       const existing = state.recentTurnWindows.get(key);
       if (!existing) return;
@@ -232,9 +252,9 @@ const channelLoopManager = createChannelLoopManager({
       state.recentTurnWindows.set(key, existing);
     }
   },
-  onBatchError: async (agent, _channelId, channelEvents, error) => {
+  onBatchError: async (agent, channelIdFromLoop, channelEvents, error) => {
     const triggerEvent = channelEvents[channelEvents.length - 1];
-    const channelId = triggerEvent?.channelId;
+    const channelId = triggerEvent?.channelId ?? channelIdFromLoop;
     if (triggerEvent && channelId) {
       await api.emitEvent({
         type: "agent.turn.failed",
@@ -246,6 +266,22 @@ const channelLoopManager = createChannelLoopManager({
           error: String(error),
         },
       });
+    }
+    for (const plugin of getRegisteredOrgOpsPlugins()) {
+      if (!plugin.onTurnComplete) continue;
+      try {
+        await plugin.onTurnComplete({
+          agent,
+          channelId,
+          events: channelEvents,
+          outcome: "failed",
+          error,
+          apiFetch: api.apiFetch,
+          emitEvent: api.emitEvent,
+        });
+      } catch (pluginError) {
+        console.error(`runner.plugin.onTurnComplete_failed (${plugin.name})`, summarizeError(pluginError));
+      }
     }
     for (const event of channelEvents) {
       await api.failEvent(agent.name, event.id, error);
@@ -476,15 +512,26 @@ export async function shouldHandleEvent(agent: Agent, event: Event) {
 }
 
 export async function loop() {
+  clearDrainMarkers();
+  const pluginLoad = await loadOrgOpsPlugins({ baseDir: PROJECT_ROOT });
+  for (const err of pluginLoad.errors) {
+    console.error(`runner.plugin.load_failed ${err.spec}: ${err.error}`);
+  }
+  const drainMs = Math.max(
+    0,
+    Number(process.env.ORGOPS_RUNNER_DRAIN_MS ?? 30_000) || 0,
+  );
   let shuttingDown = false;
   let shutdownSignal: NodeJS.Signals | null = null;
+  let shutdownStartedAt = 0;
   const onShutdownSignal = (signal: NodeJS.Signals) => {
     shuttingDown = true;
     shutdownSignal = signal;
+    shutdownStartedAt = Date.now();
     setTimeout(() => {
       console.warn("runner.shutdown_timeout", { signal });
       process.exit(0);
-    }, 4_000).unref();
+    }, Math.max(4_000, drainMs + 10_000)).unref();
   };
   const onSigint = () => onShutdownSignal("SIGINT");
   const onSigterm = () => onShutdownSignal("SIGTERM");
@@ -504,6 +551,7 @@ export async function loop() {
 
   runnerSocket.start();
   let nextFallbackPollAt = 0;
+  let orphanedTurnsReconciled = false;
 
   while (!shuttingDown) {
     try {
@@ -513,6 +561,13 @@ export async function loop() {
         fullPollRequested = false;
         nextFallbackPollAt = now + RUNNER_POLL_FALLBACK_INTERVAL_MS;
         const agents = await api.listAgents();
+        if (!orphanedTurnsReconciled) {
+          orphanedTurnsReconciled = true;
+          await reconcileOrphanedTurns(
+            { apiFetch: api.apiFetch, emitEvent: api.emitEvent },
+            agents,
+          );
+        }
         cachedAgents.clear();
         for (const agent of agents) cachedAgents.set(agent.name, agent);
         await reconcileRemovedAgents(agents);
@@ -539,6 +594,37 @@ export async function loop() {
   runnerSocket.stop();
   process.off("SIGINT", onSigint);
   process.off("SIGTERM", onSigterm);
+  await drainRunner(
+    {
+      loops: channelLoopManager,
+      onDeadlineCut: async (inFlightBatches) => {
+        for (const plugin of getRegisteredOrgOpsPlugins()) {
+          if (!plugin.onDrain) continue;
+          try {
+            await plugin.onDrain({
+              inFlightBatches,
+              apiFetch: api.apiFetch,
+              emitEvent: api.emitEvent,
+            });
+          } catch (error) {
+            console.error(`runner.plugin.onDrain_failed (${plugin.name})`, summarizeError(error));
+          }
+        }
+      },
+      resend: async (agent, trigger) => {
+        await recoverTriggerEvent(
+          { apiFetch: api.apiFetch, emitEvent: api.emitEvent },
+          `agent:${agent.name}`,
+          trigger,
+          { paused: true },
+        );
+      },
+    },
+    {
+      drainMs,
+      startedAt: shutdownStartedAt || Date.now(),
+    },
+  );
   await maintenanceLoop.awaitInFlight();
   await realtimeVoice.endAll();
   const wrappedShutdownSummary = await stopAllWrappedRuntimes();

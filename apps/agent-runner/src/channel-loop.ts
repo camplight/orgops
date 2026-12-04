@@ -6,11 +6,13 @@ type WorkerState = {
   channelId: string;
   queue: Map<string, Event>;
   running: boolean;
+  currentBatch: Event[] | null;
   starts: number;
 };
 
 type CreateChannelLoopManagerInput = {
   processBatch: (agent: Agent, channelId: string, events: Event[]) => Promise<void>;
+  shouldIsolateTurn?: (event: Event) => boolean;
   onBatchError?: (
     agent: Agent,
     channelId: string,
@@ -19,6 +21,14 @@ type CreateChannelLoopManagerInput = {
   ) => Promise<void>;
 };
 
+export type InFlightBatch = {
+  agent: Agent;
+  channelId: string;
+  events: Event[];
+};
+
+export type ChannelLoopManager = ReturnType<typeof createChannelLoopManager>;
+
 function workerKey(agentName: string, channelId: string) {
   return `${agentName}::${channelId}`;
 }
@@ -26,6 +36,41 @@ function workerKey(agentName: string, channelId: string) {
 export function createChannelLoopManager(input: CreateChannelLoopManagerInput) {
   const workers = new Map<string, WorkerState>();
   const workerStartCounts = new Map<string, number>();
+  const idleWaiters = new Set<() => void>();
+
+  const notifyIfIdle = () => {
+    const anyActive = [...workers.values()].some((w) => w.running || w.queue.size > 0);
+    if (!anyActive && idleWaiters.size > 0) {
+      for (const resolve of idleWaiters) resolve();
+      idleWaiters.clear();
+    }
+  };
+
+  const popNextBatch = (state: WorkerState): Event[] => {
+    const sorted = [...state.queue.values()].sort((left, right) => {
+      const leftTs = left.createdAt ?? 0;
+      const rightTs = right.createdAt ?? 0;
+      return leftTs - rightTs;
+    });
+    if (sorted.length === 0) return [];
+    if (!input.shouldIsolateTurn) {
+      state.queue.clear();
+      return sorted;
+    }
+    const batch: Event[] = [];
+    for (const event of sorted) {
+      if (input.shouldIsolateTurn(event)) {
+        if (batch.length === 0) {
+          batch.push(event);
+          state.queue.delete(event.id);
+        }
+        break;
+      }
+      batch.push(event);
+      state.queue.delete(event.id);
+    }
+    return batch;
+  };
 
   const startWorker = (key: string) => {
     const state = workers.get(key);
@@ -35,27 +80,30 @@ export function createChannelLoopManager(input: CreateChannelLoopManagerInput) {
     workerStartCounts.set(key, (workerStartCounts.get(key) ?? 0) + 1);
     void (async () => {
       while (true) {
-        const batch = [...state.queue.values()].sort((left, right) => {
-          const leftTs = left.createdAt ?? 0;
-          const rightTs = right.createdAt ?? 0;
-          return leftTs - rightTs;
-        });
-        state.queue.clear();
+        const batch = popNextBatch(state);
         if (batch.length === 0) break;
+        state.currentBatch = batch;
         try {
           await input.processBatch(state.agent, state.channelId, batch);
         } catch (error) {
           if (input.onBatchError) {
             await input.onBatchError(state.agent, state.channelId, batch, error);
           }
+        } finally {
+          state.currentBatch = null;
         }
       }
     })().finally(() => {
       const latest = workers.get(key);
-      if (!latest) return;
+      if (!latest) {
+        notifyIfIdle();
+        return;
+      }
       latest.running = false;
+      latest.currentBatch = null;
       if (latest.queue.size === 0) {
         workers.delete(key);
+        notifyIfIdle();
         return;
       }
       startWorker(key);
@@ -64,8 +112,6 @@ export function createChannelLoopManager(input: CreateChannelLoopManagerInput) {
 
   return {
     enqueue(agent: Agent, events: Event[]) {
-      // Queue the whole poll before starting workers, so events that arrived together form one
-      // batch instead of a turn for the first event and another for the rest.
       const touched = new Set<string>();
       for (const event of events) {
         const channelId = event.channelId;
@@ -77,6 +123,7 @@ export function createChannelLoopManager(input: CreateChannelLoopManagerInput) {
           channelId,
           queue: new Map<string, Event>(),
           running: false,
+          currentBatch: null,
           starts: 0,
         };
         state.agent = agent;
@@ -88,6 +135,43 @@ export function createChannelLoopManager(input: CreateChannelLoopManagerInput) {
     },
     activeWorkerCount() {
       return [...workers.values()].filter((worker) => worker.running).length;
+    },
+    inFlightBatches(): InFlightBatch[] {
+      const result: InFlightBatch[] = [];
+      for (const worker of workers.values()) {
+        if (worker.running && worker.currentBatch && worker.currentBatch.length > 0) {
+          result.push({
+            agent: worker.agent,
+            channelId: worker.channelId,
+            events: worker.currentBatch,
+          });
+        }
+      }
+      return result;
+    },
+    async awaitIdle(deadlineMs: number): Promise<boolean> {
+      const isIdle = () =>
+        ![...workers.values()].some((worker) => worker.running || worker.queue.size > 0);
+      if (isIdle()) return true;
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) return false;
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const onIdle = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          idleWaiters.delete(onIdle);
+          resolve(isIdle());
+        }, remaining);
+        timer.unref?.();
+        idleWaiters.add(onIdle);
+      });
     },
     workerStarts(agentName: string, channelId: string) {
       return workerStartCounts.get(workerKey(agentName, channelId)) ?? 0;

@@ -1,5 +1,14 @@
 import { z } from "zod";
+import {
+  AgentToolPolicySchema,
+  isToolPolicyWithinParent,
+  type AgentToolPolicy,
+} from "@orgops/schemas";
 import type { ExecuteContext, ToolDef } from "./types";
+import { shellToolDefs } from "./shell";
+import { fsToolDefs } from "./fs";
+import { eventsToolDefs } from "./events";
+import { memoryToolDefs } from "./memory";
 
 const agentModeSchema = z.enum(["CLASSIC", "RLM_REPL", "WRAPPED"]);
 const agentRoleSchema = z.enum(["STANDARD", "SYSTEM"]);
@@ -94,6 +103,7 @@ const agentsCreateSchema = z.object({
   memoryContextMode: memoryContextModeSchema.optional(),
   mode: agentModeSchema.optional(),
   wrappedConfig: z.record(z.string(), z.unknown()).optional(),
+  toolPolicy: AgentToolPolicySchema.nullable().optional(),
   assignedRunnerId: z.string().optional(),
   desiredState: desiredStateSchema.optional(),
   agentRole: agentRoleSchema.optional(),
@@ -125,6 +135,7 @@ const agentsUpdateSchema = z
     mode: agentModeSchema.optional(),
     wrappedConfig: z.record(z.string(), z.unknown()).optional(),
     wrappedConfigJson: z.string().min(2).optional(),
+    toolPolicy: AgentToolPolicySchema.nullable().optional(),
     assignedRunnerId: z.string().nullable().optional(),
     desiredState: desiredStateSchema.optional(),
     runtimeState: runtimeStateSchema.optional(),
@@ -493,6 +504,31 @@ export async function execute(
       }
     }
 
+    if (ctx.agent.toolPolicy !== null && ctx.agent.toolPolicy !== undefined) {
+      const knownToolNames = [
+        ...shellToolDefs,
+        ...fsToolDefs,
+        ...eventsToolDefs,
+        ...memoryToolDefs,
+        ...agentsToolDefs,
+      ].map(([name]) => name);
+      if (parsed.toolPolicy !== undefined) {
+        if (
+          agentName === ctx.agent.name ||
+          !isToolPolicyWithinParent(
+            parsed.toolPolicy as AgentToolPolicy | null,
+            ctx.agent.toolPolicy,
+            knownToolNames,
+          )
+        ) {
+          return {
+            error:
+              "Cannot modify toolPolicy to exceed or bypass the calling agent's own toolPolicy.",
+          };
+        }
+      }
+    }
+
     const updateBody: Record<string, unknown> = {
       ...(parsed.icon !== undefined ? { icon: parsed.icon } : {}),
       ...(parsed.description !== undefined ? { description: parsed.description } : {}),
@@ -537,6 +573,7 @@ export async function execute(
         ? { allowOwnerHumanSecrets: parsed.allowOwnerHumanSecrets }
         : {}),
       ...(parsed.ownerHumanId !== undefined ? { ownerHumanId: parsed.ownerHumanId } : {}),
+      ...(parsed.toolPolicy !== undefined ? { toolPolicy: parsed.toolPolicy } : {}),
     };
 
     const response = await ctx.apiFetch(`/api/agents/${encodeURIComponent(agentName)}`, {
@@ -567,6 +604,31 @@ export async function execute(
     const allowOutsideWorkspace =
       mode === "WRAPPED" ? false : parsed.allowOutsideWorkspace;
 
+    const knownToolNames = [
+      ...shellToolDefs,
+      ...fsToolDefs,
+      ...eventsToolDefs,
+      ...memoryToolDefs,
+      ...agentsToolDefs,
+    ].map(([name]) => name);
+    let effectiveChildToolPolicy = parsed.toolPolicy;
+    if (ctx.agent.toolPolicy !== null && ctx.agent.toolPolicy !== undefined) {
+      if (parsed.toolPolicy === undefined) {
+        effectiveChildToolPolicy = ctx.agent.toolPolicy;
+      } else if (
+        !isToolPolicyWithinParent(
+          parsed.toolPolicy as AgentToolPolicy | null,
+          ctx.agent.toolPolicy,
+          knownToolNames,
+        )
+      ) {
+        return {
+          error:
+            "Cannot create a child agent with a toolPolicy wider than the calling agent's own toolPolicy.",
+        };
+      }
+    }
+
     const createBody: Record<string, unknown> = {
       name,
       modelId,
@@ -575,6 +637,7 @@ export async function execute(
       assignedRunnerId,
       runtimeState: "STOPPED",
       desiredState: parsed.desiredState ?? "RUNNING",
+      ...(effectiveChildToolPolicy !== undefined ? { toolPolicy: effectiveChildToolPolicy } : {}),
       ...(parsed.icon !== undefined ? { icon: parsed.icon } : {}),
       ...(parsed.description !== undefined ? { description: parsed.description } : {}),
       ...(parsed.soulContents !== undefined ? { soulContents: parsed.soulContents } : {}),

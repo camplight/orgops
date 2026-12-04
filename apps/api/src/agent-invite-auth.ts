@@ -13,6 +13,7 @@ export type AgentInviteRow = {
   token_hash: string;
   token_prefix: string;
   channel_ids_json: string;
+  enabled_skills_json?: string | null;
   allow_channel_expansion: number;
   runner_scope_mode: string;
   wrapped_config_json: string;
