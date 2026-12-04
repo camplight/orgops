@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
-import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { schema, type OrgOpsDrizzleDb } from "@orgops/db";
 import type { AccessControl, RequestUser } from "./access";
@@ -73,8 +73,26 @@ function extractPreview(type: string, payload: unknown): string {
   return type;
 }
 
+function isDirectChannelKind(kind: string | null | undefined): boolean {
+  const upper = typeof kind === "string" ? kind.trim().toUpperCase() : "";
+  return (
+    upper === "DIRECT" ||
+    upper === "HUMAN_AGENT_DM" ||
+    upper === "AGENT_AGENT_DM" ||
+    upper === "DIRECT_GROUP"
+  );
+}
+
+function isInternalChannelName(name: string | null | undefined): boolean {
+  const lower = typeof name === "string" ? name.trim().toLowerCase() : "";
+  return (
+    lower.startsWith("agent.lifecycle.") ||
+    lower.startsWith("agent.billing-refresh.")
+  );
+}
+
 function defaultNotifyModeForChannelKind(kind: string | null | undefined): NotifyMode {
-  return kind === "DIRECT" ? "ALL" : "TARGETED";
+  return isDirectChannelKind(kind) ? "ALL" : "TARGETED";
 }
 
 function normalizeNotifyMode(raw: unknown): NotifyMode | null {
@@ -118,11 +136,14 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
         id: schema.channels.id,
         name: schema.channels.name,
         kind: schema.channels.kind,
+        visibility: schema.channels.visibility,
+        ownerHumanId: schema.channels.owner_human_id,
+        archivedAt: schema.channels.archived_at,
       })
       .from(schema.channels)
       .where(eq(schema.channels.id, channelId))
       .get();
-    if (!channel) return;
+    if (!channel || channel.archivedAt) return;
 
     const subscriptions = orm
       .select({
@@ -133,7 +154,6 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
       .from(schema.channelSubscriptions)
       .where(eq(schema.channelSubscriptions.channel_id, channelId))
       .all();
-    if (subscriptions.length === 0) return;
 
     const source = typeof row?.source === "string" ? row.source : "";
     const sourceAgentName = source.startsWith("agent:") ? source.slice("agent:".length).trim() : "";
@@ -208,94 +228,122 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
       .all();
     const humanUsernameById = new Map<string, string>();
     const humanIdByUsername = new Map<string, string>();
+    const canonicalHumanByLower = new Map<string, string>();
     for (const h of humanRows) {
       humanUsernameById.set(h.id, h.username);
       humanIdByUsername.set(h.username.toLowerCase(), h.id);
+      canonicalHumanByLower.set(h.username.toLowerCase(), h.username);
     }
 
     const preview = extractPreview(eventType, input?.payload);
     const createdAt = typeof row.created_at === "number" ? row.created_at : Date.now();
-    const isDirect = channel.kind === "DIRECT";
+    const isDirect = isDirectChannelKind(channel.kind);
+    const isInternal = isInternalChannelName(channel.name);
 
-    for (const sub of subscriptions) {
-      if (sub.subscriberType !== "HUMAN" && sub.subscriberType !== "AGENT") continue;
-      if (sub.subscriberType === "AGENT" && sourceAgentName === sub.subscriberId) continue;
+    const agentRecipients = new Map<string, { subscriberId: string; notifyMode: NotifyMode | null }>();
+    const humanRecipients = new Map<
+      string,
+      { username: string; humanId: string; rawSubIds: Set<string>; notifyMode: NotifyMode | null }
+    >();
+    const teamIds: string[] = [];
 
-      const resolvedHumanUsername =
-        sub.subscriberType === "HUMAN"
-          ? humanUsernameById.get(sub.subscriberId) ?? sub.subscriberId
-          : "";
-      const resolvedHumanId =
-        sub.subscriberType === "HUMAN"
-          ? humanIdByUsername.get(resolvedHumanUsername.toLowerCase()) ?? sub.subscriberId
-          : "";
-      if (
-        sub.subscriberType === "HUMAN" &&
-        ((sourceHumanId && sourceHumanId === resolvedHumanId) ||
-          (sourceHumanUsername &&
-            resolvedHumanUsername.toLowerCase() === sourceHumanUsername.toLowerCase()))
-      ) {
-        continue;
-      }
-
-      const mode =
-        normalizeNotifyMode(sub.notifyMode) ?? defaultNotifyModeForChannelKind(channel.kind);
-      if (mode === "MUTED") continue;
-
-      let reason: string | null = null;
-      if (sub.subscriberType === "AGENT") {
-        const lowerName = sub.subscriberId.toLowerCase();
-        if (targetedAgents.has(lowerName)) {
-          reason = "TARGETED";
-        } else if (mentions.has(lowerName)) {
-          reason = "MENTION";
-        } else if (parentSource === `agent:${sub.subscriberId}`) {
-          reason = "REPLY";
-        } else if (isDirect) {
-          reason = "DIRECT";
-        } else if (mode === "ALL") {
-          reason = "CHANNEL_ALL";
+    const addHumanRecipient = (
+      rawIdentifier: string,
+      explicitMode?: NotifyMode | null,
+    ) => {
+      const trimmed = rawIdentifier.trim();
+      if (!trimmed) return;
+      const resolvedUsername =
+        humanUsernameById.get(trimmed) ??
+        canonicalHumanByLower.get(trimmed.toLowerCase()) ??
+        trimmed;
+      const lower = resolvedUsername.toLowerCase();
+      const resolvedId = humanIdByUsername.get(lower) ?? trimmed;
+      const existing = humanRecipients.get(lower);
+      if (existing) {
+        existing.rawSubIds.add(trimmed);
+        if (explicitMode && !existing.notifyMode) {
+          existing.notifyMode = explicitMode;
         }
       } else {
-        const lowerUsername = resolvedHumanUsername.toLowerCase();
-        if (
-          targetedHumanIds.has(resolvedHumanId) ||
-          targetedHumanIds.has(sub.subscriberId) ||
-          (lowerUsername && targetedHumanUsernames.has(lowerUsername))
-        ) {
-          reason = "TARGETED";
-        } else if (lowerUsername && mentions.has(lowerUsername)) {
-          reason = "MENTION";
-        } else if (
-          resolvedHumanUsername &&
-          parentSource.toLowerCase() === `human:${lowerUsername}`
-        ) {
-          reason = "REPLY";
-        } else if (isDirect) {
-          reason = "DIRECT";
-        } else if (mode === "ALL") {
-          reason = "CHANNEL_ALL";
+        humanRecipients.set(lower, {
+          username: resolvedUsername,
+          humanId: resolvedId,
+          rawSubIds: new Set([trimmed]),
+          notifyMode: explicitMode ?? null,
+        });
+      }
+    };
+
+    for (const sub of subscriptions) {
+      if (sub.subscriberType === "AGENT") {
+        const key = sub.subscriberId.toLowerCase();
+        if (!agentRecipients.has(key)) {
+          agentRecipients.set(key, {
+            subscriberId: sub.subscriberId,
+            notifyMode: normalizeNotifyMode(sub.notifyMode),
+          });
+        }
+      } else if (sub.subscriberType === "HUMAN") {
+        if (!isInternal) {
+          addHumanRecipient(sub.subscriberId, normalizeNotifyMode(sub.notifyMode));
+        }
+      } else if (sub.subscriberType === "TEAM" && sub.subscriberId) {
+        teamIds.push(sub.subscriberId);
+      }
+    }
+
+    if (!isInternal) {
+      if (channel.ownerHumanId) {
+        const ownerUsername = humanUsernameById.get(channel.ownerHumanId);
+        if (ownerUsername) addHumanRecipient(ownerUsername);
+      }
+      if (teamIds.length > 0) {
+        const teamHumanRows = orm
+          .select({ memberId: schema.teamMemberships.member_id })
+          .from(schema.teamMemberships)
+          .where(
+            and(
+              eq(schema.teamMemberships.member_type, "HUMAN"),
+              inArray(schema.teamMemberships.team_id, teamIds),
+            ),
+          )
+          .all();
+        for (const member of teamHumanRows) {
+          addHumanRecipient(member.memberId);
         }
       }
-
-      if (!reason) continue;
-
-      if (
-        sub.subscriberType === "HUMAN" &&
-        resolvedHumanUsername &&
-        isHumanViewingChannel?.(resolvedHumanUsername, channelId)
-      ) {
-        continue;
+      const viewerRows = orm
+        .select({ viewerId: schema.channelViewers.viewer_id })
+        .from(schema.channelViewers)
+        .where(
+          and(
+            eq(schema.channelViewers.channel_id, channelId),
+            eq(schema.channelViewers.viewer_type, "HUMAN"),
+          ),
+        )
+        .all();
+      for (const viewer of viewerRows) {
+        addHumanRecipient(viewer.viewerId);
       }
+      if (channel.visibility !== "PRIVATE" && !isDirect) {
+        for (const h of humanRows) {
+          addHumanRecipient(h.username);
+        }
+      }
+    }
 
-      const recipientId =
-        sub.subscriberType === "HUMAN" ? resolvedHumanUsername : sub.subscriberId;
+    const emitNotification = (
+      recipientType: "HUMAN" | "AGENT",
+      recipientId: string,
+      reason: string,
+    ) => {
       const notificationId = randomUUID();
       orm
         .insert(schema.notifications)
         .values({
           id: notificationId,
-          recipient_type: sub.subscriberType,
+          recipient_type: recipientType,
           recipient_id: recipientId,
           channel_id: channelId,
           event_id: row.id,
@@ -310,10 +358,11 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
 
       const notificationPayload = {
         id: notificationId,
-        recipientType: sub.subscriberType,
+        recipientType,
         recipientId,
         channelId,
         channelName: channel.name,
+        channelKind: channel.kind,
         eventId: row.id,
         reason,
         preview,
@@ -322,7 +371,7 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
         readAt: null,
       };
       const topic =
-        sub.subscriberType === "HUMAN"
+        recipientType === "HUMAN"
           ? `human:${recipientId}`
           : `agent:${recipientId}`;
       bus.publish(topic, {
@@ -335,6 +384,75 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
         topic: "org:events",
         data: notificationPayload,
       });
+    };
+
+    for (const agentSub of agentRecipients.values()) {
+      if (sourceAgentName === agentSub.subscriberId) continue;
+      const mode = agentSub.notifyMode ?? defaultNotifyModeForChannelKind(channel.kind);
+      if (mode === "MUTED") continue;
+
+      const lowerName = agentSub.subscriberId.toLowerCase();
+      let reason: string | null = null;
+      if (targetedAgents.has(lowerName)) {
+        reason = "TARGETED";
+      } else if (mentions.has(lowerName)) {
+        reason = "MENTION";
+      } else if (parentSource === `agent:${agentSub.subscriberId}`) {
+        reason = "REPLY";
+      } else if (isDirect) {
+        reason = "DIRECT";
+      } else if (mode === "ALL") {
+        reason = "CHANNEL_ALL";
+      }
+      if (!reason) continue;
+
+      emitNotification("AGENT", agentSub.subscriberId, reason);
+    }
+
+    for (const [lowerUsername, humanTarget] of humanRecipients.entries()) {
+      if (
+        (sourceHumanId && sourceHumanId === humanTarget.humanId) ||
+        (sourceHumanUsername && lowerUsername === sourceHumanUsername.toLowerCase())
+      ) {
+        continue;
+      }
+
+      const mode = humanTarget.notifyMode ?? defaultNotifyModeForChannelKind(channel.kind);
+      if (mode === "MUTED") continue;
+
+      let reason: string | null = null;
+      let isTargetedById = targetedHumanIds.has(humanTarget.humanId);
+      if (!isTargetedById) {
+        for (const rawId of humanTarget.rawSubIds) {
+          if (targetedHumanIds.has(rawId)) {
+            isTargetedById = true;
+            break;
+          }
+        }
+      }
+
+      if (isTargetedById || (lowerUsername && targetedHumanUsernames.has(lowerUsername))) {
+        reason = "TARGETED";
+      } else if (lowerUsername && mentions.has(lowerUsername)) {
+        reason = "MENTION";
+      } else if (
+        humanTarget.username &&
+        parentSource.toLowerCase() === `human:${lowerUsername}`
+      ) {
+        reason = "REPLY";
+      } else if (isDirect) {
+        reason = "DIRECT";
+      } else if (mode === "ALL") {
+        reason = "CHANNEL_ALL";
+      }
+
+      if (!reason) continue;
+
+      if (humanTarget.username && isHumanViewingChannel?.(humanTarget.username, channelId)) {
+        continue;
+      }
+
+      emitNotification("HUMAN", humanTarget.username, reason);
     }
   });
 
@@ -378,6 +496,7 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
         createdAt: schema.notifications.created_at,
         readAt: schema.notifications.read_at,
         channelName: schema.channels.name,
+        channelKind: schema.channels.kind,
       })
       .from(schema.notifications)
       .leftJoin(schema.channels, eq(schema.channels.id, schema.notifications.channel_id))
