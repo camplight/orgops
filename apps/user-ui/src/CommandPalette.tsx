@@ -219,7 +219,7 @@ export function CommandPalette({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Jump to a channel or start a conversation…"
+            placeholder="Jump to or create new conversation…"
             role="combobox"
             aria-expanded="true"
             aria-controls="palette-results"

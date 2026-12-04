@@ -5,6 +5,7 @@ import {
   type CSSProperties,
   type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -1049,6 +1050,8 @@ export default function App() {
   const [composerResizing, setComposerResizing] = useState(false);
   const [composerDragOver, setComposerDragOver] = useState(false);
   const [notificationsRefreshSignal, setNotificationsRefreshSignal] = useState(0);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const [pendingJumpTarget, setPendingJumpTarget] = useState<NotificationItem | null>(null);
   const pendingJumpTargetRef = useRef<NotificationItem | null>(null);
   const fetchedJumpEventIdsRef = useRef<Set<string>>(new Set());
@@ -2431,6 +2434,7 @@ export default function App() {
           void loadMessages(liveChannelId);
         }
         void loadMessageNotifications();
+        setNotificationsRefreshSignal((n) => n + 1);
       };
       ws.onmessage = (raw) => {
         try {
@@ -2523,6 +2527,33 @@ export default function App() {
       selectChannel(item.channelId);
     }
   }
+
+  const resolveNotificationChannelLabel = useCallback(
+    (channelId: string, fallbackName?: string | null) => {
+      const found = channels.find((candidate) => candidate.id === channelId);
+      if (found) return channelLabel(found, username);
+      return fallbackName ? `# ${fallbackName}` : channelId;
+    },
+    [channels, username],
+  );
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(event.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setProfileMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [profileMenuOpen]);
 
   useEffect(() => {
     if (!pendingJumpTarget) return;
@@ -2626,6 +2657,7 @@ export default function App() {
       const liveChannelId = activeChannelIdRef.current;
       if (liveChannelId) void loadMessages(liveChannelId);
       void loadMessageNotifications();
+      setNotificationsRefreshSignal((n) => n + 1);
     }, 10000);
     return () => window.clearInterval(interval);
   }, [authenticated, mustChangePassword, wsConnected]);
@@ -4277,7 +4309,170 @@ export default function App() {
   }
 
   return (
-    <main
+    <div className="app-frame">
+      <header className="app-topbar">
+        <div className="app-topbar-left">
+          <button
+            type="button"
+            className="topbar-mobile-menu-btn"
+            aria-label="Open navigation menu"
+            onClick={() => setMobileSidebarOpen(true)}
+          >
+            <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true">
+              <path
+                d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+            </svg>
+            <span>Menu</span>
+          </button>
+          <div className="topbar-brand">
+            <div className="brand-mark topbar-brand-mark">OO</div>
+            <div className="topbar-brand-copy">
+              <strong>OrgOps</strong>
+              <span>User workspace</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="sidebar-collapse-button"
+            aria-label={layoutPrefs.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={`${layoutPrefs.sidebarCollapsed ? "Expand" : "Collapse"} sidebar (Cmd+B)`}
+            onClick={() => updateLayoutPrefs({ sidebarCollapsed: !layoutPrefs.sidebarCollapsed })}
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M6 3v10" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+          </button>
+        </div>
+
+        <div className="app-topbar-center">
+          <button
+            type="button"
+            className="topbar-palette-trigger"
+            aria-label="Jump to or create new conversation"
+            title="Jump to or create new conversation (Cmd+K)"
+            onClick={() => {
+              setMobileSidebarOpen(false);
+              setShowCommandPalette(true);
+            }}
+          >
+            <svg viewBox="0 0 18 18" width="15" height="15" aria-hidden="true">
+              <circle cx="7.5" cy="7.5" r="4.75" fill="none" stroke="currentColor" strokeWidth="1.5" />
+              <path d="m11.2 11.2 3.3 3.3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              <path d="M7.5 5.4v4.2M5.4 7.5h4.2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+            <span>Jump to or create new conversation</span>
+            <kbd>⌘K</kbd>
+          </button>
+        </div>
+
+        <div className="app-topbar-right">
+          <button
+            type="button"
+            className="topbar-icon-btn"
+            onClick={() => setShowMarketplaceModal(true)}
+            title="Discover & marketplace"
+            aria-label="Discover agents and skills"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="topbar-icon-btn"
+            onClick={() => setShowAgentInvitesModal(true)}
+            title="Invite an agent"
+            aria-label="Invite an external or wrapped agent"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+              <circle cx="9" cy="7" r="4" />
+              <line x1="19" y1="8" x2="19" y2="14" />
+              <line x1="22" y1="11" x2="16" y2="11" />
+            </svg>
+          </button>
+          <span className="topbar-divider" aria-hidden="true" />
+          <NotificationsBell
+            authenticated={authenticated}
+            activeChannelId={activeChannelId}
+            activeChannelLabel={activeChannel ? channelLabel(activeChannel, username) : null}
+            resolveChannelLabel={resolveNotificationChannelLabel}
+            refreshSignal={notificationsRefreshSignal}
+            onSelectNotification={handleSelectNotification}
+          />
+          <div className="topbar-profile-wrap" ref={profileMenuRef}>
+            <button
+              type="button"
+              className={`topbar-user-chip${profileMenuOpen ? " active" : ""}`}
+              aria-label={`Account menu${username ? ` (${username})` : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={profileMenuOpen}
+              title={`Account${username ? ` (${username})` : ""}`}
+              onClick={() => setProfileMenuOpen((open) => !open)}
+            >
+              <i className="topbar-user-avatar" aria-hidden="true">
+                {channelInitials(username || "?")}
+              </i>
+              <span>{username || "Account"}</span>
+              <svg
+                className="topbar-user-caret"
+                viewBox="0 0 12 12"
+                width="11"
+                height="11"
+                aria-hidden="true"
+              >
+                <path
+                  d="M3 4.5 6 7.5 9 4.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+
+            {profileMenuOpen ? (
+              <div className="topbar-profile-menu" role="menu" aria-label="Account">
+                <div className="topbar-profile-menu-head">
+                  <span>Signed in as</span>
+                  <strong>{username || "User"}</strong>
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="topbar-profile-signout"
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    void handleLogout();
+                  }}
+                >
+                  <svg viewBox="0 0 18 18" width="15" height="15" aria-hidden="true">
+                    <path
+                      d="M6.75 15.75H4.5a1.5 1.5 0 0 1-1.5-1.5v-10.5a1.5 1.5 0 0 1 1.5-1.5h2.25M12 12.75 15.75 9 12 5.25M15.75 9h-9"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>Sign out</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </header>
+
+      <main
       ref={appShellRef}
       className={[
         "app-shell",
@@ -4301,44 +4496,8 @@ export default function App() {
         >
           Close
         </button>
-        <div className="brand">
-          <div className="brand-mark">OO</div>
-          <div>
-            <strong>OrgOps</strong>
-            <span>User workspace</span>
-          </div>
-          <button
-            type="button"
-            className="sidebar-collapse-button"
-            aria-label={layoutPrefs.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            title={`${layoutPrefs.sidebarCollapsed ? "Expand" : "Collapse"} sidebar (Cmd+B)`}
-            onClick={() => updateLayoutPrefs({ sidebarCollapsed: !layoutPrefs.sidebarCollapsed })}
-          >
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
-              <path d="M6 3v10" stroke="currentColor" strokeWidth="1.5" />
-            </svg>
-          </button>
-        </div>
 
         <section className="sidebar-section">
-          <button
-            type="button"
-            className="palette-trigger"
-            aria-label="Jump to channel or start a conversation"
-            title="Jump to… (Cmd+K)"
-            onClick={() => {
-              setMobileSidebarOpen(false);
-              setShowCommandPalette(true);
-            }}
-          >
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
-              <path d="m10.5 10.5 3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-            <span>Jump to…</span>
-            <kbd>⌘K</kbd>
-          </button>
           <div className="channel-list">
             {groupedChannels.map((group) => {
               const isCollapsed = collapsedChannelGroups[group.id];
@@ -4455,58 +4614,6 @@ export default function App() {
             ) : null}
           </div>
         </section>
-
-        <section className="sidebar-section start-conversation">
-          <div className="sidebar-action-row">
-            <button
-              className="new-conversation-button"
-              onClick={() => setShowConversationDialog(true)}
-              title="New conversation"
-            >
-              <i className="sidebar-rail-icon" aria-hidden="true">+</i>
-              <span>New conversation</span>
-            </button>
-            <button
-              type="button"
-              className="sidebar-icon-action-btn"
-              onClick={() => setShowMarketplaceModal(true)}
-              title="Discover & marketplace"
-              aria-label="Discover agents and skills"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="10" />
-                <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className="sidebar-icon-action-btn"
-              onClick={() => setShowAgentInvitesModal(true)}
-              title="Invite an agent"
-              aria-label="Invite an external or wrapped agent"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                <circle cx="9" cy="7" r="4" />
-                <line x1="19" y1="8" x2="19" y2="14" />
-                <line x1="22" y1="11" x2="16" y2="11" />
-              </svg>
-            </button>
-          </div>
-        </section>
-
-        <section className="sidebar-section account-actions">
-          <button
-            className="logout-button"
-            onClick={() => void handleLogout()}
-            title={`Sign out${username ? ` (${username})` : ""}`}
-          >
-            <i className="sidebar-rail-icon" aria-hidden="true">
-              {channelInitials(username || "?")}
-            </i>
-            <span>Sign out {username ? `(${username})` : ""}</span>
-          </button>
-        </section>
         <div
           className="sidebar-resize-handle"
           role="separator"
@@ -4530,13 +4637,6 @@ export default function App() {
 
       <section className="workspace">
         <header className="workspace-header">
-          <button
-            type="button"
-            className="sidebar-mobile-toggle"
-            onClick={() => setMobileSidebarOpen(true)}
-          >
-            Menu
-          </button>
           <div>
             <span>Workspace</span>
             <div className="workspace-title-row">
@@ -4566,12 +4666,6 @@ export default function App() {
                     : `Stop all (${activeRunningAgents.length})`}
               </button>
             ) : null}
-            <NotificationsBell
-              authenticated={authenticated}
-              activeChannelId={activeChannelId}
-              refreshSignal={notificationsRefreshSignal}
-              onSelectNotification={handleSelectNotification}
-            />
             {activeChannel && activeChannelManageable ? (
               <button type="button" onClick={() => setShowChannelManageDialog(true)}>
                 Manage channel
@@ -5929,6 +6023,7 @@ export default function App() {
           void loadShell();
         }}
       />
-    </main>
+      </main>
+    </div>
   );
 }
