@@ -13,7 +13,7 @@ This document describes the current implementation in this repository.
 - DB: SQLite + Drizzle ORM
 - Realtime: WebSocket topic pub/sub via in-process event bus
 - UI: React apps for admin and lightweight user workflows
-- LLM wrapper: `@orgops/llm` (`generate()` abstraction)
+- LLM wrapper: `@orgops/llm` (`generate()` abstraction over AI SDK providers, Bedrock and OpenAI realtime; optional output streaming via `onStream` for AI SDK providers; keep-alive provider HTTP dispatcher and connection warm-up in `http.ts`)
 - Schemas/validation: Zod-based event shapes in `@orgops/schemas`
 
 ## Monorepo Layout
@@ -398,8 +398,11 @@ Server messages:
 { "type": "process_output", "topic": "process:...", "data": { "...": "..." } }
 { "type": "agent_status", "topic": "org:agentStatus", "data": { "...": "..." } }
 { "type": "dashboard_refresh", "topic": "org:dashboard", "data": { "...": "..." } }
+{ "type": "reply_draft", "topic": "channel:...", "data": { "draftId": "...", "agentName": "...", "channelId": "...", "triggerEventId": "...", "attempt": 1, "seq": 3, "text": "...", "state": "streaming" } }
 { "type": "error", "message": "..." }
 ```
+
+`reply_draft` messages are transient live snapshots of a CLASSIC agent reply while the model writes it (see Agent Runner Behavior). They are published only on `channel:<channelId>` and delivered only to users who can view that channel; they are never stored and never pass through `insertEvent()` (no event row, receipts, wake-ups or federation). `text` is the full visible reply so far (not a delta, at most 16,000 chars); clients keep the highest `seq` per `draftId`. `state: "discarded"` withdraws a draft (retry, `CONTINUE`, tool call, noop, error or Stop). When the drafted reply is posted, its `message.created` event has `id === draftId`. Clients also drop a draft when any `message.created` from that agent arrives in the channel, when `agent.turn.completed`/`agent.turn.failed` for its `triggerEventId` arrives, or after 30 s without updates.
 
 For non-runner websocket clients, `event` messages with future `deliverAt` are deferred and delivered when due (`deliverAt <= now`) to match non-runner `GET /api/events` visibility while preserving realtime pacing for scheduled events. Runner-authenticated websocket clients still receive future scheduled events immediately.
 
@@ -439,6 +442,29 @@ after connection and periodically thereafter. The API responds with
 Wakeups are advisory. The runner fetches pending receipts through the existing
 HTTP event listing before executing turns, and delayed wakeups are delivered when
 `deliverAt` is due.
+
+The runner also sends fire-and-forget live reply drafts on this socket (dropped,
+not queued, while it is disconnected):
+
+```json
+{
+  "type": "reply.draft",
+  "draftId": "...",
+  "agentName": "agent",
+  "channelId": "channel",
+  "triggerEventId": "...",
+  "attempt": 1,
+  "seq": 3,
+  "text": "Visible reply so far",
+  "state": "streaming"
+}
+```
+
+The API relays a draft as a `reply_draft` websocket message on `channel:<channelId>`
+only when the agent is assigned to the socket's runner, is an `AGENT` participant of
+the channel, and the runner token may post to the channel; scoped runner tokens are
+further limited to their `allowedAgentName` and `allowedRunnerId`. Decisions are
+cached for 5 s. Invalid or unauthorized drafts are dropped silently.
 
 ## HTTP API Surface
 
@@ -670,7 +696,7 @@ Presence events (bookkeeping only):
 - `apps/api/src/provider-prices.json` is the source-controlled provider price catalog. Each exact `provider:model` row includes standard per-million-token rates, an effective timestamp, an authoritative source URL, and optional context-threshold `pricingTiers`.
 - The API validates the catalog at startup, synchronizes the price table to it, then prices historical rows that were previously unpriced. To change a rate, update the catalog and use a new `effectiveAt`; existing priced usage keeps its stored snapshot and remains reproducible.
 - `GET /api/billing/prices` returns the seeded price snapshots. There is no runtime price-write or refresh endpoint, agent workflow, refresh channel, or billing refresh event contract.
-- `POST /api/billing/usage` is runner-authenticated and records provider token usage for native runner calls
+- `POST /api/billing/usage` is runner-authenticated and records provider token usage for native runner calls; optional `metadata` is stored with the row (streamed CLASSIC calls include `metadata.timing` with time to first chunk/text). For AI SDK providers (streamed or not) the reported usage is the SDK's `usage`, which covers only the final model step of a multi-step call; Bedrock and OpenAI realtime sum all steps
 - `GET /api/billing/usage?groupBy=provider|model|agent|channel&channelId=<id>&since=<ms>&until=<ms>` returns visible aggregate usage/cost totals; `channelId` narrows totals to one visible channel, and the admin UI exposes predefined periods and custom start/end filters
 - Every priced usage row stores the exact snapshot used, so historical totals do not change when later catalog releases add new snapshots.
 
@@ -943,8 +969,10 @@ Runner loop:
    - `RLM_REPL`: run recursive REPL loop in child process with explicit `done(result)`.
    - `WRAPPED`: skip orgops memory/prompt/skills/model calls and run the configured external runtime recipe.
 9. For native modes, build context from runner guidance + a total-budget-bounded combination of memory and channel history + skills + `soul_contents`. Every current batch is appended exactly once, independent of memory watermarks: an IDs-only `system.current.events` marker identifies the batch, followed by the events as native role/content messages so attachment and image handling is preserved. Future `deliverAt` events are excluded until due. Current-batch text is bounded against the model context; oversized events become compact records with an `events_payload_read` reference instead of displacing the whole prompt. After summaries, the runner preserves a count-bounded latest raw tail of meaningful due events (paging past bookkeeping/future rows as needed) and also includes every event not proven covered by contiguous full/recent summary coverage, so there is no unsummarized gap. Mid-turn late-event injection and pending-event polling hydrate truncated payloads before routing filters, then use the same native history message path (attachments/images + budget compaction) as the current batch. Successfully handled late-injected events are acknowledged with the turn that consumed them. The latest per-agent/channel context lifecycle marker is applied before history composition: compact seeds context with its private whole-channel summary and includes only later events, while clear includes only later events. Existing channel/cross-channel summaries are invalidated and rebuilt from that boundary. Human message attachments (except voice-note audio) are downloaded once into `<workspace>/.orgops-attachments/<fileId>/<name>` and exposed as `payload.attachments[].localPath`; image attachments are also inlined as image parts. When the agent's `modelCapabilities.imageInput` is `false`, or the provider rejects image input for a CLASSIC turn (for example `Invalid image or video input`), each image part is replaced by a short note that the model cannot read images and the attempt is retried once, so the agent can tell the person instead of the turn failing.
-10. For native modes, run model generation in step mode (single-step/attempt calls) and poll pending events for the same `(agent, channel)` between model steps; newly arrived events are merged into subsequent model context. Once a CLASSIC model emits a valid terminal event, the runner posts it before checking for additional late events. If meaningful late events are present, they extend the same turn as follow-up context rather than invalidating the already-posted response; this continuation is capped. A fallback `CONTINUE` outcome withholds its provisional message, preserves the available response transcript, and extends generation up to three times. Current-turn `SYNC` `process.*` lifecycle events from the agent's own `shell_run` are suppressed from mid-turn injection because the synchronous tool result already reached the model, while `ASYNC` process output/exit can still provide follow-up context. During CLASSIC turns, unscheduled `events_emit` calls for `message.created` post immediately by default to allow mid-turn collaboration. Callers can opt into retry-safe staging by passing `stageUntilTurnSettled=true`, which returns `delivery.status = staged_until_turn_settled`; validation/completion retries discard staged drafts and only an accepted terminal outcome flushes them.
-11. A participant's Stop reaches the runner as the `agent.turn.cancel_requested` event, through
+10. For native modes, one CLASSIC model attempt is a single `generate()` call that runs the tool loop for up to `classicMaxModelSteps` model steps (default 100). Bedrock and OpenAI realtime models poll pending events for the same `(agent, channel)` between those steps (`pullMessages`) and merge newly arrived events into the next step; AI SDK providers do not poll mid-call, so their late events are read once the attempt has posted its reply (or ended with `noop`/`RETRY_LATER`). Once a CLASSIC model emits a valid terminal event, the runner posts it before checking for additional late events. If meaningful late events are present, they extend the same turn as follow-up context rather than invalidating the already-posted response; this continuation is capped. A fallback `CONTINUE` outcome withholds its provisional message, preserves the available response transcript, and extends generation up to three times. Current-turn `SYNC` `process.*` lifecycle events from the agent's own `shell_run` are suppressed from mid-turn injection because the synchronous tool result already reached the model, while `ASYNC` process output/exit can still provide follow-up context. During CLASSIC turns, unscheduled `events_emit` calls for `message.created` post immediately by default to allow mid-turn collaboration. Callers can opt into retry-safe staging by passing `stageUntilTurnSettled=true`, which returns `delivery.status = staged_until_turn_settled`; validation/completion retries discard staged drafts and only an accepted terminal outcome flushes them.
+11. CLASSIC turns on AI SDK providers stream the model output (`generate()` with `onStream`, which uses `streamText` and returns the same result shape as `generateText`). The runner turns the final step's text into live reply drafts (`apps/agent-runner/src/reply-draft.ts`) sent over the runner socket: for JSON replies only `payload.text` (or a top-level `message`) of a `message.created` completion in the turn's channel, for plain-text replies the text without its `ORGOPS_TURN_STATUS` trailer (a trailing line that may become that trailer is held back). `payload.sensitive`, other event types, other channels, `CONTINUE` outcomes and text of steps that call tools are never shown. The first snapshot is sent immediately, later ones are coalesced to one per 120 ms. Retries, `CONTINUE`, `noop`, errors, Stop and turn end send `state: "discarded"` for a shown draft; the posted reply reuses the draft id as its event `id`. If an idempotency key matches an already stored event, the API returns that event instead and clients clear the draft on the agent's reply or turn end. RLM, WRAPPED, Bedrock and OpenAI realtime turns do not stream. Streamed calls also report `timing` (request start, first chunk, first text, total and per-step offsets in ms), which `POST /api/billing/usage` stores as `metadata.timing` on the usage row so models' time to first token can be compared.
+12. The runner installs an undici dispatcher for Node's fetch with a longer idle keep-alive (`ORGOPS_LLM_KEEPALIVE_MS`, default 30 s, capped at 600 s) so provider connections survive between turns, and warms the provider connection (credential-free `GET` of the provider base URL, 3 s timeout, errors ignored, debounced per origin) when a `message.created` wake-up arrives and again at turn start while the prompt is composed.
+13. A participant's Stop reaches the runner as the `agent.turn.cancel_requested` event, through
     the runner socket wakeup like any channel event; the runner does not poll for it. While a
     channel's turn is running, the runner fetches only `voice.*` and `agent.turn.cancel_requested`
     events there, and the turn's own late-event pulls also honor a Stop. A Stop ends the running
@@ -959,7 +987,7 @@ Runner loop:
     `agent.turn.completed` with `cancelled: true` and `noReply: true`, so their exits fall inside
     the turn and do not wake the agent. Events and tool results already posted stay. The batch
     and any late events the turn read are acknowledged, so none is retried or starts a new turn. RLM turns are not cancellable yet.
-12. After a successful handler batch, acknowledge every triggering receipt. On
+14. After a successful handler batch, acknowledge every triggering receipt. On
     handler failure, call `/api/events/:id/fail` for each event in the failed
     channel batch. Failure increments the receipt attempt count and requeues it
     with bounded exponential backoff. At `ORGOPS_EVENT_MAX_FAILURES`, that
@@ -1126,6 +1154,7 @@ Security note: wrapped `source`, `setup.command`, and `runtime.command` are host
 - `ORGOPS_SKILL_ROOTS` (optional comma-separated additional skill roots; repo `skills/` remains first)
 - `ORGOPS_LLM_STUB`
 - `ORGOPS_LLM_CALL_TIMEOUT_MS`
+- `ORGOPS_LLM_KEEPALIVE_MS` (runner idle keep-alive for provider HTTP connections; default `30000`, max `600000`)
 - `ORGOPS_HISTORY_MAX_EVENTS`, `ORGOPS_HISTORY_MAX_CHARS` (ceilings; the per-turn history char budget is half the model context window minus system, memory, and current-batch context, ~4 chars/token; it may reach zero rather than forcing an overrun)
 - `ORGOPS_MEMORY_RAW_TAIL_EVENTS` (latest raw channel events retained after memory summaries; default `20`)
 - `ORGOPS_CHANNEL_RECENT_MEMORY_INTERVAL_MS`
