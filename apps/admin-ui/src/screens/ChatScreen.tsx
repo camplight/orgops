@@ -17,6 +17,7 @@ import type { EventRow } from "../types";
 import { apiFetch, apiJson, getApiHeaders } from "../api";
 import { Button, Card, SelectAutocomplete, Textarea } from "../components/ui";
 import { formatTimestamp } from "../utils/formatTimestamp";
+import { replyDraftPlainText, type ReplyDraft } from "../utils/replyDrafts";
 
 type ChatScreenProps = {
   targetOptions: {
@@ -29,6 +30,8 @@ type ChatScreenProps = {
   activeChannelId: string | null;
   activeTargetId: string | null;
   events: EventRow[];
+  /** Live reply drafts for the active channel, oldest first. */
+  replyDrafts?: ReplyDraft[];
   messageText: string;
   onSelectTarget: (id: string) => void;
   onMessageTextChange: (value: string) => void;
@@ -46,6 +49,19 @@ type ChatScreenProps = {
 };
 
 const CHAT_WINDOW_SIZE = 250;
+
+// Plain text while it is written: markdown and interactive blocks render from the
+// stored message only.
+function ReplyDraftText({ text }: { text: string }) {
+  return (
+    <div
+      aria-live="polite"
+      className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words border-l border-sky-800/70 pl-3 text-sm text-slate-200"
+    >
+      {replyDraftPlainText(text)}
+    </div>
+  );
+}
 
 function eventOrderTimestamp(event: EventRow) {
   return event.deliverAt ?? event.createdAt ?? 0;
@@ -664,6 +680,7 @@ export function ChatScreen({
   activeChannelId,
   activeTargetId,
   events,
+  replyDrafts = [],
   messageText,
   onSelectTarget,
   onMessageTextChange,
@@ -754,6 +771,17 @@ export function ChatScreen({
       .sort((left, right) => right.at - left.at)
       .map(({ openTurns: _openTurns, ...indicator }) => indicator);
   }, [events]);
+  const draftsByAgent = useMemo(() => {
+    const byAgent = new Map<string, ReplyDraft>();
+    for (const draft of replyDrafts) byAgent.set(draft.agentName, draft);
+    return byAgent;
+  }, [replyDrafts]);
+  // Follows the drafts as they grow, like new messages.
+  const replyDraftsLength = replyDrafts.reduce((sum, draft) => sum + draft.text.length, 0);
+  const typingAgentNames = useMemo(
+    () => new Set(typingIndicators.map((indicator) => indicator.agentName)),
+    [typingIndicators]
+  );
   const contextUsageByAgent = useMemo(() => {
     const latestByAgent = new Map<string, AgentContextUsage>();
     const ordered = events
@@ -924,7 +952,13 @@ export function ChatScreen({
     if (!isPinnedToBottomRef.current) return;
     if (hasSelectionInside(messagesContainerRef.current)) return;
     messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
-  }, [activeTargetId, lastVisibleChatLineId, typingIndicators.length, visibleChatLines.length]);
+  }, [
+    activeTargetId,
+    lastVisibleChatLineId,
+    typingIndicators.length,
+    visibleChatLines.length,
+    replyDraftsLength
+  ]);
 
   const memoryFetchKey = useMemo(() => {
     if (!activeChannelId || activeAgentNames.length === 0) return "";
@@ -1155,27 +1189,43 @@ export function ChatScreen({
                   </div>
                 );
               })}
-              {typingIndicators.map((indicator) => (
-                <div
-                  key={`indicator-${indicator.agentName}`}
-                  className="rounded-lg border border-sky-800/70 bg-slate-900 px-3 py-2 text-sm text-slate-300 chat-print-hide"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="relative inline-flex h-2.5 w-2.5 shrink-0">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400/50" />
-                      <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-sky-400" />
-                    </span>
-                    <span className="font-medium text-slate-100">{indicator.agentName}</span>
-                    <span>is {toSentenceCase(indicator.status)}...</span>
-                    <span className="truncate rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                      {humanizeEventType(indicator.eventType)}
-                    </span>
+              {typingIndicators.map((indicator) => {
+                const draft = draftsByAgent.get(indicator.agentName);
+                return (
+                  <div
+                    key={`indicator-${indicator.agentName}`}
+                    className="rounded-lg border border-sky-800/70 bg-slate-900 px-3 py-2 text-sm text-slate-300 chat-print-hide"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="relative inline-flex h-2.5 w-2.5 shrink-0">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400/50" />
+                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-sky-400" />
+                      </span>
+                      <span className="font-medium text-slate-100">{indicator.agentName}</span>
+                      <span>is {toSentenceCase(indicator.status)}...</span>
+                      <span className="truncate rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        {humanizeEventType(indicator.eventType)}
+                      </span>
+                    </div>
+                    {indicator.detail && !draft ? (
+                      <div className="mt-1 truncate pl-4 text-xs text-slate-400">{indicator.detail}</div>
+                    ) : null}
+                    {draft ? <ReplyDraftText text={draft.text} /> : null}
                   </div>
-                  {indicator.detail ? (
-                    <div className="mt-1 truncate pl-4 text-xs text-slate-400">{indicator.detail}</div>
-                  ) : null}
-                </div>
-              ))}
+                );
+              })}
+              {replyDrafts
+                .filter((draft) => !typingAgentNames.has(draft.agentName))
+                .map((draft) => (
+                  <div
+                    key={`draft-${draft.draftId}`}
+                    className="rounded-lg border border-sky-800/70 bg-slate-900 px-3 py-2 text-sm text-slate-300 chat-print-hide"
+                  >
+                    <span className="font-medium text-slate-100">{draft.agentName}</span>
+                    <span> is writing...</span>
+                    <ReplyDraftText text={draft.text} />
+                  </div>
+                ))}
               {visibleChatLines.length === 0 && (
                 <div className="rounded-lg border border-dashed border-slate-700 bg-slate-900/40 px-4 py-8 text-center text-slate-500">
                   No messages yet. Send the first message to start the conversation.

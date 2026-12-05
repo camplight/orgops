@@ -13,6 +13,8 @@ type UseWebSocketOptions = {
   onEvent: (event: EventRow) => void;
   onProcessOutput: (processId: string, data: ProcessOutputMessage["data"]) => void;
   onDashboardChanged: () => void;
+  /** Transient live reply text (`reply_draft`) on the active channel topic. */
+  onReplyDraft?: (data: unknown) => void;
   activeChannelId: string | null;
   activeProcessId: string | null;
 };
@@ -23,6 +25,7 @@ export function useWebSocket({
   onEvent,
   onProcessOutput,
   onDashboardChanged,
+  onReplyDraft,
   activeChannelId,
   activeProcessId
 }: UseWebSocketOptions) {
@@ -37,6 +40,7 @@ export function useWebSocket({
   const onEventRef = useRef(onEvent);
   const onProcessOutputRef = useRef(onProcessOutput);
   const onDashboardChangedRef = useRef(onDashboardChanged);
+  const onReplyDraftRef = useRef(onReplyDraft);
 
   useEffect(() => {
     onAgentStatusRef.current = onAgentStatus;
@@ -53,6 +57,10 @@ export function useWebSocket({
   useEffect(() => {
     onDashboardChangedRef.current = onDashboardChanged;
   }, [onDashboardChanged]);
+
+  useEffect(() => {
+    onReplyDraftRef.current = onReplyDraft;
+  }, [onReplyDraft]);
 
   const subscribeTopic = (topic: string) => {
     const ws = wsRef.current;
@@ -119,6 +127,9 @@ export function useWebSocket({
           }
           if (msg.type === "dashboard_refresh") {
             onDashboardChangedRef.current();
+          }
+          if (msg.type === "reply_draft") {
+            onReplyDraftRef.current?.(msg.data);
           }
         } catch {
           // ignore parse errors
