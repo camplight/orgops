@@ -22,7 +22,9 @@ import {
   createDrizzleDb,
   openDb,
   migrate,
+  optimizeDb,
   schema,
+  startDbOptimizer,
   type OrgOpsDb,
   type OrgOpsDrizzleDb,
 } from "@orgops/db";
@@ -139,6 +141,8 @@ export function createApp(config: AppConfig = {}) {
   })();
   const db = config.db ?? openDb(dbPath);
   migrate(db);
+  // Before serving: give the query planner statistics (see optimizeDb).
+  optimizeDb(db, "open");
   const orm = createDrizzleDb(db);
 
   const bus = new EventBus<WsServerMessage>();
@@ -1111,10 +1115,11 @@ export function createApp(config: AppConfig = {}) {
   });
 
   const retentionConfig = readEventRetentionConfig();
-  const eventRetention =
-    process.env.NODE_ENV !== "test" && !process.env.VITEST
-      ? startEventRetention(db, retentionConfig, { dataDir: DATA_DIR })
-      : null;
+  const runsBackgroundJobs = process.env.NODE_ENV !== "test" && !process.env.VITEST;
+  const eventRetention = runsBackgroundJobs
+    ? startEventRetention(db, retentionConfig, { dataDir: DATA_DIR })
+    : null;
+  const dbOptimizer = runsBackgroundJobs ? startDbOptimizer(db) : null;
 
   app.post("/api/admin/retention/run", requireAuth, async (c) => {
     const user = (c as any).get("user") as RequestUser | undefined;
@@ -1183,7 +1188,7 @@ export function createApp(config: AppConfig = {}) {
     });
   });
 
-  return { app, db, bus, injectWebSocket, voiceTranscriber, recurringScheduler, eventRetention, activeChannelPresence };
+  return { app, db, bus, injectWebSocket, voiceTranscriber, recurringScheduler, eventRetention, dbOptimizer, activeChannelPresence };
 }
 
 const SYSTEM_AGENT_NAME = "system";
