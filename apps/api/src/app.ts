@@ -1115,12 +1115,11 @@ export function createApp(config: AppConfig = {}) {
   });
 
   const retentionConfig = readEventRetentionConfig();
-  const eventRetention =
-    process.env.NODE_ENV !== "test" && !process.env.VITEST
-      ? startEventRetention(db, retentionConfig, { dataDir: DATA_DIR })
-      : null;
-  const dbOptimizer =
-    process.env.NODE_ENV !== "test" && !process.env.VITEST ? startDbOptimizer(db) : null;
+  const runsBackgroundJobs = process.env.NODE_ENV !== "test" && !process.env.VITEST;
+  const eventRetention = runsBackgroundJobs
+    ? startEventRetention(db, retentionConfig, { dataDir: DATA_DIR })
+    : null;
+  const dbOptimizer = runsBackgroundJobs ? startDbOptimizer(db) : null;
 
   app.post("/api/admin/retention/run", requireAuth, async (c) => {
     const user = (c as any).get("user") as RequestUser | undefined;

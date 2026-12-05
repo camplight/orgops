@@ -97,11 +97,32 @@ describe("query planner statistics", () => {
   it("analyses never-analysed tables, including new indexes, when a connection opens", () => {
     const db = seededDb();
     optimizeDb(db, "open");
-    expect(eventStats(db)).toEqual(expect.arrayContaining(["idx_events_channel", "idx_events_channel_source"]));
+    expect(eventStats(db)).toEqual(expect.arrayContaining(["idx_events_channel", "idx_events_channel_source_type"]));
 
     db.exec("CREATE INDEX idx_events_probe ON events (source, created_at)");
     optimizeDb(db, "open");
     expect(eventStats(db)).toContain("idx_events_probe");
+    db.close();
+  });
+
+  it("re-analyses a table that grew with exact statistics, not a sample", () => {
+    const db = seededDb();
+    optimizeDb(db, "open");
+    const insert = db.prepare(
+      "INSERT INTO events (id, type, payload_json, source, channel_id, status, created_at) VALUES (?, 'message.created', '{}', 'agent:a', 'c', 'DELIVERED', ?)",
+    );
+    db.transaction(() => {
+      for (let index = 0; index < 4000; index += 1) insert.run(`grown-${index}`, index);
+    })();
+    // optimize only revisits tables this connection has used.
+    db.prepare("SELECT count(*) FROM events WHERE channel_id = 'c'").get();
+    optimizeDb(db);
+    const stat = (db
+      .prepare("SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_events_channel'")
+      .get() as { stat: string }).stat;
+    // 4200 rows, all in one channel: exact statistics say 4200 per channel_id.
+    // Plain PRAGMA optimize would sample 400 rows and write a smaller estimate.
+    expect(stat.split(" ").slice(0, 2)).toEqual(["4200", "4200"]);
     db.close();
   });
 
@@ -113,7 +134,7 @@ describe("query planner statistics", () => {
       const warn = vi.fn();
       startDbOptimizer(db, { intervalMs: 1000, warn });
       vi.advanceTimersByTime(1000);
-      expect(pragma).toHaveBeenCalledWith("optimize");
+      expect(pragma).toHaveBeenCalledWith("optimize=0x0002");
       db.close();
       vi.advanceTimersByTime(5000);
       expect(pragma).toHaveBeenCalledTimes(1);

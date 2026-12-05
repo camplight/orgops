@@ -40,18 +40,20 @@ export function configureDb(db: OrgOpsDb) {
 
 /**
  * Keeps SQLite's query-planner statistics (sqlite_stat1) current, following
- * https://sqlite.org/lang_analyze.html#recommended_usage_patterns: run
- * `PRAGMA optimize=0x10002` when a long-lived connection opens, so every table
- * that was never analysed (or changed a lot) is analysed, then plain
- * `PRAGMA optimize` every few hours. Both are no-ops while statistics are
- * current, and a schema change makes every connection reload them.
+ * https://sqlite.org/lang_analyze.html#recommended_usage_patterns: optimize
+ * every table that needs it when a long-lived connection opens (0x10000 checks
+ * all tables), then the tables this connection used every few hours. Both are
+ * no-ops while statistics are current, and a schema change makes every
+ * connection reload them.
  *
- * analysis_limit stays 0 (exact statistics). A sampled ANALYZE of a production
- * database still had the planner walking a 43k-event channel for each runner
- * poll; exact statistics cost a few seconds once per large change.
+ * The masks name only 0x0002 (run ANALYZE where it would help). Plain
+ * `PRAGMA optimize` also sets 0x0010, which samples with a temporary
+ * analysis_limit of 400 rows per index; sampled statistics still left the
+ * planner walking whole busy channels. Exact statistics cost a few seconds
+ * once per large change.
  */
 export function optimizeDb(db: OrgOpsDb, when: "open" | "periodic" = "periodic") {
-  db.pragma(when === "open" ? "optimize=0x10002" : "optimize");
+  db.pragma(when === "open" ? "optimize=0x10002" : "optimize=0x0002");
 }
 
 export const DB_OPTIMIZE_INTERVAL_MS = 6 * 60 * 60 * 1000;
