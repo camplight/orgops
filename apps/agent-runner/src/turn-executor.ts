@@ -48,6 +48,11 @@ import {
   toHistoryMessage,
 } from "./prompt-composer";
 import { recordLlmUsage } from "./billing";
+import {
+  createReplyDraftStreamer,
+  type ReplyDraftMessage,
+  type ReplyDraftStreamer,
+} from "./reply-draft";
 import { getLatestContextBoundary } from "./context-boundary";
 import { resolveTurnModel } from "./model-router";
 import { TURN_CANCEL_EVENT_TYPE, type ActiveTurnCancel, type TurnCancellations } from "./turn-cancel";
@@ -142,6 +147,10 @@ type CreateTurnExecutorInput = {
     apiBaseUrl?: string;
     runnerToken?: string;
   };
+  /** Transport for live reply drafts of CLASSIC turns; drafts are off when absent. */
+  replyDrafts?: { send: (message: ReplyDraftMessage) => void };
+  /** Opens the provider connection while the turn composes its prompt. */
+  warmProvider?: (modelId: string, env: Record<string, string>) => void;
   api: Pick<
     RunnerApi,
     | "apiFetch"
@@ -596,6 +605,8 @@ export async function reconcileLateInjectedMessages(input: {
   return true;
 }
 
+type TurnScope = { replyDraft?: ReplyDraftStreamer };
+
 export function createTurnExecutor(input: CreateTurnExecutorInput) {
   // `cancel` is set for CLASSIC and WRAPPED turns a participant may stop; see executeTurn below.
   // The caller may pass the set that collects handled events, so a stopped turn still reports the ones it read.
@@ -604,6 +615,21 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     events: Event[],
     cancel?: ActiveTurnCancel,
     handledEventIds: Set<string> = new Set(),
+  ): Promise<{ handledEventIds: string[] }> => {
+    const scope: TurnScope = {};
+    try {
+      return await runTurnBody(agent, events, cancel, handledEventIds, scope);
+    } finally {
+      // However the turn ends (reply, fallback, error, Stop), no draft stays on screen.
+      scope.replyDraft?.discard("turn-ended");
+    }
+  };
+  const runTurnBody = async (
+    agent: Agent,
+    events: Event[],
+    cancel: ActiveTurnCancel | undefined,
+    handledEventIds: Set<string>,
+    scope: TurnScope,
   ): Promise<{ handledEventIds: string[] }> => {
     const abortSignal = cancel?.signal;
     for (const event of events) handledEventIds.add(event.id);
@@ -686,6 +712,12 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           : {}),
         fallbackUsed: routingDecision.fallbackUsed,
       });
+    }
+    // Open the provider connection while the prompt is composed.
+    try {
+      input.warmProvider?.(agent.modelId, injectionEnv);
+    } catch {
+      // Warm-up is best effort.
     }
     const channelRecord = await input.api.getChannelRecord(channelId);
     const soul = typeof agent.soulContents === "string" ? agent.soulContents : "";
@@ -1265,8 +1297,26 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       });
       return true;
     };
+    const replyDraft = input.replyDrafts
+      ? createReplyDraftStreamer({
+          send: input.replyDrafts.send,
+          agentName: agent.name,
+          channelId,
+          triggerEventId: triggerEvent.id,
+          replyContract: plainTextReplies ? "plain-text" : "json",
+        })
+      : undefined;
+    scope.replyDraft = replyDraft;
+    // Posts the turn's final reply; a reply the draft showed keeps the draft's id so
+    // clients swap the draft for the stored message.
+    const emitFinalReply = async (draft: ModelEventDraft) => {
+      abortSignal?.throwIfAborted();
+      const draftId = replyDraft?.commit(draft);
+      await input.api.emitEvent(draftId ? { ...draft, id: draftId } : draft);
+    };
     for (let attempt = 1; attempt <= maxModelAttempts; attempt += 1) {
       abortSignal?.throwIfAborted();
+      replyDraft?.beginAttempt(attempt);
       pendingMessages = [];
       postedMessageToChannel = false;
       lastResponseText = "";
@@ -1285,6 +1335,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
               agent.openaiCompatibleReasoningEffort ?? undefined,
             env: injectionEnv,
             ...(abortSignal ? { abortSignal } : {}),
+            ...(replyDraft ? { onStream: replyDraft.onStream } : {}),
             pullMessages: async () => {
               // A Stop aborts the model call through abortSignal; nothing more to inject.
               if (!(await honorLateStops())) return [];
@@ -1343,6 +1394,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           purpose: "turn",
           triggerEventId: triggerEvent.id,
           usage: result.usage,
+          timing: result.timing,
           metadata: {
             attempt,
             finishReason: result.finishReason ?? "unknown",
@@ -1375,6 +1427,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         (call) => (call as { toolName?: unknown }).toolName === NOOP_TOOL_NAME,
       );
       if (explicitNoop) {
+        replyDraft?.discard("noop");
         const postedEvents = await flushMessages();
         if (await continueForLateEvents(postedEvents, attempt)) continue;
         await emitTurnEvent("agent.turn.completed", { noReply: postedEvents.length === 0 });
@@ -1388,6 +1441,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         : null;
 
       if (completion?.status === "CONTINUE") {
+        replyDraft?.discard("continue");
         completionContinuations += 1;
         if (completionContinuations > MAX_TURN_COMPLETION_CONTINUATIONS) {
           completionProtocolFailed = true;
@@ -1491,6 +1545,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             !channelId ||
             currentScheduledCompletionAttempt >= MAX_SCHEDULED_COMPLETION_ATTEMPTS
           ) {
+            replyDraft?.discard("retry-exhausted");
             const exhausted: ModelEventDraft = {
               type: "message.created",
               source: `agent:${agent.name}`,
@@ -1511,7 +1566,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           );
           const postedEvents = await flushMessages();
           if (eventDraft) {
-            await emitUnlessStopped(eventDraft);
+            await emitFinalReply(eventDraft);
             postedEvents.push(eventDraft);
             completionEventSequence += 1;
           }
@@ -1542,7 +1597,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
 
         const postedEvents = await flushMessages();
         if (eventDraft) {
-          await emitUnlessStopped(eventDraft);
+          await emitFinalReply(eventDraft);
           postedEvents.push(eventDraft);
           completionEventSequence += 1;
         }

@@ -61,4 +61,32 @@ describe("runner socket client", () => {
       .toEqual(["event-1"]);
     client.stop();
   });
+
+  it("sends messages while connected and drops them while closed", async () => {
+    server = new WebSocketServer({ port: 0 });
+    await once(server, "listening");
+    const port = (server.address() as AddressInfo).port;
+    const messages: unknown[] = [];
+    server.on("connection", (socket) => {
+      socket.on("message", (data) => messages.push(JSON.parse(data.toString())));
+    });
+
+    const client = createRunnerSocketClient({
+      apiUrl: `http://127.0.0.1:${port}`,
+      runnerToken: "secret-token",
+      getRunnerId: () => "runner-1",
+      reconnectBaseDelayMs: 10,
+      pingIntervalMs: 60_000,
+      onWakeup: () => {},
+    });
+    expect(client.send({ type: "reply.draft", seq: 0 })).toBe(false);
+    client.start();
+    await expect.poll(() => client.isConnected()).toBe(true);
+    expect(client.send({ type: "reply.draft", seq: 1 })).toBe(true);
+    await expect
+      .poll(() => messages.filter((message) => (message as { type?: string }).type === "reply.draft"))
+      .toEqual([{ type: "reply.draft", seq: 1 }]);
+    client.stop();
+    expect(client.send({ type: "reply.draft", seq: 2 })).toBe(false);
+  });
 });

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { generate, type LlmTool } from "@orgops/llm";
 import { createTurnExecutor } from "./turn-executor";
 import { TURN_CANCEL_EVENT_TYPE, createTurnCancellations, type ActiveTurnCancel } from "./turn-cancel";
+import type { ReplyDraftMessage } from "./reply-draft";
 import type { Agent, Event } from "./types";
 
 vi.mock("@orgops/llm", async (importOriginal) => ({
@@ -37,14 +38,18 @@ function setup(
     agentOverrides?: Partial<Agent>;
     trigger?: Partial<Event>;
     events?: Event[];
+    replyDrafts?: boolean;
+    warmProvider?: (modelId: string, env: Record<string, string>) => void;
   } = {},
 ) {
   const emitted: Array<{
+    id?: string;
     type?: string;
     payload?: Record<string, unknown>;
     idempotencyKey?: string;
     deliverAt?: number;
   }> = [];
+  const drafts: ReplyDraftMessage[] = [];
   let pendingEventBatchIndex = 0;
   const turnCancellations = createTurnCancellations();
   // Tests reach the running turn's cancel handle through `active`.
@@ -79,6 +84,8 @@ function setup(
     skillRoots: [],
     llmCallTimeoutMs: 10_000,
     turnCancellations,
+    ...(options.replyDrafts ? { replyDrafts: { send: (message: ReplyDraftMessage) => drafts.push(message) } } : {}),
+    ...(options.warmProvider ? { warmProvider: options.warmProvider } : {}),
     api: {
       apiFetch,
       emitEvent: async (event) => {
@@ -96,6 +103,7 @@ function setup(
   });
   return {
     emitted,
+    drafts,
     apiFetch,
     turnCancellations,
     handles,
@@ -1093,5 +1101,159 @@ describe("CLASSIC tool loop that runs out of steps", () => {
     expect(generate).toHaveBeenCalledTimes(2);
     const replies = ctx.emitted.filter((event) => event.type === "message.created");
     expect(replies.map((event) => event.payload?.text)).toEqual(["| Core member |\n| Ana |\n| Bo |"]);
+  });
+});
+
+// Streams `text` as the model's single step, then lets async draft parsing settle.
+async function streamReply(
+  options: { onStream?: (part: any) => void } | undefined,
+  text: string,
+  input: { finish?: boolean } = {},
+) {
+  options?.onStream?.({ type: "step-start", step: 0 });
+  for (const chunk of text.match(/.{1,12}/gs) ?? []) {
+    options?.onStream?.({ type: "text-delta", step: 0, delta: chunk });
+  }
+  if (input.finish !== false) options?.onStream?.({ type: "step-finish", step: 0, finishReason: "stop" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+const finalReply = (text: string) =>
+  `{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"${text}"}}`;
+
+describe("CLASSIC live reply drafts", () => {
+  it("streams the reply text and gives the final message the draft id", async () => {
+    const ctx = setup({ replyDrafts: true });
+    vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
+      await streamReply(options, finalReply("The answer is 42."));
+      return { text: finalReply("The answer is 42."), toolCalls: [], toolResults: [], finishReason: "stop" };
+    });
+    await ctx.run();
+    expect(ctx.drafts.length).toBeGreaterThan(0);
+    expect(ctx.drafts.every((draft) => draft.state === "streaming")).toBe(true);
+    expect(ctx.drafts.at(-1)).toMatchObject({
+      type: "reply.draft",
+      agentName: "tester",
+      channelId: "chat",
+      triggerEventId: "trigger",
+      attempt: 1,
+      text: "The answer is 42.",
+    });
+    const reply = ctx.emitted.find((event) => event.type === "message.created");
+    expect(reply?.id).toBe(ctx.drafts.at(-1)?.draftId);
+    expect(reply?.payload).toEqual({ text: "The answer is 42." });
+  });
+
+  it("does not stream when no draft transport is configured", async () => {
+    const ctx = setup();
+    vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
+      expect(options?.onStream).toBeUndefined();
+      return { text: finalReply("plain"), toolCalls: [], toolResults: [], finishReason: "stop" };
+    });
+    await ctx.run();
+    expect(ctx.emitted.find((event) => event.type === "message.created")?.id).toBeUndefined();
+  });
+
+  it("withdraws a CONTINUE draft and posts the next attempt under a new draft id", async () => {
+    const ctx = setup({ replyDrafts: true });
+    const continueText =
+      '{"type":"message.created","payload":{"text":"Still working on it"},"turnStatus":"CONTINUE"}';
+    vi.mocked(generate)
+      .mockImplementationOnce(async (_model, _messages, options) => {
+        // The status comes last, so the progress text is shown before CONTINUE is known.
+        const statusAt = continueText.indexOf(',"turnStatus"');
+        await streamReply(options, continueText.slice(0, statusAt), { finish: false });
+        options?.onStream?.({ type: "text-delta", step: 0, delta: continueText.slice(statusAt) });
+        options?.onStream?.({ type: "step-finish", step: 0, finishReason: "stop" });
+        return { text: continueText, toolCalls: [], toolResults: [], finishReason: "stop" };
+      })
+      .mockImplementationOnce(async (_model, _messages, options) => {
+        await streamReply(options, finalReply("Done."));
+        return { text: finalReply("Done."), toolCalls: [], toolResults: [], finishReason: "stop" };
+      });
+    await ctx.run();
+    const first = ctx.drafts[0]!;
+    expect(first.text).toContain("Still working");
+    expect(ctx.drafts).toContainEqual(expect.objectContaining({ draftId: first.draftId, state: "discarded" }));
+    const replies = ctx.emitted.filter((event) => event.type === "message.created");
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.id).toBe(ctx.drafts.at(-1)?.draftId);
+    expect(replies[0]?.id).not.toBe(first.draftId);
+    expect(ctx.drafts.at(-1)).toMatchObject({ attempt: 2, text: "Done.", state: "streaming" });
+  });
+
+  it("withdraws the draft when the attempt is retried after an error", async () => {
+    const ctx = setup({ replyDrafts: true });
+    vi.mocked(generate)
+      .mockImplementationOnce(async (_model, _messages, options) => {
+        await streamReply(options, finalReply("Half an ans"), { finish: false });
+        throw new Error("AI_InvalidToolArgumentsError: Invalid arguments for tool events_search");
+      })
+      .mockImplementationOnce(async () => ({
+        text: finalReply("Fixed."),
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      }));
+    await ctx.run();
+    expect(ctx.drafts.map((draft) => draft.state)).toEqual(["streaming", "discarded"]);
+    // The retried attempt streamed nothing, so the reply keeps a server-assigned id.
+    expect(ctx.emitted.find((event) => event.type === "message.created")?.id).toBeUndefined();
+  });
+
+  it("withdraws the draft when the turn is stopped", async () => {
+    const ctx = setup({ replyDrafts: true });
+    vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
+      await streamReply(options, finalReply("Partial ans"), { finish: false });
+      ctx.turnCancellations.request(stopEvent());
+      throw options?.abortSignal?.reason;
+    });
+    await ctx.run();
+    expect(ctx.drafts.at(-1)).toMatchObject({ state: "discarded" });
+    expect(ctx.emitted.some((event) => event.type === "message.created")).toBe(false);
+  });
+
+  it("withdraws the draft when the model ends the turn with noop", async () => {
+    const ctx = setup({ replyDrafts: true });
+    const noop = '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}';
+    vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
+      await streamReply(options, noop);
+      return { text: noop, toolCalls: [], toolResults: [], finishReason: "stop" };
+    });
+    await ctx.run();
+    // A noop completion is never shown as a draft.
+    expect(ctx.drafts).toEqual([]);
+  });
+});
+
+describe("CLASSIC provider warm-up and latency", () => {
+  it("warms the provider before the model call and records time to first token", async () => {
+    const order: string[] = [];
+    const usageBodies: Array<Record<string, unknown>> = [];
+    const ctx = setup({
+      warmProvider: (modelId, env) => {
+        order.push(`warm:${modelId}:${JSON.stringify(env)}`);
+      },
+      fetch: (path, init) => {
+        if (path !== "/api/billing/usage") return undefined;
+        usageBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true });
+      },
+    });
+    const timing = { requestStartedAt: 1, firstChunkMs: 300, firstTextMs: 450, totalMs: 900, steps: [] };
+    vi.mocked(generate).mockImplementation(async () => {
+      order.push("generate");
+      return {
+        text: finalReply("hi"),
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+        usage: { inputTokens: 10, outputTokens: 2 },
+        timing,
+      };
+    });
+    await ctx.run();
+    expect(order).toEqual(["warm:openai:gpt-4o-mini:{}", "generate"]);
+    expect(usageBodies[0]?.metadata).toEqual({ attempt: 1, finishReason: "stop", timing });
   });
 });
