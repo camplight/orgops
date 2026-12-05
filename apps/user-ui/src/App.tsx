@@ -22,6 +22,14 @@ import { NotificationsBell, type NotificationItem } from "./NotificationsBell";
 import { AgentInvitesModal } from "./AgentInvitesModal";
 import { MarketplaceModal } from "./MarketplaceModal";
 import { hasJsonRenderBlock, splitJsonRenderMarkdown } from "./jsonRenderMarkdown";
+import {
+  applyReplyDraft,
+  clearReplyDraftsForEvent,
+  pruneStaleReplyDrafts,
+  replyDraftDisplayText,
+  visibleReplyDrafts,
+  type ReplyDrafts
+} from "./replyDrafts";
 import { hasSecretInputBlock, splitSecretInputMarkdown } from "./secretInputMarkdown";
 import { hasInlineSensitiveData, splitInlineSensitiveText } from "./inlineSensitiveMarkdown";
 import {
@@ -1183,6 +1191,8 @@ export default function App() {
   const [archiveDraft, setArchiveDraft] = useState(false);
   const [expandedTraceEventId, setExpandedTraceEventId] = useState<string | null>(null);
   const [expandedTraceGroupIds, setExpandedTraceGroupIds] = useState<Record<string, boolean>>({});
+  // Live reply text streamed by agents; replaced by the stored message when it arrives.
+  const [replyDrafts, setReplyDrafts] = useState<ReplyDrafts>({});
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -1404,6 +1414,20 @@ export default function App() {
   }, [events]);
 
   const agentIsThinking = activeRunningAgents.length > 0;
+  const activeReplyDrafts = useMemo(
+    () => visibleReplyDrafts(replyDrafts, activeChannelId),
+    [replyDrafts, activeChannelId]
+  );
+  const hasReplyDrafts = Object.keys(replyDrafts).length > 0;
+
+  useEffect(() => {
+    if (!hasReplyDrafts) return;
+    // Drafts whose turn never reported back (lost socket, crashed runner) fade out.
+    const timer = window.setInterval(() => {
+      setReplyDrafts((current) => pruneStaleReplyDrafts(current, Date.now()));
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasReplyDrafts]);
 
   async function handleStopChannelTurns() {
     if (!activeChannelId || stoppingChannelTurns) return;
@@ -2042,6 +2066,7 @@ export default function App() {
     if (!event.id || !rememberWsEvent(event.id)) return;
     const eventChannelId = event.channelId;
     if (!eventChannelId) return;
+    setReplyDrafts((current) => clearReplyDraftsForEvent(current, event));
 
     if (event.type === "message.created") {
       const voiceMeta = messageVoiceMeta(event.payload);
@@ -2440,9 +2465,16 @@ export default function App() {
         try {
           const parsed = JSON.parse(String(raw.data)) as
             | WsServerEventMessage
-            | { type: "notification.created"; data?: unknown };
+            | { type: "notification.created"; data?: unknown }
+            | { type: "reply_draft"; data?: unknown };
           if (parsed.type === "event" && parsed.data) {
             handleIncomingRealtimeEvent(parsed.data);
+          } else if (parsed.type === "reply_draft") {
+            const draftChannelId = (parsed.data as { channelId?: unknown } | undefined)?.channelId;
+            const followDraft =
+              draftChannelId === activeChannelIdRef.current && isMessagesPanelNearBottom();
+            setReplyDrafts((current) => applyReplyDraft(current, parsed.data, Date.now()));
+            if (followDraft) window.requestAnimationFrame(() => scrollMessagesToBottom("auto"));
           } else if (parsed.type === "notification.created") {
             setNotificationsRefreshSignal((n) => n + 1);
           }
@@ -5077,6 +5109,29 @@ export default function App() {
                 );
               })
             )}
+            {activeReplyDrafts.map((draft) => (
+              <article
+                aria-live="polite"
+                className="message message-agent message-draft"
+                data-draft-id={draft.draftId}
+                key={`draft-${draft.draftId}`}
+              >
+                <div className="message-meta">
+                  <strong>{draft.agentName}</strong>
+                  <span>Writing…</span>
+                </div>
+                <div className="message-markdown">
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm]}
+                    components={{
+                      a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" />
+                    }}
+                  >
+                    {replyDraftDisplayText(draft.text)}
+                  </ReactMarkdown>
+                </div>
+              </article>
+            ))}
           </section>
 
           {hasNewMessagesBelow ? (
@@ -5469,7 +5524,11 @@ export default function App() {
 
         <section>
           <h2>Channel bill</h2>
-          {agentIsThinking ? <p className="thinking-indicator">Agent is thinking...</p> : null}
+          {agentIsThinking ? (
+            <p className="thinking-indicator">
+              {activeReplyDrafts.length > 0 ? "Agent is replying..." : "Agent is thinking..."}
+            </p>
+          ) : null}
           <div className="billing-summary">
             <strong>{formatUsdMicros(channelBilling?.totals.costUsdMicros ?? 0)}</strong>
             <span>
