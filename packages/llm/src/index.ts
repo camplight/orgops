@@ -17,6 +17,7 @@ export {
   DEFAULT_LLM_KEEPALIVE_MS,
   createProviderDispatcher,
   createProviderWarmer,
+  installProviderDispatcher,
   resolveLlmKeepAliveMs,
   resolveProviderBaseUrl,
   warmProviderConnection,

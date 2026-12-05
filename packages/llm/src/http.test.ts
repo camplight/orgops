@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProviderDispatcher,
   createProviderWarmer,
+  installProviderDispatcher,
   resolveLlmKeepAliveMs,
   resolveProviderBaseUrl,
 } from "./http";
@@ -50,8 +51,8 @@ describe("provider dispatcher", () => {
   });
 
   it("makes Node's built-in fetch reuse an idle provider socket", async () => {
-    const dispatcher = createProviderDispatcher({ keepAliveTimeoutMs: 5_000 });
-    setGlobalDispatcher(dispatcher);
+    const dispatcher = installProviderDispatcher({ ORGOPS_LLM_KEEPALIVE_MS: "5000" });
+    expect(getGlobalDispatcher()).toBe(dispatcher);
     await (await fetch(server.url)).text();
     await sleep(250);
     await (await fetch(server.url)).text();

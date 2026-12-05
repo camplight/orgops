@@ -1,4 +1,4 @@
-import { Agent } from "undici";
+import { Agent, setGlobalDispatcher } from "undici";
 
 /**
  * Provider HTTP connection reuse.
@@ -32,6 +32,16 @@ export function createProviderDispatcher(options: { keepAliveTimeoutMs?: number 
       ? Math.min(LLM_KEEPALIVE_MAX_MS, Math.floor(options.keepAliveTimeoutMs))
       : DEFAULT_LLM_KEEPALIVE_MS;
   return new Agent({ keepAliveTimeout, keepAliveMaxTimeout: LLM_KEEPALIVE_MAX_MS });
+}
+
+/**
+ * Installs the provider dispatcher as the process-wide fetch dispatcher. Call once at
+ * process start; ORGOPS_LLM_KEEPALIVE_MS sets the idle keep-alive (default 30 s).
+ */
+export function installProviderDispatcher(env: Record<string, string | undefined> = process.env) {
+  const dispatcher = createProviderDispatcher({ keepAliveTimeoutMs: resolveLlmKeepAliveMs(env) });
+  setGlobalDispatcher(dispatcher);
+  return dispatcher;
 }
 
 function normalizeProviderName(provider: string) {
