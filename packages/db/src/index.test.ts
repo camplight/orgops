@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openDb, migrate } from "./index";
+import { openDb, migrate, optimizeDb, startDbOptimizer } from "./index";
 
 describe("db", () => {
   it("runs migrations and creates tables", () => {
@@ -72,5 +72,54 @@ describe("db", () => {
 
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("query planner statistics", () => {
+  function seededDb() {
+    const db = openDb(":memory:");
+    migrate(db);
+    const now = Date.now();
+    db.prepare("INSERT INTO channels (id, name, created_at) VALUES ('c', 'c', ?)").run(now);
+    const insert = db.prepare(
+      "INSERT INTO events (id, type, payload_json, source, channel_id, status, created_at) VALUES (?, 'message.created', '{}', 'agent:a', 'c', 'DELIVERED', ?)",
+    );
+    db.transaction(() => {
+      for (let index = 0; index < 200; index += 1) insert.run(`e${index}`, now + index);
+    })();
+    return db;
+  }
+
+  const eventStats = (db: ReturnType<typeof openDb>) =>
+    db.prepare("SELECT idx FROM sqlite_stat1 WHERE tbl = 'events' ORDER BY idx").all()
+      .map((row: any) => row.idx);
+
+  it("analyses never-analysed tables, including new indexes, when a connection opens", () => {
+    const db = seededDb();
+    optimizeDb(db, "open");
+    expect(eventStats(db)).toEqual(expect.arrayContaining(["idx_events_channel", "idx_events_channel_source"]));
+
+    db.exec("CREATE INDEX idx_events_probe ON events (source, created_at)");
+    optimizeDb(db, "open");
+    expect(eventStats(db)).toContain("idx_events_probe");
+    db.close();
+  });
+
+  it("re-optimizes on an interval and stops once the database is closed", () => {
+    vi.useFakeTimers();
+    try {
+      const db = seededDb();
+      const pragma = vi.spyOn(db, "pragma");
+      const warn = vi.fn();
+      startDbOptimizer(db, { intervalMs: 1000, warn });
+      vi.advanceTimersByTime(1000);
+      expect(pragma).toHaveBeenCalledWith("optimize");
+      db.close();
+      vi.advanceTimersByTime(5000);
+      expect(pragma).toHaveBeenCalledTimes(1);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

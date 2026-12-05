@@ -582,7 +582,15 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
           receiptClauses.push(eq(schema.eventReceipts.status, "PENDING"));
         }
         if (channelId) {
-          receiptClauses.push(eq(schema.events.channel_id, channelId));
+          // A runner's PENDING receipts are a small working set, but planner
+          // statistics only see the average receipts per (agent, status), which
+          // DELIVERED rows dominate. Unary + keeps idx_events_channel from
+          // driving the join, so a busy channel is never walked event by event.
+          receiptClauses.push(
+            status === "PENDING"
+              ? sql`+${schema.events.channel_id} = ${channelId}`
+              : eq(schema.events.channel_id, channelId),
+          );
         }
         if (after) {
           receiptClauses.push(gt(schema.events.created_at, Number(after)));
