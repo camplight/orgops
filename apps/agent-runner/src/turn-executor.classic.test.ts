@@ -779,6 +779,167 @@ describe("CLASSIC turn completion contract", () => {
     ).toBe("Finished after correction.");
   });
 
+  it("records why an attempt was corrected", async () => {
+    const ctx = setup();
+    vi.mocked(generate)
+      .mockResolvedValueOnce({
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE"}',
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      })
+      .mockResolvedValueOnce({
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","message":"Done."}',
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      });
+
+    await ctx.run();
+
+    const corrections = ctx.emitted.filter(
+      (event) => event.type === "agent.turn.phase" && event.payload?.phase === "turn.correction",
+    );
+    expect(corrections.map((event) => event.payload)).toEqual([
+      expect.objectContaining({
+        reason: "missing-reply",
+        attempt: 1,
+        correctionAttempt: 1,
+        finishReason: "stop",
+        usedTools: false,
+        responsePreview: '{"turnStatus":"WORK_FULLY_COMPLETE"}',
+      }),
+    ]);
+  });
+
+  it("asks only for the status when a finished answer comes without one, and posts that answer", async () => {
+    const ctx = setup();
+    const answer = "Node is 22.12 and git is 2.47. The workspace is mostly node_modules.";
+    vi.mocked(generate)
+      .mockResolvedValueOnce({
+        text: answer,
+        toolCalls: [{ toolName: "shell_run" }],
+        toolResults: [{ toolName: "shell_run" }],
+        finishReason: "stop",
+      } as Awaited<ReturnType<typeof generate>>)
+      .mockImplementationOnce(async (_model, messages) => {
+        expect(JSON.stringify(messages)).toContain("do not write it again");
+        return {
+          text: '{"turnStatus":"WORK_FULLY_COMPLETE"}',
+          toolCalls: [],
+          toolResults: [],
+          finishReason: "stop",
+        };
+      });
+
+    await ctx.run();
+
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(
+      ctx.emitted
+        .filter((event) => event.type === "message.created")
+        .map((event) => event.payload?.text),
+    ).toEqual([answer]);
+    expect(
+      ctx.emitted.find((event) => event.payload?.phase === "turn.correction")?.payload,
+    ).toMatchObject({ reason: "reply-without-status", usedTools: true, responsePreview: answer });
+  });
+
+  it("does not post a held answer once the model went back to work", async () => {
+    const ctx = setup();
+    vi.mocked(generate)
+      .mockResolvedValueOnce({
+        text: "Let me check the logs first.",
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      })
+      .mockResolvedValueOnce({
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE"}',
+        toolCalls: [{ toolName: "shell_run" }],
+        toolResults: [{ toolName: "shell_run" }],
+        finishReason: "stop",
+      } as Awaited<ReturnType<typeof generate>>)
+      .mockResolvedValueOnce({
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","message":"The logs are clean."}',
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      });
+
+    await ctx.run();
+
+    expect(
+      ctx.emitted
+        .filter((event) => event.type === "message.created")
+        .map((event) => event.payload?.text),
+    ).toEqual(["The logs are clean."]);
+  });
+
+  it("posts a plain-text answer once the model adds only its status line", async () => {
+    const ctx = setup({
+      agentOverrides: { modelCapabilities: { replyContract: "plain-text" } },
+    });
+    vi.mocked(generate)
+      .mockResolvedValueOnce({
+        text: "The report is ready.",
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      })
+      .mockResolvedValueOnce({
+        text: "ORGOPS_TURN_STATUS: WORK_FULLY_COMPLETE",
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      });
+
+    await ctx.run();
+
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(
+      ctx.emitted
+        .filter((event) => event.type === "message.created")
+        .map((event) => event.payload?.text),
+    ).toEqual(["The report is ready."]);
+  });
+
+  it("does not hold an answer the model was cut off in", async () => {
+    const ctx = setup();
+    vi.mocked(generate)
+      .mockResolvedValueOnce({
+        text: "The first half of an ans",
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "length",
+      })
+      .mockResolvedValueOnce({
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE"}',
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      })
+      .mockResolvedValueOnce({
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","message":"Full answer."}',
+        toolCalls: [],
+        toolResults: [],
+        finishReason: "stop",
+      });
+
+    await ctx.run();
+
+    expect(
+      ctx.emitted
+        .filter((event) => event.type === "message.created")
+        .map((event) => event.payload?.text),
+    ).toEqual(["Full answer."]);
+    expect(
+      ctx.emitted
+        .filter((event) => event.payload?.phase === "turn.correction")
+        .map((event) => event.payload?.reason),
+    ).toEqual(["no-completion", "missing-reply"]);
+  });
+
   it("withholds a plain-text CONTINUE message and keeps the same turn running", async () => {
     const ctx = setup({
       agentOverrides: { modelCapabilities: { replyContract: "plain-text" } },

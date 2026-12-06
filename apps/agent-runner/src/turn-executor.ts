@@ -389,6 +389,27 @@ function generateUsedTools(result: GenerateResult): boolean {
   return result.finishReason === "tool-calls";
 }
 
+// Some providers serialize attempted tool calls into text. Never publish that protocol as a reply.
+function hasToolMarkup(text: string): boolean {
+  return /<\/?(?:tool_call|tool_calls|arg_key|arg_value|function_calls|invoke|parameter)\b|<\|(?:tool_call|tool_calls|function_call)[^>]*\|>/i.test(
+    text,
+  );
+}
+
+/**
+ * A finished answer written as plain prose, without the completion status. Models
+ * regularly forget the status after a long tool loop; the text itself is the reply.
+ */
+function proseWithoutStatus(result: GenerateResult): string | null {
+  const text = (result.text ?? "").trim();
+  if (!text || result.finishReason === "length") return null;
+  if (/^(\{|```)/.test(text) || hasToolMarkup(text)) return null;
+  return text;
+}
+
+/** Turn statuses that close a turn with a reply. */
+const REPLY_STATUSES = new Set(["WORK_FULLY_COMPLETE", "BLOCKED", "WAITING_USER"]);
+
 function isProcessLifecycleEvent(event: Event): boolean {
   return (
     event.type === "process.started" ||
@@ -1200,6 +1221,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     let completionContinuations = 0;
     let completionEventSequence = 0;
     let completionProtocolFailed = false;
+    // An answer the model wrote without its completion status, kept for the next attempt
+    // so the model only has to add the status instead of writing the answer again.
+    let proseAwaitingStatus: string | null = null;
     const humanRequest = events.some(
       (event) => event.type === "message.created" && event.source?.startsWith("human:"),
     );
@@ -1314,9 +1338,35 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       const draftId = replyDraft?.commit(draft);
       await input.api.emitEvent(draftId ? { ...draft, id: draftId } : draft);
     };
+    // Records why an attempt was rejected and retried, so a rewritten answer can be explained.
+    const noteCorrection = async (
+      reason: string,
+      attempt: number,
+      result?: GenerateResult,
+      detail?: string,
+    ) => {
+      await emitTurnEvent("agent.turn.phase", {
+        phase: "turn.correction",
+        reason,
+        attempt,
+        correctionAttempt: correctionAttempts,
+        maxCorrectionAttempts: MAX_EVENT_DISPATCH_ATTEMPTS,
+        ...(detail ? { detail: truncateOversizedText(detail, 500) } : {}),
+        ...(result
+          ? {
+              finishReason: result.finishReason ?? "unknown",
+              usedTools: generateUsedTools(result),
+              responseChars: (result.text ?? "").length,
+              responsePreview: truncateOversizedText((result.text ?? "").trim(), 500),
+            }
+          : {}),
+      });
+    };
     for (let attempt = 1; attempt <= maxModelAttempts; attempt += 1) {
       abortSignal?.throwIfAborted();
       replyDraft?.beginAttempt(attempt);
+      const proseFromLastAttempt = proseAwaitingStatus;
+      proseAwaitingStatus = null;
       pendingMessages = [];
       postedMessageToChannel = false;
       lastResponseText = "";
@@ -1367,12 +1417,14 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           // Retry the same attempt once with the images replaced by a note.
           imagesUnsupported = true;
           imageRetryUsed = true;
+          await noteCorrection("image-input-rejected", attempt, undefined, String(error));
           attempt -= 1;
           continue;
         }
         if (!isRetryableToolArgumentValidationError(error)) throw error;
         correctionAttempts += 1;
         completionProtocolFailed = true;
+        await noteCorrection("invalid-tool-arguments", attempt, undefined, String(error));
         if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
         retryMessages.push({
           role: "system",
@@ -1473,10 +1525,24 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
               payload: { text: completion.message },
               parentEventId: triggerEvent.id,
             };
+          } else if (
+            proseFromLastAttempt &&
+            REPLY_STATUSES.has(completion.status) &&
+            !generateUsedTools(result)
+          ) {
+            // The status for the answer the previous attempt wrote without one.
+            eventDraft = {
+              type: "message.created",
+              source: `agent:${agent.name}`,
+              channelId,
+              payload: { text: proseFromLastAttempt },
+              parentEventId: triggerEvent.id,
+            };
           }
         } catch (error) {
           correctionAttempts += 1;
           completionProtocolFailed = true;
+          await noteCorrection("invalid-completion-event", attempt, result, String(error));
           if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
           appendAttemptTranscript();
           retryMessages.push({
@@ -1493,6 +1559,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         if (completion.status !== "RETRY_LATER" && !eventDraft) {
           correctionAttempts += 1;
           completionProtocolFailed = true;
+          await noteCorrection("missing-reply", attempt, result);
           if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
           appendAttemptTranscript();
           retryMessages.push({
@@ -1526,6 +1593,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           if (validationError) {
             correctionAttempts += 1;
             completionProtocolFailed = true;
+            await noteCorrection("event-validation", attempt, result, validationError);
             if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
             appendAttemptTranscript();
             retryMessages.push({
@@ -1611,6 +1679,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       if (!responseText.trim() && postedMessageToChannel) {
         correctionAttempts += 1;
         completionProtocolFailed = true;
+        await noteCorrection("posted-without-status", attempt, result);
         if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
         appendAttemptTranscript();
         retryMessages.push({
@@ -1678,10 +1747,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
               });
             }
             const text = summary.text?.trim();
-            // Some providers serialize attempted tool calls into text even when
-            // tools are disabled. Never publish that protocol as a human reply.
-            const hasToolMarkup = /<\/?(?:tool_call|tool_calls|arg_key|arg_value|function_calls|invoke|parameter)\b|<\|(?:tool_call|tool_calls|function_call)[^>]*\|>/i.test(text ?? "");
-            if (text && !/^(\{|```)/.test(text) && !hasToolMarkup && !generateUsedTools(summary)) {
+            // Tool markup can appear even when tools are disabled.
+            if (text && !/^(\{|```)/.test(text) && !hasToolMarkup(text) && !generateUsedTools(summary)) {
               reply = text;
             }
           } catch {
@@ -1709,8 +1776,24 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
 
       completionProtocolFailed = true;
       correctionAttempts += 1;
+      const prose = proseWithoutStatus(result);
+      await noteCorrection(prose ? "reply-without-status" : "no-completion", attempt, result);
       appendAttemptTranscript();
       if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
+      if (prose) {
+        proseAwaitingStatus = prose;
+        retryMessages.push({
+          role: "system",
+          content: [
+            `Your previous response had no turn status (correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}), so nothing was posted.`,
+            plainTextReplies
+              ? "If that text is your complete reply, do not write it again: respond with only the `ORGOPS_TURN_STATUS: <status>` line (WORK_FULLY_COMPLETE, BLOCKED or WAITING_USER) and the runner posts the text above as your reply."
+              : 'If that text is your complete reply, do not write it again: return only {"turnStatus":"WORK_FULLY_COMPLETE"} (or BLOCKED / WAITING_USER) and the runner posts the text above as your reply.',
+            "Otherwise continue the unfinished work, or return the actual terminal outcome using the documented completion contract.",
+          ].join("\n"),
+        });
+        continue;
+      }
       retryMessages.push({
         role: "system",
         content: [
