@@ -1339,6 +1339,46 @@ describe("CLASSIC live reply drafts", () => {
     expect(reply?.payload).toEqual({ text: "The answer is 42." });
   });
 
+  it("streams a reply posted with events_emit and posts it under the draft id", async () => {
+    const posted: Array<Record<string, unknown>> = [];
+    const ctx = setup({
+      replyDrafts: true,
+      fetch: (path, init) => {
+        if (path !== "/api/events" || init?.method !== "POST") return undefined;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        posted.push(body);
+        return Response.json({ id: body.id ?? "evt-posted", status: "DELIVERED", ...body });
+      },
+    });
+    const args = { type: "message.created", payload: { text: "Posted from the tool." } };
+    vi.mocked(generate)
+      .mockImplementationOnce(async (_model, _messages, options) => {
+        const onStream = options?.onStream;
+        onStream?.({ type: "step-start", step: 0 });
+        onStream?.({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+        for (const chunk of JSON.stringify(args).match(/.{1,10}/gs) ?? []) {
+          onStream?.({ type: "tool-input-delta", step: 0, id: "call-1", delta: chunk });
+        }
+        onStream?.({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await options?.tools?.events_emit?.execute?.(args);
+        onStream?.({ type: "step-finish", step: 0, finishReason: "tool-calls" });
+        onStream?.({ type: "step-start", step: 1 });
+        return {
+          text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
+          toolCalls: [{ toolName: "events_emit" }],
+          toolResults: [{ toolName: "events_emit" }],
+          finishReason: "stop",
+        } as Awaited<ReturnType<typeof generate>>;
+      });
+    await ctx.run();
+    expect(ctx.drafts.at(-1)).toMatchObject({ state: "streaming", text: "Posted from the tool." });
+    expect(ctx.drafts.some((draft) => draft.state === "discarded")).toBe(false);
+    const message = posted.find((body) => body.type === "message.created");
+    expect(message?.id).toBe(ctx.drafts.at(-1)?.draftId);
+    expect(message?.payload).toEqual({ text: "Posted from the tool." });
+  });
+
   it("does not stream when no draft transport is configured", async () => {
     const ctx = setup();
     vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {

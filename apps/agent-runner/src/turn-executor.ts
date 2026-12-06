@@ -1121,6 +1121,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             deferMessage: (draft: ModelEventDraft) => {
               pendingMessages.push(draft);
             },
+            claimReplyDraft: (draft: { type: string; channelId?: string; payload?: unknown }) =>
+              scope.replyDraft?.commitToolReply(draft),
           }
         : {}),
       extraAllowedRoots: selectedSkills.map((skill: any) => skill.path),

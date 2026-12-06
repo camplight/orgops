@@ -3,6 +3,7 @@ import {
   createReplyDraftStreamer,
   visibleJsonReply,
   visiblePlainTextReply,
+  visibleToolReply,
   type ReplyDraftMessage,
 } from "./reply-draft";
 
@@ -212,5 +213,108 @@ describe("createReplyDraftStreamer", () => {
     streamer.onStream({ type: "text-delta", step: 0, delta: "Hi" });
     await settle();
     expect(() => streamer.discard("x")).not.toThrow();
+  });
+});
+
+describe("visibleToolReply", () => {
+  it("shows the text of a message.created posted now to the turn's channel", async () => {
+    await expect(visibleToolReply('{"type":"message.created","payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "show", text: "Hel" });
+    await expect(visibleToolReply('{"type":"message.cr', "chat")).resolves.toEqual({ kind: "hold" });
+    await expect(visibleToolReply('{"payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "hold" });
+  });
+
+  it("never shows scheduled, staged, other-channel or other events", async () => {
+    await expect(visibleToolReply('{"type":"message.created","delaySeconds":60,"payload":{"text":"Later', "chat")).resolves.toEqual({ kind: "block" });
+    await expect(visibleToolReply('{"type":"message.created","stageUntilTurnSettled":true,"payload":{"text":"Hi', "chat")).resolves.toEqual({ kind: "block" });
+    await expect(visibleToolReply('{"type":"message.created","channelId":"other","payload":{"text":"Hi', "chat")).resolves.toEqual({ kind: "block" });
+    await expect(visibleToolReply('{"type":"task.created","payload":{"text":"Hi', "chat")).resolves.toEqual({ kind: "block" });
+  });
+});
+
+describe("replies posted with events_emit", () => {
+  const input = (streamer: ReturnType<typeof setup>["streamer"], id: string, ...deltas: string[]) => {
+    for (const delta of deltas) streamer.onStream({ type: "tool-input-delta", step: 0, id, delta });
+  };
+
+  it("streams the call's message text and hands the draft id to the posted message", async () => {
+    const { sent, streamer, write } = setup("json");
+    streamer.onStream({ type: "step-start", step: 0 });
+    write(0, "I will post it.");
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+    input(streamer, "call-1", '{"type":"message.created","payload":{"text":"Hel');
+    await settle();
+    input(streamer, "call-1", 'lo there"}}');
+    streamer.onStream({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
+    await settle();
+    expect(sent.map((message) => [message.draftId, message.state, message.text])).toEqual([
+      ["draft-1", "streaming", "Hel"],
+      ["draft-1", "streaming", "Hello there"],
+    ]);
+    expect(streamer.commitToolReply({ type: "message.created", channelId: "chat", payload: { text: "Hello there" } })).toBe("draft-1");
+    // The posted message ends the draft; the next step starts a new one without a discard.
+    streamer.onStream({ type: "step-start", step: 1 });
+    expect(sent).toHaveLength(2);
+    expect(streamer.draftId).toBe("draft-2");
+  });
+
+  it("withdraws a shown text draft when the step then posts with events_emit", async () => {
+    const { sent, streamer, write } = setup("plain-text");
+    streamer.onStream({ type: "step-start", step: 0 });
+    write(0, "Let me post that.");
+    await settle();
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+    input(streamer, "call-1", '{"type":"message.created","payload":{"text":"Done"}}');
+    await settle();
+    expect(sent.map((message) => [message.draftId, message.state, message.text])).toEqual([
+      ["draft-1", "streaming", "Let me post that."],
+      ["draft-1", "discarded", ""],
+      ["draft-2", "streaming", "Done"],
+    ]);
+  });
+
+  it("follows only the step's first reply call and ignores other tools' input", async () => {
+    const { sent, streamer } = setup("json");
+    streamer.onStream({ type: "step-start", step: 0 });
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+    input(streamer, "call-1", '{"type":"message.created","payload":{"text":"First"}}');
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-2", toolName: "shell_run" });
+    input(streamer, "call-2", '{"command":"ls"}');
+    streamer.onStream({ type: "tool-call", step: 0, id: "call-2", toolName: "shell_run" });
+    await settle();
+    expect(sent.map((message) => message.text)).toEqual(["First"]);
+  });
+
+  it("does not give the draft id to a different message, and withdraws the draft", async () => {
+    const { sent, streamer } = setup("json");
+    streamer.onStream({ type: "step-start", step: 0 });
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+    input(streamer, "call-1", '{"type":"message.created","payload":{"text":"Draft text"}}');
+    await settle();
+    expect(streamer.commitToolReply({ type: "message.created", channelId: "other", payload: { text: "Draft text" } })).toBeUndefined();
+    expect(sent).toHaveLength(1);
+    expect(streamer.commitToolReply({ type: "message.created", payload: { text: "Something else" } })).toBeUndefined();
+    expect(sent.at(-1)).toMatchObject({ draftId: "draft-1", state: "discarded" });
+  });
+
+  it("withdraws the draft when the arguments turn out to schedule the message", async () => {
+    const { sent, streamer } = setup("json");
+    streamer.onStream({ type: "step-start", step: 0 });
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+    input(streamer, "call-1", '{"type":"message.created","payload":{"text":"Reminder"}');
+    await settle();
+    input(streamer, "call-1", ',"delaySeconds":3600}');
+    streamer.onStream({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
+    await settle();
+    expect(sent.map((message) => message.state)).toEqual(["streaming", "discarded"]);
+    expect(streamer.commitToolReply({ type: "message.created", payload: { text: "Reminder" } })).toBeUndefined();
+  });
+
+  it("keeps blocking a step's tool calls when the provider does not stream tool input", async () => {
+    const { sent, streamer, write } = setup("plain-text");
+    streamer.onStream({ type: "step-start", step: 0 });
+    write(0, "Checking.");
+    await settle();
+    streamer.onStream({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
+    expect(sent.map((message) => message.state)).toEqual(["streaming", "discarded"]);
   });
 });

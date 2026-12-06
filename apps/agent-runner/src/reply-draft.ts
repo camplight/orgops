@@ -7,7 +7,8 @@ import { parsePartialJson, type GenerateStreamPart } from "@orgops/llm";
  * While the model writes its final answer, the runner sends snapshots of the visible
  * reply text over its socket. The API forwards them to channel viewers as transient
  * `reply_draft` messages; nothing is stored. The final `message.created` event reuses
- * the draft id so clients can swap the draft for the real message.
+ * the draft id so clients can swap the draft for the real message. A reply the model
+ * posts with the `events_emit` tool is streamed the same way from the call's arguments.
  */
 
 export type ReplyDraftState = "streaming" | "discarded";
@@ -86,6 +87,29 @@ export async function visibleJsonReply(raw: string, channelId: string): Promise<
   return { kind: "hold" };
 }
 
+/** The tool whose `message.created` calls post a reply now (see visibleToolReply). */
+export const REPLY_TOOL_NAME = "events_emit";
+const SCHEDULING_KEYS = ["deliverAt", "deliverAtIso", "delayMs", "delaySeconds"];
+
+/**
+ * Visible reply text of `events_emit` arguments being written: a `message.created` for the
+ * turn's channel that is posted now (not scheduled, not staged until the turn settles).
+ */
+export async function visibleToolReply(raw: string, channelId: string): Promise<Visible> {
+  const body = raw.trimStart();
+  if (!body) return { kind: "hold" };
+  if (!body.startsWith("{")) return { kind: "block" };
+  const { value } = await parsePartialJson(body);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "hold" };
+  const record = value as Record<string, unknown>;
+  if (SCHEDULING_KEYS.some((key) => key in record) || record.stageUntilTurnSettled === true) {
+    return { kind: "block" };
+  }
+  // Without a type yet, a top-level `message` would not be the posted text.
+  if (typeof record.type !== "string") return { kind: "hold" };
+  return visibleJsonReply(body, channelId);
+}
+
 /** Visible reply text of a plain-text completion; the trailing status line is never shown. */
 export function visiblePlainTextReply(raw: string): Visible {
   const lines = raw.split("\n");
@@ -122,6 +146,8 @@ export function createReplyDraftStreamer(input: CreateReplyDraftStreamerInput) {
   let generation = 0;
   let stepText = "";
   let stepBlocked = false;
+  // The step's `events_emit` call whose arguments the draft follows, if any.
+  let toolCallId: string | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let flushing = false;
   let flushAgain = false;
@@ -153,6 +179,7 @@ export function createReplyDraftStreamer(input: CreateReplyDraftStreamerInput) {
     generation += 1;
     stepText = "";
     stepBlocked = false;
+    toolCallId = null;
     flushAgain = false;
     if (rotateId) {
       draftId = newId();
@@ -188,8 +215,9 @@ export function createReplyDraftStreamer(input: CreateReplyDraftStreamerInput) {
     flushing = true;
     const flushGeneration = generation;
     try {
-      const visible =
-        input.replyContract === "json"
+      const visible = toolCallId
+        ? await visibleToolReply(stepText, input.channelId)
+        : input.replyContract === "json"
           ? await visibleJsonReply(stepText, input.channelId)
           : visiblePlainTextReply(stepText);
       if (flushGeneration !== generation || stepBlocked) return;
@@ -241,12 +269,34 @@ export function createReplyDraftStreamer(input: CreateReplyDraftStreamerInput) {
         else reset(false);
         return;
       case "text-delta":
-        if (stepBlocked) return;
+        if (stepBlocked || toolCallId) return;
+        stepText += part.delta;
+        schedule();
+        return;
+      case "tool-input-start":
+        // Later calls of the step leave a followed reply call alone.
+        if (toolCallId) return;
+        if (part.toolName !== REPLY_TOOL_NAME) {
+          blockStep("tool-call");
+          return;
+        }
+        // The step's text came before a tool call, so it is not the reply.
+        if (shown) discard("tool-reply");
+        else reset(false);
+        toolCallId = part.id;
+        return;
+      case "tool-input-delta":
+        if (stepBlocked || part.id !== toolCallId) return;
         stepText += part.delta;
         schedule();
         return;
       case "tool-call":
-        blockStep("tool-call");
+        if (!toolCallId) {
+          blockStep("tool-call");
+        } else if (part.id === toolCallId && !stepBlocked) {
+          clearTimer();
+          void flush();
+        }
         return;
       case "step-finish":
         if (stepBlocked) return;
@@ -270,10 +320,37 @@ export function createReplyDraftStreamer(input: CreateReplyDraftStreamerInput) {
   function commit(event: { type: string; channelId?: string }): string | undefined {
     const matches =
       shown &&
+      !toolCallId &&
       event.type === "message.created" &&
       (event.channelId === undefined || event.channelId === input.channelId);
     if (!matches) {
       discard("not-committed");
+      return undefined;
+    }
+    const committedId = draftId;
+    reset(true);
+    return committedId;
+  }
+
+  /**
+   * Hands the draft id to a message an `events_emit` call is posting now, when the draft
+   * followed that call: the message continues the shown text. Returns undefined otherwise;
+   * a different message for this channel withdraws the draft, which it would duplicate.
+   */
+  function commitToolReply(event: {
+    type: string;
+    channelId?: string;
+    payload?: unknown;
+  }): string | undefined {
+    if (event.type !== "message.created") return undefined;
+    if (event.channelId !== undefined && event.channelId !== input.channelId) return undefined;
+    const payload =
+      event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)
+        ? (event.payload as Record<string, unknown>)
+        : {};
+    const text = typeof payload.text === "string" ? payload.text : "";
+    if (!shown || !toolCallId || !text.startsWith(lastSentText)) {
+      if (shown) discard("not-committed");
       return undefined;
     }
     const committedId = draftId;
@@ -286,6 +363,7 @@ export function createReplyDraftStreamer(input: CreateReplyDraftStreamerInput) {
     beginAttempt,
     discard,
     commit,
+    commitToolReply,
     get draftId() {
       return draftId;
     },

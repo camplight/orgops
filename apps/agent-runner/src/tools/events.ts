@@ -1373,10 +1373,14 @@ export async function execute(
         note: "Message staged for this attempt; retries discard it. No event is persisted yet, so awaitDeliveryMs cannot resolve until the turn settles.",
       };
     }
+    const draftId =
+      eventDraft.type === "message.created" && deliverAt === undefined
+        ? ctx.claimReplyDraft?.(eventDraft)
+        : undefined;
     const response = await ctx.apiFetch("/api/events", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(eventDraft),
+      body: JSON.stringify(draftId ? { ...eventDraft, id: draftId } : eventDraft),
     });
     const event = (await response.json()) as Record<string, unknown>;
     let delivery:

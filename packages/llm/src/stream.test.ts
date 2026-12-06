@@ -148,7 +148,9 @@ describe("generate streaming path", () => {
       { type: "step-start", step: 0 },
       { type: "step-start", step: 1 },
     ]);
-    expect(parts).toContainEqual({ type: "tool-call", step: 0 });
+    expect(parts).toContainEqual({ type: "tool-input-start", step: 0, id: "call-1", toolName: "lookup" });
+    expect(parts).toContainEqual({ type: "tool-input-delta", step: 0, id: "call-1", delta: '{"q":"weather"}' });
+    expect(parts).toContainEqual({ type: "tool-call", step: 0, id: "call-1", toolName: "lookup" });
     expect(parts).toContainEqual({ type: "step-finish", step: 0, finishReason: "tool-calls" });
     expect(parts.at(-1)).toEqual({ type: "step-finish", step: 1, finishReason: "stop" });
     const finalText = parts

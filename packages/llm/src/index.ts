@@ -78,7 +78,10 @@ export type GenerateOptions = {
 export type GenerateStreamPart =
   | { type: "step-start"; step: number }
   | { type: "text-delta"; step: number; delta: string }
-  | { type: "tool-call"; step: number }
+  /** A tool call's JSON arguments start streaming (providers that stream tool input). */
+  | { type: "tool-input-start"; step: number; id: string; toolName: string }
+  | { type: "tool-input-delta"; step: number; id: string; delta: string }
+  | { type: "tool-call"; step: number; id?: string; toolName?: string }
   | { type: "step-finish"; step: number; finishReason?: string };
 
 export type GenerateStepTiming = {
@@ -705,13 +708,19 @@ async function streamGenerate(
           if (part.text) emit({ type: "text-delta", step: stepIndex, delta: part.text });
           break;
         case "reasoning-delta":
+          markChunk(false);
+          break;
         case "tool-input-start":
+          markChunk(false);
+          emit({ type: "tool-input-start", step: stepIndex, id: part.id, toolName: part.toolName });
+          break;
         case "tool-input-delta":
           markChunk(false);
+          if (part.delta) emit({ type: "tool-input-delta", step: stepIndex, id: part.id, delta: part.delta });
           break;
         case "tool-call":
           markChunk(false);
-          emit({ type: "tool-call", step: stepIndex });
+          emit({ type: "tool-call", step: stepIndex, id: part.toolCallId, toolName: part.toolName });
           break;
         case "finish-step":
           if (currentStep) currentStep.finishedMs = elapsed();
