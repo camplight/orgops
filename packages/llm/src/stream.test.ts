@@ -139,8 +139,9 @@ describe("generate streaming path", () => {
     expect(plain.timing).toBeUndefined();
     expect(streamedResult).toEqual(plain);
     expect(streamed.text).toBe(answerStep.content[0]!.type === "text" ? answerStep.content[0].text : "");
-    // Usage keeps generateText's meaning: the final step only.
-    expect(streamed.usage).toMatchObject({ inputTokens: 20, outputTokens: 7, totalTokens: 27 });
+    // Usage counts every step of the tool loop; the final step's own usage is kept apart.
+    expect(streamed.usage).toMatchObject({ inputTokens: 30, outputTokens: 12, totalTokens: 42 });
+    expect(streamed.lastStepUsage).toMatchObject({ inputTokens: 20, outputTokens: 7, totalTokens: 27 });
     expect(streamed.responseMessages?.length).toBe(plain.responseMessages?.length);
 
     expect(parts.filter((part) => part.type === "step-start")).toEqual([

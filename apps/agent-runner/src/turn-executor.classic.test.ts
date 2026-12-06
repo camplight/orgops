@@ -1417,4 +1417,33 @@ describe("CLASSIC provider warm-up and latency", () => {
     expect(order).toEqual(["warm:openai:gpt-4o-mini:{}", "generate"]);
     expect(usageBodies[0]?.metadata).toEqual({ attempt: 1, finishReason: "stop", timing });
   });
+
+  it("bills the whole tool loop and gauges context from its final step", async () => {
+    const usageBodies: Array<Record<string, unknown>> = [];
+    const ctx = setup({
+      agentOverrides: { emitAuditEvents: true },
+      fetch: (path, init) => {
+        if (path !== "/api/billing/usage") return undefined;
+        usageBodies.push(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true });
+      },
+    });
+    vi.mocked(generate).mockResolvedValue({
+      text: finalReply("hi"),
+      toolCalls: [],
+      toolResults: [],
+      finishReason: "stop",
+      usage: { inputTokens: 300, outputTokens: 40, totalTokens: 340 },
+      lastStepUsage: { inputTokens: 180, outputTokens: 15, totalTokens: 195 },
+    });
+    await ctx.run();
+    expect(usageBodies[0]).toMatchObject({ inputTokens: 300, outputTokens: 40 });
+    expect(
+      ctx.emitted.find(
+        (event) =>
+          event.type === "telemetry.context.window.updated" &&
+          event.payload?.usageSource === "provider",
+      )?.payload,
+    ).toMatchObject({ inputTokens: 180, estimatedUsedTokens: 180 });
+  });
 });

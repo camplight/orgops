@@ -117,7 +117,13 @@ export type GenerateResult = {
   toolCalls?: unknown[];
   toolResults?: unknown[];
   finishReason?: string;
+  /** Tokens of the whole call, every tool-loop step included (what the call cost). */
   usage?: LlmUsage;
+  /**
+   * Tokens of the final step alone, when the provider reports steps separately. Its input
+   * tokens are the size of the context the model last saw.
+   */
+  lastStepUsage?: LlmUsage;
   providerMetadata?: unknown;
   /** Present when the call streamed (GenerateOptions.onStream). */
   timing?: GenerateTiming;
@@ -611,7 +617,7 @@ export async function generate(
     return streamGenerate(callArgs, options.onStream, options.abortSignal);
   }
   const result = await generateText(callArgs);
-  return toGenerateResult(result);
+  return toGenerateResult(result, result.totalUsage);
 }
 
 type SdkStepLike = {
@@ -625,15 +631,18 @@ type SdkStepLike = {
 };
 
 // generateText's result getters all read its final step, so the same mapping serves the
-// streamText final step: both paths report identical text, history and (last-step) usage.
-function toGenerateResult(result: SdkStepLike): GenerateResult {
+// streamText final step: both paths report identical text, history and usage. `usage` is
+// the total over all steps; the final step's own usage is kept as `lastStepUsage`.
+function toGenerateResult(result: SdkStepLike, totalUsage: unknown): GenerateResult {
+  const lastStepUsage = normalizeUsage(result.usage);
   return {
     text: result.text,
     responseMessages: result.response?.messages as LlmMessage[] | undefined,
     toolCalls: result.toolCalls,
     toolResults: result.toolResults,
     finishReason: result.finishReason,
-    usage: normalizeUsage(result.usage),
+    usage: normalizeUsage(totalUsage) ?? lastStepUsage,
+    ...(lastStepUsage ? { lastStepUsage } : {}),
     providerMetadata: result.providerMetadata,
   };
 }
@@ -723,6 +732,7 @@ async function streamGenerate(
   const steps = await result.steps;
   const finalStep = steps[steps.length - 1];
   if (!finalStep) throw new Error("LLM stream finished without a step.");
+  const totalUsage = await result.totalUsage;
   timing.totalMs = elapsed();
-  return { ...toGenerateResult(finalStep as unknown as SdkStepLike), timing };
+  return { ...toGenerateResult(finalStep as unknown as SdkStepLike, totalUsage), timing };
 }

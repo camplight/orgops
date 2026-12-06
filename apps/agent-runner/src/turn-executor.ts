@@ -1453,8 +1453,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           },
         });
         await emitContextWindowTelemetry({
+          // The final step's input is the context the model last saw; the call total is not.
           ...buildProviderUsageTelemetry(
-            result.usage,
+            result.lastStepUsage ?? result.usage,
             contextWindowTokens,
             estimatedUsedTokens,
           ),
