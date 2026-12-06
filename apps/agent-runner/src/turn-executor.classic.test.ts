@@ -684,6 +684,40 @@ describe("CLASSIC image attachments", () => {
     expect(ctx.emitted.some((event) => event.type === "agent.turn.failed")).toBe(false);
   });
 
+  it("remembers the rejection, so later turns on that model leave images out up front", async () => {
+    const ctx = imageTurn();
+    vi.mocked(generate)
+      .mockRejectedValueOnce(new Error("AI_APICallError: Invalid image or video input"))
+      .mockResolvedValue({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}', toolCalls: [], toolResults: [] } as any);
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(2);
+
+    vi.mocked(generate).mockClear();
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(hasImage(vi.mocked(generate).mock.calls[0]?.[1])).toBe(false);
+    expect(JSON.stringify(vi.mocked(generate).mock.calls[0]?.[1])).toContain("cannot read images");
+  });
+
+  it("tries images again once the remembered rejection is old", async () => {
+    const ctx = imageTurn();
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(1_000_000);
+      vi.mocked(generate)
+        .mockRejectedValueOnce(new Error("AI_APICallError: Invalid image or video input"))
+        .mockResolvedValue({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}', toolCalls: [], toolResults: [] } as any);
+      await ctx.run();
+
+      vi.mocked(generate).mockClear();
+      now.mockReturnValue(1_000_000 + 7 * 60 * 60 * 1_000);
+      await ctx.run();
+      expect(hasImage(vi.mocked(generate).mock.calls[0]?.[1])).toBe(true);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it("leaves images out up front for a model declared without image input", async () => {
     const ctx = imageTurn({ modelCapabilities: { imageInput: false } });
     vi.mocked(generate).mockImplementationOnce(async (_model, messages) => {

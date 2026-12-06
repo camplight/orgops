@@ -14,6 +14,7 @@ import {
   AgentModelRouterSchema,
   AgentShellEnvPolicySchema,
   AgentToolPolicySchema,
+  indexModelCapabilities,
   resolveModelCapabilities,
   type AgentModelRouter,
   type AgentShellEnvPolicy,
@@ -212,20 +213,18 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
     return `agent.lifecycle.${agentName}`;
   }
 
+  // Keyed by record id and by provider:modelName (see indexModelCapabilities).
   function modelCapabilitiesById(): Map<string, ModelCapabilities> {
     const rows = orm.select().from(schema.models).all() as any[];
-    const result = new Map<string, ModelCapabilities>();
-    for (const row of rows) {
-      result.set(
-        row.id,
-        resolveModelCapabilities(
-          row.provider,
-          row.model_name,
-          parseJsonRecordSafe(row.defaults_json) ?? {},
-        ),
-      );
-    }
-    return result;
+    return indexModelCapabilities(
+      rows.map((row) => ({
+        id: row.id,
+        provider: row.provider,
+        modelName: row.model_name,
+        enabled: Boolean(row.enabled),
+        defaults: parseJsonRecordSafe(row.defaults_json) ?? {},
+      })),
+    );
   }
 
   function capabilitiesForAgentModel(

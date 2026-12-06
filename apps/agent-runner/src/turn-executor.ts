@@ -628,7 +628,20 @@ export async function reconcileLateInjectedMessages(input: {
 
 type TurnScope = { replyDraft?: ReplyDraftStreamer };
 
+// How long a provider's rejection of image input is trusted before images are tried again.
+const IMAGE_REJECTION_TTL_MS = 6 * 60 * 60 * 1_000;
+
 export function createTurnExecutor(input: CreateTurnExecutorInput) {
+  // Models whose provider rejected image input, so later turns leave images out up front
+  // instead of paying for a rejected request first. Keyed by model id, valid for a while.
+  const imageRejectedAt = new Map<string, number>();
+  const imagesKnownUnsupported = (modelId: string) => {
+    const at = imageRejectedAt.get(modelId);
+    if (at === undefined) return false;
+    if (Date.now() - at < IMAGE_REJECTION_TTL_MS) return true;
+    imageRejectedAt.delete(modelId);
+    return false;
+  };
   // `cancel` is set for CLASSIC and WRAPPED turns a participant may stop; see executeTurn below.
   // The caller may pass the set that collects handled events, so a stopped turn still reports the ones it read.
   const runTurn = async (
@@ -1211,7 +1224,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         : input.llmCallTimeoutMs;
     const classicMaxModelSteps = resolveAgentClassicMaxModelSteps(agent);
     // Text-only models reject image parts outright; send them a note in place of each image.
-    let imagesUnsupported = agent.modelCapabilities?.imageInput === false;
+    let imagesUnsupported =
+      agent.modelCapabilities?.imageInput === false || imagesKnownUnsupported(agent.modelId);
     let imageRetryUsed = false;
     const forModel = (messages: LlmMessage[]) =>
       imagesUnsupported ? withoutImageParts(messages) : messages;
@@ -1417,6 +1431,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           // Retry the same attempt once with the images replaced by a note.
           imagesUnsupported = true;
           imageRetryUsed = true;
+          imageRejectedAt.set(agent.modelId, Date.now());
           await noteCorrection("image-input-rejected", attempt, undefined, String(error));
           attempt -= 1;
           continue;
