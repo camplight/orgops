@@ -60,6 +60,7 @@ export function inferModelCapabilities(providerInput: string, modelNameInput: st
     modelName.includes("gpt-4o") ||
     modelName.includes("gpt-4.1") ||
     modelName.includes("gpt-5") ||
+    modelName.includes("gpt-6") ||
     modelName.includes("claude-3") ||
     modelName.includes("claude-4") ||
     modelName.includes("claude-sonnet-4") ||

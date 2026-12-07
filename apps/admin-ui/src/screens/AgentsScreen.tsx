@@ -5,6 +5,7 @@ import type {
   AgentWorkspaceListResponse,
   EventRow,
   FederationInstance,
+  ModelOption,
   RunnerNode,
   SkillMeta,
   WorkspacePublication
@@ -340,12 +341,14 @@ type AgentsScreenProps = {
   focusAgentName?: string | null;
   onFocusAgentApplied?: () => void;
   drawerOnly?: boolean;
+  availableModels?: ModelOption[];
 };
 
 export function AgentsScreen({
   agents,
   runners,
   skills,
+  availableModels = [],
   federationInstances = [],
   onCreateAgent,
   onUpdateAgent,
@@ -1651,14 +1654,22 @@ export function AgentsScreen({
                     <div className="space-y-1">
                       <div className="text-sm text-slate-400">Model</div>
                       <Input
+                        list="orgops-available-models"
                         value={form.modelId}
                         onChange={(e) => {
                           setIsFormDirty(true);
                           setSaveStatus(null);
                           setForm((prev) => ({ ...prev, modelId: e.target.value }));
                         }}
-                        placeholder="openai:gpt-4o-mini"
+                        placeholder="openai-chatgpt:gpt-6.1-sol · anthropic:claude-sonnet-5-5 · google:gemini-4-neon"
                       />
+                      {availableModels.length > 0 ? (
+                        <datalist id="orgops-available-models">
+                          {availableModels.map((m) => (
+                            <option key={m.id} value={m.id} />
+                          ))}
+                        </datalist>
+                      ) : null}
                     </div>
                     ) : null}
                     {!isWrappedMode &&

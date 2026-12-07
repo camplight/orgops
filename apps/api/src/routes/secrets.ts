@@ -6,6 +6,7 @@ import { decryptSecret, encryptSecret, parseMasterKey } from "@orgops/crypto";
 import { schema, type OrgOpsDrizzleDb } from "@orgops/db";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AccessControl, RequestUser } from "./access";
+import type { ResolvedSubscriptionEnvEntry } from "./subscriptions";
 
 type SecretsDeps = {
   orm: OrgOpsDrizzleDb;
@@ -14,6 +15,10 @@ type SecretsDeps = {
   requireRunnerAuth: (c: any, next: any) => Response | Promise<Response | void> | void;
   insertEvent: (input: any) => any;
   access: AccessControl;
+  resolveSubscriptionEnvEntries?: (input: {
+    agentName: string;
+    channelId?: string;
+  }) => Promise<ResolvedSubscriptionEnvEntry[]>;
 };
 
 const SCOPE_PUBLIC = "public";
@@ -93,22 +98,6 @@ function normalizeScopeType(input: unknown): string | null {
   return null;
 }
 
-function decryptRows(
-  masterKey: Uint8Array,
-  rows: Array<{ name: string; ciphertext_b64: string }>,
-): Record<string, string> {
-  const env: Record<string, string> = {};
-  const bufferKey = Buffer.from(masterKey);
-  for (const row of rows) {
-    try {
-      env[row.name] = decryptSecret(bufferKey, row.ciphertext_b64);
-    } catch {
-      // Skip corrupted or wrong-key entries.
-    }
-  }
-  return env;
-}
-
 function listChannelTeamIdsFor(orm: OrgOpsDrizzleDb, channelId: string | undefined): string[] {
   if (!channelId) return [];
   const rows = orm
@@ -179,15 +168,36 @@ export function resolveAgentSecretsEnv(
   );
 
   // Lowest to highest precedence; later scopes override key collisions.
-  const env = {
-    ...decryptRows(masterKey, packageRows),
-    ...decryptRows(masterKey, publicRows),
-    ...decryptRows(masterKey, teamRows),
-    ...decryptRows(masterKey, humanRows),
-    ...decryptRows(masterKey, privateRows),
+  const ranked = new Map<string, { value: string; rank: number; createdAt: number }>();
+  const applyGroup = (group: SecretRow[], rank: number) => {
+    const bufferKey = Buffer.from(masterKey);
+    for (const row of group) {
+      try {
+        const value = decryptSecret(bufferKey, row.ciphertext_b64);
+        const existing = ranked.get(row.name);
+        if (!existing || rank > existing.rank || (rank === existing.rank && row.created_at >= existing.createdAt)) {
+          ranked.set(row.name, { value, rank, createdAt: row.created_at });
+        }
+      } catch {
+        // Skip corrupted or wrong-key entries.
+      }
+    }
   };
+  applyGroup(packageRows, 0);
+  applyGroup(publicRows, 1);
+  applyGroup(teamRows, 2);
+  applyGroup(humanRows, 3);
+  applyGroup(privateRows, 4);
+
+  const env: Record<string, string> = {};
+  const meta: Record<string, { rank: number; createdAt: number }> = {};
+  for (const [key, entry] of ranked) {
+    env[key] = entry.value;
+    meta[key] = { rank: entry.rank, createdAt: entry.createdAt };
+  }
   return {
     env,
+    meta,
     channelTeamIds,
     appliedScopeCounts: {
       package: packageRows.length,
@@ -200,7 +210,15 @@ export function resolveAgentSecretsEnv(
 }
 
 export function registerSecretsRoutes(app: Hono<any>, deps: SecretsDeps) {
-  const { orm, jsonResponse, requireAuth, requireRunnerAuth, insertEvent, access } = deps;
+  const {
+    orm,
+    jsonResponse,
+    requireAuth,
+    requireRunnerAuth,
+    insertEvent,
+    access,
+    resolveSubscriptionEnvEntries,
+  } = deps;
 
   function listHumanTeamIds(user: RequestUser | undefined): Set<string> {
     if (!isHumanUser(user)) return new Set();
@@ -520,11 +538,28 @@ export function registerSecretsRoutes(app: Hono<any>, deps: SecretsDeps) {
       return jsonResponse(c, { error: "Forbidden" }, 403);
     }
 
-    const { env } = resolveAgentSecretsEnv(orm, {
+    const { env, meta } = resolveAgentSecretsEnv(orm, {
       agentName: requestedByAgent,
       channelId,
       masterKey,
     });
+    if (resolveSubscriptionEnvEntries) {
+      const subEntries = await resolveSubscriptionEnvEntries({
+        agentName: requestedByAgent,
+        channelId,
+      });
+      for (const entry of subEntries) {
+        const existing = meta[entry.key];
+        if (
+          !existing ||
+          entry.scopeRank > existing.rank ||
+          (entry.scopeRank === existing.rank && entry.updatedAt >= existing.createdAt)
+        ) {
+          env[entry.key] = entry.value;
+          meta[entry.key] = { rank: entry.scopeRank, createdAt: entry.updatedAt };
+        }
+      }
+    }
     return jsonResponse(c, env);
   });
 }

@@ -1,4 +1,4 @@
-import { asSchema, experimental_transcribe, generateText, stepCountIs } from "ai";
+import { asSchema, experimental_transcribe, generateText, stepCountIs, streamText } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createMistral } from "@ai-sdk/mistral";
@@ -57,7 +57,54 @@ export type GenerateOptions = {
   env?: Record<string, string | undefined>;
   /** Optional hook called between model steps to append fresh messages. */
   pullMessages?: () => Promise<LlmMessage[] | undefined>;
+  /** Optional runner hook to refresh a short-lived subscription access token mid-turn. */
+  resolveSubscriptionToken?: (input: {
+    provider: string;
+    subscriptionId?: string;
+    forceRefresh?: boolean;
+  }) => Promise<{ accessToken: string; expiresAt?: number | null } | null>;
+  /** Optional fetch override for subscription HTTP requests (used in tests). */
+  subscriptionFetch?: typeof fetch;
 };
+
+export type SubscriptionUsageErrorCode =
+  | "subscription_sharing_usage_limit_exceeded"
+  | "subscription_sharing_user_not_eligible"
+  | "subscription_sharing_usage_unavailable"
+  | "subscription_auth_expired"
+  | "subscription_missing";
+
+export type SubscriptionUsageError = Error & {
+  name: "SubscriptionUsageError";
+  provider: string;
+  code: SubscriptionUsageErrorCode;
+  status?: number;
+  subscriptionId?: string;
+};
+
+export function createSubscriptionUsageError(input: {
+  message: string;
+  provider: string;
+  code: SubscriptionUsageErrorCode;
+  status?: number;
+  subscriptionId?: string;
+}): SubscriptionUsageError {
+  return Object.assign(new Error(input.message), {
+    name: "SubscriptionUsageError" as const,
+    provider: input.provider,
+    code: input.code,
+    ...(input.status !== undefined ? { status: input.status } : {}),
+    ...(input.subscriptionId ? { subscriptionId: input.subscriptionId } : {}),
+  });
+}
+
+export function isSubscriptionUsageError(error: unknown): error is SubscriptionUsageError {
+  return (
+    error instanceof Error &&
+    (error as Partial<SubscriptionUsageError>).name === "SubscriptionUsageError" &&
+    typeof (error as Partial<SubscriptionUsageError>).code === "string"
+  );
+}
 
 export type LlmUsage = {
   inputTokens?: number;
@@ -88,7 +135,11 @@ export type LlmTool = {
 
 const PROVIDER_SECRET_ENV_KEYS = [
   "OPENAI_API_KEY",
+  "OPENAI_SUBSCRIPTION_ACCESS_TOKEN",
+  "OPENAI_SUBSCRIPTION_ID",
+  "OPENAI_SUBSCRIPTION_EXPIRES_AT",
   "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
   "OPENROUTER_API_KEY",
   "MISTRAL_API_KEY",
   "LIQUID_API_KEY",
@@ -104,6 +155,25 @@ const PROVIDER_SECRET_ENV_KEYS = [
   "AWS_DEFAULT_REGION",
   "AWS_BEARER_TOKEN_BEDROCK",
   "AWS_BEDROCK_ENDPOINT",
+] as const;
+
+const OPENAI_CHATGPT_UNSUPPORTED_FIELDS = [
+  "background",
+  "conversation",
+  "max_output_tokens",
+  "max_tool_calls",
+  "metadata",
+  "moderation",
+  "multi_agent",
+  "previous_response_id",
+  "prompt",
+  "prompt_cache_retention",
+  "safety_identifier",
+  "temperature",
+  "top_logprobs",
+  "top_p",
+  "truncation",
+  "user",
 ] as const;
 
 function normalizeToolsForSdk(tools?: Record<string, LlmTool>) {
@@ -231,6 +301,13 @@ function normalizeProvider(provider: string) {
   if (normalized === "gemini") return "google";
   if (normalized === "openai_compatible" || normalized === "openai-compatible") return "openai-compatible";
   if (
+    normalized === "openai-chatgpt" ||
+    normalized === "openai_chatgpt" ||
+    normalized === "chatgpt"
+  ) {
+    return "openai-chatgpt";
+  }
+  if (
     normalized === "bedrock" ||
     normalized === "aws-bedrock" ||
     normalized === "aws_bedrock" ||
@@ -240,6 +317,148 @@ function normalizeProvider(provider: string) {
     return "bedrock";
   }
   return normalized;
+}
+
+export function isSubscriptionProvider(modelId: string): boolean {
+  const separator = modelId.indexOf(":");
+  if (separator <= 0) return false;
+  return normalizeProvider(modelId.slice(0, separator)) === "openai-chatgpt";
+}
+
+function sanitizeOpenAIChatGPTResponsesBody(rawBody: string): string {
+  try {
+    const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return rawBody;
+    for (const field of OPENAI_CHATGPT_UNSUPPORTED_FIELDS) {
+      delete parsed[field];
+    }
+    parsed.store = false;
+    parsed.stream = true;
+    if (Array.isArray(parsed.input)) {
+      parsed.input = parsed.input.map((item) => {
+        if (item && typeof item === "object" && (item as Record<string, unknown>).role === "system") {
+          return { ...(item as Record<string, unknown>), role: "developer" };
+        }
+        return item;
+      });
+    }
+    return JSON.stringify(parsed);
+  } catch {
+    return rawBody;
+  }
+}
+
+function classifyOpenAISubscriptionError(
+  status: number,
+  bodyText: string,
+  subscriptionId?: string,
+): SubscriptionUsageError | null {
+  let code = "";
+  let message = "";
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: { code?: unknown; message?: unknown; type?: unknown } };
+    code = typeof parsed?.error?.code === "string" ? parsed.error.code : "";
+    message = typeof parsed?.error?.message === "string" ? parsed.error.message : "";
+  } catch {
+    // Plain text error body.
+  }
+  if (code === "subscription_sharing_usage_limit_exceeded" || status === 429) {
+    return createSubscriptionUsageError({
+      provider: "openai_chatgpt",
+      code: "subscription_sharing_usage_limit_exceeded",
+      status,
+      subscriptionId,
+      message:
+        message ||
+        "ChatGPT subscription usage limit reached. Review app limits in ChatGPT Settings → Usage.",
+    });
+  }
+  if (code === "subscription_sharing_user_not_eligible" || code === "subscription_sharing_usage_unavailable") {
+    return createSubscriptionUsageError({
+      provider: "openai_chatgpt",
+      code,
+      status,
+      subscriptionId,
+      message:
+        message ||
+        "This ChatGPT account or workspace is not eligible for plan usage. Check ChatGPT Settings → Usage.",
+    });
+  }
+  if (status === 401) {
+    return createSubscriptionUsageError({
+      provider: "openai_chatgpt",
+      code: "subscription_auth_expired",
+      status,
+      subscriptionId,
+      message:
+        message ||
+        "ChatGPT subscription session expired. Reconnect OpenAI in Admin UI → Subscriptions.",
+    });
+  }
+  return null;
+}
+
+export function createOpenAISubscriptionFetch(input: {
+  initialAccessToken: string;
+  initialExpiresAt?: number | null;
+  subscriptionId?: string;
+  resolveSubscriptionToken?: GenerateOptions["resolveSubscriptionToken"];
+  baseFetch?: typeof fetch;
+}): typeof fetch {
+  let currentToken = input.initialAccessToken;
+  let currentExpiresAt = input.initialExpiresAt ?? null;
+  const transport = input.baseFetch ?? fetch;
+
+  const maybeRefreshToken = async (forceRefresh: boolean) => {
+    if (!input.resolveSubscriptionToken) return false;
+    const isStale =
+      forceRefresh ||
+      !currentToken ||
+      (currentExpiresAt !== null && Date.now() >= currentExpiresAt - 60_000);
+    if (!isStale) return false;
+    const refreshed = await input.resolveSubscriptionToken({
+      provider: "openai_chatgpt",
+      subscriptionId: input.subscriptionId,
+      forceRefresh,
+    });
+    if (refreshed?.accessToken) {
+      currentToken = refreshed.accessToken;
+      currentExpiresAt = refreshed.expiresAt ?? null;
+      return true;
+    }
+    return false;
+  };
+
+  return (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    await maybeRefreshToken(false);
+    const buildInit = (token: string): RequestInit => {
+      const headers = new Headers(init?.headers ?? {});
+      headers.set("Authorization", `Bearer ${token}`);
+      const nextInit: RequestInit = { ...init, headers };
+      if (typeof init?.body === "string") {
+        nextInit.body = sanitizeOpenAIChatGPTResponsesBody(init.body);
+      }
+      return nextInit;
+    };
+
+    let response = await transport(url, buildInit(currentToken));
+    if (response.status === 401 && input.resolveSubscriptionToken) {
+      const refreshed = await maybeRefreshToken(true);
+      if (refreshed) {
+        response = await transport(url, buildInit(currentToken));
+      }
+    }
+    if (!response.ok) {
+      const bodyText = await response.clone().text().catch(() => "");
+      const classified = classifyOpenAISubscriptionError(
+        response.status,
+        bodyText,
+        input.subscriptionId,
+      );
+      if (classified) throw classified;
+    }
+    return response;
+  }) as typeof fetch;
 }
 
 function textFromContent(content: LlmMessageContent): string {
@@ -455,6 +674,95 @@ export async function generate(
       { toolJsonSchema: toolParametersJsonSchema },
     );
     return { ...result, usage: normalizeUsage(result.usage) };
+  }
+
+  if (provider === "openai-chatgpt") {
+    const subscriptionId = env.OPENAI_SUBSCRIPTION_ID?.trim() || undefined;
+    const rawExpires = Number(env.OPENAI_SUBSCRIPTION_EXPIRES_AT);
+    const initialExpiresAt = Number.isFinite(rawExpires) && rawExpires > 0 ? rawExpires : null;
+    let initialAccessToken = env.OPENAI_SUBSCRIPTION_ACCESS_TOKEN?.trim() || "";
+    if (!initialAccessToken && options.resolveSubscriptionToken) {
+      const resolved = await options.resolveSubscriptionToken({
+        provider: "openai_chatgpt",
+        subscriptionId,
+        forceRefresh: false,
+      });
+      initialAccessToken = resolved?.accessToken?.trim() ?? "";
+    }
+    if (!initialAccessToken) {
+      throw createSubscriptionUsageError({
+        provider: "openai_chatgpt",
+        code: "subscription_missing",
+        subscriptionId,
+        message:
+          "OpenAI ChatGPT subscription is not connected for this agent. Connect it in Admin UI → Subscriptions.",
+      });
+    }
+    const subscriptionFetch = createOpenAISubscriptionFetch({
+      initialAccessToken,
+      initialExpiresAt,
+      subscriptionId,
+      resolveSubscriptionToken: options.resolveSubscriptionToken,
+      baseFetch: options.subscriptionFetch,
+    });
+    const openai = createOpenAI({
+      apiKey: initialAccessToken,
+      baseURL: env.OPENAI_CHATGPT_BASE_URL?.trim() || "https://api.openai.com/v1",
+      fetch: subscriptionFetch,
+    });
+    const responsesModel = openai.responses(modelName);
+    const splitMessages = splitSystemMessages(messages);
+    const promptArgs =
+      splitMessages.messages.length > 0
+        ? { messages: splitMessages.messages as any }
+        : (() => {
+            const prompt = splitMessages.system?.trim();
+            if (!prompt) {
+              throw new Error("LLM generate requires at least one non-empty message.");
+            }
+            return { prompt };
+          })();
+    const style = normalizeLlmStyle(options.llmStyle);
+    const streamResult = streamText({
+      model: responsesModel,
+      ...promptArgs,
+      maxRetries: 0,
+      ...(options.maxSteps !== undefined && Number.isFinite(options.maxSteps) && options.maxSteps > 0
+        ? { stopWhen: stepCountIs(Math.floor(options.maxSteps)) }
+        : {}),
+      tools: normalizeToolsForSdk(options.tools),
+      providerOptions: {
+        openai: {
+          store: false,
+          ...(splitMessages.system && splitMessages.messages.length > 0
+            ? { instructions: splitMessages.system }
+            : {}),
+          ...(style === "THINK" && isOpenAIReasoningModel(modelName)
+            ? { reasoningEffort: "medium" }
+            : {}),
+        },
+      },
+      abortSignal: options.abortSignal,
+    });
+    const [text, response, toolCalls, toolResults, finishReason, usage, providerMetadata] =
+      await Promise.all([
+        streamResult.text,
+        streamResult.response,
+        streamResult.toolCalls,
+        streamResult.toolResults,
+        streamResult.finishReason,
+        streamResult.usage,
+        streamResult.providerMetadata,
+      ]);
+    return {
+      text,
+      responseMessages: response?.messages,
+      toolCalls: toolCalls as unknown[],
+      toolResults: toolResults as unknown[],
+      finishReason,
+      usage: normalizeUsage(usage),
+      providerMetadata,
+    };
   }
 
   let model: any;

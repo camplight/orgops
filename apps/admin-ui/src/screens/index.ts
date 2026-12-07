@@ -14,4 +14,5 @@ export { RunnersScreen } from "./RunnersScreen";
 export { SchedulesScreen } from "./SchedulesScreen";
 export { SecretsScreen } from "./SecretsScreen";
 export { SkillsScreen } from "./SkillsScreen";
+export { SubscriptionsScreen } from "./SubscriptionsScreen";
 export { TeamsScreen } from "./TeamsScreen";

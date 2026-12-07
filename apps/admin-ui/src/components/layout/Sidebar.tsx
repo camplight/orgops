@@ -21,6 +21,7 @@ const NAV_ITEMS: { screen: Screen; label: string }[] = [
   { screen: "processes", label: "Processes" },
   { screen: "schedules", label: "Schedules" },
   { screen: "skills", label: "Skills" },
+  { screen: "subscriptions", label: "Subscriptions" },
   { screen: "secrets", label: "Secrets" },
   { screen: "api-keys", label: "API keys" },
   { screen: "agent-invites", label: "Agent invites" },

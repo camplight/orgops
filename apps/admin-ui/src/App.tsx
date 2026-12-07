@@ -22,6 +22,7 @@ import {
   RunnersScreen,
   SchedulesScreen,
   SkillsScreen,
+  SubscriptionsScreen,
   SecretsScreen,
   IntegrationKeysScreen,
   HumansScreen,
@@ -480,6 +481,11 @@ export default function App() {
         }
       }
       if (screen === "processes") data.refreshProcesses();
+      if (screen === "subscriptions") {
+        data.refreshSubscriptions();
+        data.refreshTeams();
+        data.refreshDashboard();
+      }
       if (screen === "secrets") data.refreshSecrets();
       if (screen === "api-keys") {
         data.refreshIntegrationKeys();
@@ -883,6 +889,7 @@ export default function App() {
           agents={data.agents}
           runners={data.runners}
           skills={data.skills}
+          availableModels={data.models}
           federationInstances={data.federationInstances}
           onCreateAgent={async (agent) => {
             await data.apiFetch("/api/agents", {
@@ -1445,6 +1452,23 @@ export default function App() {
       )}
 
       {activeScreen === "skills" && <SkillsScreen skills={data.skills} />}
+
+      {activeScreen === "subscriptions" && (
+        <SubscriptionsScreen
+          subscriptions={data.subscriptions}
+          agents={data.agents}
+          teams={data.teams}
+          onRefresh={data.refreshSubscriptions}
+          onCreateAgent={async (agent) => {
+            await data.apiFetch("/api/agents", {
+              method: "POST",
+              headers: data.getApiHeaders(),
+              body: JSON.stringify(agent)
+            });
+            data.refreshDashboard();
+          }}
+        />
+      )}
 
       {activeScreen === "secrets" && (
         <SecretsScreen

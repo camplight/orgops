@@ -395,4 +395,30 @@ describe("shell tool", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("strips subscription tokens from shell_run child processes", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "orgops-shell-test-"));
+    createdDirs.push(workspace);
+    const ctx = createTestContext(workspace, {
+      OPENAI_SUBSCRIPTION_ACCESS_TOKEN: "secret-siwc-access-token",
+      OPENAI_SUBSCRIPTION_ID: "sub-123",
+      OPENAI_SUBSCRIPTION_EXPIRES_AT: "9999999999999",
+      CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-secret",
+      CUSTOM_SAFE_ENV: "visible-value",
+    });
+
+    const result = (await execute(ctx, "shell_run", {
+      cmd: 'node -e "console.log(JSON.stringify({ tok: process.env.OPENAI_SUBSCRIPTION_ACCESS_TOKEN ?? null, id: process.env.OPENAI_SUBSCRIPTION_ID ?? null, exp: process.env.OPENAI_SUBSCRIPTION_EXPIRES_AT ?? null, claude: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, safe: process.env.CUSTOM_SAFE_ENV ?? null }))"',
+      cwd: workspace,
+    })) as { stdout: string; stderr: string; exitCode: number };
+
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({
+      tok: null,
+      id: null,
+      exp: null,
+      claude: null,
+      safe: "visible-value",
+    });
+  });
 });
