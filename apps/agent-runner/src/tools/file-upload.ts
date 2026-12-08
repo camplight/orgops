@@ -20,7 +20,7 @@ export async function uploadWorkspaceFile(ctx: ExecuteContext, inputPath: string
   // Check the resolved target too: a workspace symlink must not publish other files.
   const target = resolveAgentPath(ctx.agent, await realpath(path), allowed);
   const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  let bytes: Uint8Array;
+  let bytes: Uint8Array<ArrayBuffer>;
   try {
     const stat = await file.stat();
     if (!stat.isFile()) throw new Error("Only regular files can be uploaded");

@@ -15,29 +15,29 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4.1.17",
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/react": "^18.3.4",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^6.0.1",
     "autoprefixer": "^10.4.20",
     "postcss": "^8.5.13",
-    "tailwindcss": "^4.3.3",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5.5.4",
-    "vite": "8.2.4"
+    "vite": "8.4.1"
   },
   "optionalDependencies": {
-    "@rolldown/binding-darwin-arm64": "1.2.4",
-    "@rolldown/binding-linux-arm64-gnu": "1.2.4",
-    "@rolldown/binding-linux-x64-gnu": "1.2.4",
-    "@rolldown/binding-win32-x64-msvc": "1.2.4",
+    "@rolldown/binding-darwin-arm64": "1.3.4",
+    "@rolldown/binding-linux-arm64-gnu": "1.3.4",
+    "@rolldown/binding-linux-x64-gnu": "1.3.4",
+    "@rolldown/binding-win32-x64-msvc": "1.3.4",
     "lightningcss-darwin-arm64": "1.33.0",
     "lightningcss-linux-arm64-gnu": "1.33.0",
     "lightningcss-linux-x64-gnu": "1.33.0",
     "lightningcss-win32-x64-msvc": "1.33.0",
-    "@tailwindcss/oxide-darwin-arm64": "4.3.3",
-    "@tailwindcss/oxide-darwin-x64": "4.3.3",
-    "@tailwindcss/oxide-linux-arm64-gnu": "4.3.3",
-    "@tailwindcss/oxide-linux-x64-gnu": "4.3.3",
-    "@tailwindcss/oxide-win32-x64-msvc": "4.3.3"
+    "@tailwindcss/oxide-darwin-arm64": "4.3.5",
+    "@tailwindcss/oxide-darwin-x64": "4.3.5",
+    "@tailwindcss/oxide-linux-arm64-gnu": "4.3.5",
+    "@tailwindcss/oxide-linux-x64-gnu": "4.3.5",
+    "@tailwindcss/oxide-win32-x64-msvc": "4.3.5"
   }
 }
