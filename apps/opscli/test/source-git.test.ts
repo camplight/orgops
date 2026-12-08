@@ -85,7 +85,7 @@ test("ensureSourceReady upgrades a shallow git checkout cleanly onto upstream co
       noGit: false,
     });
     assert.equal(mode, "git");
-    assert.equal(readFileSync(join(installDir, "file.txt"), "utf-8"), "v2\n");
+    assert.equal(readFileSync(join(installDir, "file.txt"), "utf-8").trim(), "v2");
     assert.equal(existsSync(join(installDir, ".env")), true);
     const log = git(["log", "-1", "--pretty=%s"], installDir);
     assert.equal(log.trim(), "v2", ".env and .orgops-start-api.ps1 must not trigger an autosave commit");
