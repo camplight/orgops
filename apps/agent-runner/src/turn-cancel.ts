@@ -27,9 +27,11 @@ export type TurnCancellations = {
   begin(input: { agentName: string; channelId: string; triggerEventId: string }): ActiveTurnCancel;
   /** Cancels the running turn a Stop event names; true when it did. */
   request(event: Event): boolean;
+  /** Cancels all running turns for an agent (e.g. when the agent is stopped or removed). */
+  cancelAgent(agentName: string): number;
 };
 
-type Entry = { triggerEventId: string; controller: AbortController; turn: ActiveTurnCancel };
+type Entry = { agentName: string; triggerEventId: string; controller: AbortController; turn: ActiveTurnCancel };
 
 function stopTarget(event: Event) {
   if (event.type !== TURN_CANCEL_EVENT_TYPE || !event.channelId) return null;
@@ -40,9 +42,9 @@ function stopTarget(event: Event) {
 }
 
 /**
- * The running CLASSIC turns on this runner, one per agent and channel (the channel loop runs
- * them one at a time). A Stop event aborts the turn whose trigger it names and stops the
- * processes the turn registered; a Stop for an earlier turn is ignored.
+ * The running CLASSIC and WRAPPED turns on this runner, one per agent and channel (the channel
+ * loop runs them one at a time). A Stop event aborts the turn whose trigger it names and stops
+ * the processes the turn registered; a Stop for an earlier turn is ignored.
  */
 export function createTurnCancellations(): TurnCancellations {
   const running = new Map<string, Entry>();
@@ -87,7 +89,7 @@ export function createTurnCancellations(): TurnCancellations {
         if (running.get(key) === entry) running.delete(key);
       },
     };
-    const entry: Entry = { triggerEventId: input.triggerEventId, controller, turn };
+    const entry: Entry = { agentName: input.agentName, triggerEventId: input.triggerEventId, controller, turn };
     running.set(key, entry);
     return turn;
   }
@@ -101,7 +103,19 @@ export function createTurnCancellations(): TurnCancellations {
     return true;
   }
 
-  return { begin, request };
+  function cancelAgent(agentName: string) {
+    let cancelled = 0;
+    for (const entry of running.values()) {
+      if (entry.agentName !== agentName) continue;
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(new TurnCancelledError());
+        cancelled += 1;
+      }
+    }
+    return cancelled;
+  }
+
+  return { begin, request, cancelAgent };
 }
 
 type ListPendingEvents = (

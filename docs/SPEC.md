@@ -696,7 +696,7 @@ Presence events (bookkeeping only):
   - humans call these routes from the admin UI; agents call `agents_copy` and `agents_move`
 - turn cancellation:
   - `POST /api/agents/:name/turns/cancel` with `{ channelId }` asks the agent to stop its running
-    CLASSIC turn in that channel. The caller must be able to post in the channel and the agent
+    CLASSIC or WRAPPED turn in that channel. The caller must be able to post in the channel and the agent
     must be subscribed to it (404 otherwise). The running turn is the agent's latest
     `agent.turn.started` there with no later `agent.turn.completed` or `agent.turn.failed`
     (409 when there is none). It records `agent.turn.cancel_requested` from the caller with
@@ -948,15 +948,17 @@ Runner loop:
     the runner socket wakeup like any channel event; the runner does not poll for it. While a
     channel's turn is running, the runner fetches only `voice.*` and `agent.turn.cancel_requested`
     events there, and the turn's own late-event pulls also honor a Stop. A Stop ends the running
-    CLASSIC turn whose trigger matches its `triggerEventId`; a Stop for an earlier turn is ignored.
-    The runner aborts the model call, posts no reply it was still holding back, and stops the
+    CLASSIC or WRAPPED turn whose trigger matches its `triggerEventId`; a Stop for an earlier turn is ignored.
+    For CLASSIC turns, the runner aborts the model call, posts no reply it was still holding back, and stops the
     process group of the running `shell_run` (which reports exit code 130) and of every
     `shell_start` process started during this turn: SIGTERM, then SIGKILL after 2 s (on Windows,
     where groups are not used, only the shell process). Background
-    processes from earlier turns keep running. Once those processes exit (at most 5 s) it emits
+    processes from earlier turns keep running. For WRAPPED turns, the runner aborts the wrapped harness
+    (`session/cancel` for ACP, or SIGTERM then SIGKILL to the runtime process tree including detached descendant
+    sessions for the command harness) and suppresses any held-back reply. Once those processes exit (at most 5 s) it emits
     `agent.turn.completed` with `cancelled: true` and `noReply: true`, so their exits fall inside
     the turn and do not wake the agent. Events and tool results already posted stay. The batch
-    and any late events the turn read are acknowledged, so none is retried or starts a new turn. RLM and WRAPPED turns are not cancellable yet.
+    and any late events the turn read are acknowledged, so none is retried or starts a new turn. RLM turns are not cancellable yet.
 12. After a successful handler batch, acknowledge every triggering receipt. On
     handler failure, call `/api/events/:id/fail` for each event in the failed
     channel batch. Failure increments the receipt attempt count and requeues it

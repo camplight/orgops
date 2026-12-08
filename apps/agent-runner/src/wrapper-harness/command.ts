@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { asRecord, readPositiveInt, readString, readStringEnv } from "./config";
 import { emitWrapperEvent } from "./events";
@@ -189,6 +189,46 @@ function normalizeSidecar(
   };
 }
 
+function collectDescendantTargets(rootPid: number): { pgids: Set<number>; pids: Set<number> } {
+  const pgids = new Set<number>();
+  const pids = new Set<number>();
+  if (process.platform === "win32" || !Number.isInteger(rootPid) || rootPid <= 0) {
+    return { pgids, pids };
+  }
+  try {
+    const raw = execFileSync("ps", ["-eo", "pid=,ppid=,pgid="], {
+      encoding: "utf8",
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const childrenByParent = new Map<number, Array<{ pid: number; pgid: number }>>();
+    for (const line of raw.split("\n")) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 3) continue;
+      const pid = Number(parts[0]);
+      const ppid = Number(parts[1]);
+      const pgid = Number(parts[2]);
+      if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isInteger(pgid)) continue;
+      const list = childrenByParent.get(ppid);
+      if (list) list.push({ pid, pgid });
+      else childrenByParent.set(ppid, [{ pid, pgid }]);
+    }
+    const queue = [rootPid];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const child of childrenByParent.get(current) ?? []) {
+        if (pids.has(child.pid)) continue;
+        pids.add(child.pid);
+        if (child.pgid > 0 && child.pgid !== rootPid) pgids.add(child.pgid);
+        queue.push(child.pid);
+      }
+    }
+  } catch {
+    // Best-effort discovery for grandchildren spawned in separate sessions (setsid).
+  }
+  return { pgids, pids };
+}
+
 async function runCommand(
   commandConfig: NormalizedCommand,
   env: Record<string, string>,
@@ -215,7 +255,13 @@ async function runCommand(
     let stderr = "";
     let timedOut = false;
     let killRequested = false;
+    let settled = false;
+    let exitedCode: number | null = null;
+    let exitedSignal: NodeJS.Signals | null = null;
     let forceKillTimeout: ReturnType<typeof setTimeout> | null = null;
+    let closeGraceTimeout: ReturnType<typeof setTimeout> | null = null;
+    const trackedDescendantPgids = new Set<number>();
+    const trackedDescendantPids = new Set<number>();
     const useProcessGroup = process.platform !== "win32";
     const child = spawn(commandConfig.command, commandConfig.args ?? [], {
       cwd: commandConfig.cwd,
@@ -225,63 +271,16 @@ async function runCommand(
       windowsHide: true,
       detached: useProcessGroup,
     });
-    const killChild = (signal: NodeJS.Signals) => {
-      if (useProcessGroup && child.pid) {
-        try {
-          process.kill(-child.pid, signal);
-          return;
-        } catch {
-          // Fall back to the direct child below. The process may have exited between checks.
-        }
-      }
-      child.kill(signal);
-    };
-    const onAbort = () => {
-      killRequested = true;
-      killChild("SIGTERM");
-      forceKillTimeout = setTimeout(() => {
-        killChild("SIGKILL");
-      }, 2000);
-    };
-    if (options?.abortSignal) {
-      if (options.abortSignal.aborted) {
-        onAbort();
-      } else {
-        options.abortSignal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
-    hooks?.onSpawn?.({ pid: child.pid });
-    const timeout =
-      commandConfig.timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            killRequested = true;
-            killChild("SIGTERM");
-            forceKillTimeout = setTimeout(() => {
-              killChild("SIGKILL");
-            }, 2000);
-          }, commandConfig.timeoutMs)
-        : null;
-    child.stdout?.on("data", (chunk) => {
-      stdout += String(chunk);
-      if (stdout.length > 1_000_000) stdout = stdout.slice(-1_000_000);
-      hooks?.onStdout?.(chunk);
-    });
-    child.stderr?.on("data", (chunk) => {
-      stderr += String(chunk);
-      if (stderr.length > 1_000_000) stderr = stderr.slice(-1_000_000);
-      hooks?.onStderr?.(chunk);
-    });
-    child.on("error", (error) => {
+    const cleanupTimers = () => {
       if (timeout) clearTimeout(timeout);
       if (forceKillTimeout) clearTimeout(forceKillTimeout);
+      if (closeGraceTimeout) clearTimeout(closeGraceTimeout);
       options?.abortSignal?.removeEventListener("abort", onAbort);
-      rejectPromise(error);
-    });
-    child.on("close", (exitCode, signal) => {
-      if (timeout) clearTimeout(timeout);
-      if (forceKillTimeout) clearTimeout(forceKillTimeout);
-      options?.abortSignal?.removeEventListener("abort", onAbort);
+    };
+    const settleResult = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
       const result: CommandResult = {
         exitCode,
         signal,
@@ -297,6 +296,110 @@ async function runCommand(
         stderr,
       };
       resolvePromise(result);
+    };
+    const snapshotDescendants = () => {
+      if (!useProcessGroup || !child.pid) return;
+      const { pgids, pids } = collectDescendantTargets(child.pid);
+      for (const pgid of pgids) trackedDescendantPgids.add(pgid);
+      for (const pid of pids) trackedDescendantPids.add(pid);
+    };
+    const killTargets = (signal: NodeJS.Signals) => {
+      if (useProcessGroup) {
+        for (const pgid of trackedDescendantPgids) {
+          try {
+            process.kill(-pgid, signal);
+          } catch {
+            // Process group may already have exited.
+          }
+        }
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, signal);
+          } catch {
+            // Fall back to direct child below.
+          }
+        }
+        for (const pid of trackedDescendantPids) {
+          try {
+            process.kill(pid, signal);
+          } catch {
+            // Process may already have exited.
+          }
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // Direct child may already have exited.
+      }
+    };
+    const terminateChild = () => {
+      if (killRequested || settled) return;
+      killRequested = true;
+      // Snapshot descendant sessions (e.g. tools launched via setsid) BEFORE SIGTERM reparents them.
+      snapshotDescendants();
+      killTargets("SIGTERM");
+      forceKillTimeout = setTimeout(() => {
+        if (settled) return;
+        snapshotDescendants();
+        killTargets("SIGKILL");
+        // Guard against detached grandchildren keeping stdout/stderr pipes open after SIGKILL.
+        closeGraceTimeout = setTimeout(() => {
+          if (settled) return;
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          settleResult(exitedCode, exitedSignal ?? "SIGKILL");
+        }, 1000);
+      }, 2000);
+    };
+    const onAbort = () => {
+      terminateChild();
+    };
+    if (options?.abortSignal) {
+      if (options.abortSignal.aborted) {
+        onAbort();
+      } else {
+        options.abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    hooks?.onSpawn?.({ pid: child.pid });
+    const timeout =
+      commandConfig.timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            terminateChild();
+          }, commandConfig.timeoutMs)
+        : null;
+    child.stdout?.on("data", (chunk) => {
+      stdout += String(chunk);
+      if (stdout.length > 1_000_000) stdout = stdout.slice(-1_000_000);
+      hooks?.onStdout?.(chunk);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += String(chunk);
+      if (stderr.length > 1_000_000) stderr = stderr.slice(-1_000_000);
+      hooks?.onStderr?.(chunk);
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      rejectPromise(error);
+    });
+    child.on("exit", (exitCode, signal) => {
+      exitedCode = exitCode;
+      exitedSignal = signal;
+      if (killRequested && !settled && !closeGraceTimeout) {
+        closeGraceTimeout = setTimeout(() => {
+          if (settled) return;
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          settleResult(exitedCode, exitedSignal);
+        }, 500);
+      }
+    });
+    child.on("close", (exitCode, signal) => {
+      settleResult(exitCode, signal);
     });
   });
 }
@@ -940,7 +1043,7 @@ export const commandWrapperHarness: WrapperHarness = {
               timedOut: result?.timedOut === true,
               terminationReason: result?.terminationReason,
               state:
-                result === null
+                result === null || input.abortSignal?.aborted || result.killed
                   ? "TERMINATED"
                   : result.exitCode === 0
                     ? "EXITED"
@@ -954,6 +1057,11 @@ export const commandWrapperHarness: WrapperHarness = {
             // Process rows can disappear if operator clears runtime tables.
           });
       }
+    }
+    if (input.abortSignal?.aborted) {
+      throw input.abortSignal.reason instanceof Error
+        ? input.abortSignal.reason
+        : new Error(`Wrapped runtime cancelled for ${agent.name}.`);
     }
     if (!result) {
       throw new Error(`Wrapped runtime terminated unexpectedly for ${agent.name}.`);

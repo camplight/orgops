@@ -2,6 +2,8 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { TURN_CANCEL_EVENT_TYPE, createTurnCancellations } from "./turn-cancel";
+import { createTurnExecutor } from "./turn-executor";
 import {
   ensureWrappedAgentReady,
   parseWrappedRuntimeOutput,
@@ -821,4 +823,264 @@ describe("wrapped runtime", () => {
     expect(summary.truncated).toBe("1");
     expect(summary.envLen).toBeLessThan(500);
   });
+
+  it("cancels a running WRAPPED turn via turnCancellations and emits cancelled completion", async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), "orgops-wrapped-cancel-exec-"));
+    const emitted: Array<{ type?: string; payload?: Record<string, unknown> }> = [];
+    const pidFile = join(workspacePath, "started.pid");
+    const agent: Agent = {
+      name: "wrapped-cancel-exec",
+      workspacePath,
+      modelId: "wrapped:none",
+      desiredState: "RUNNING",
+      runtimeState: "RUNNING",
+      mode: "WRAPPED",
+      wrappedConfig: {
+        kind: "cursor",
+        runtime: {
+          command: `node -e "require('node:fs').writeFileSync(process.env.TEST_PID_FILE, String(process.pid)); setInterval(() => {}, 1000)"`,
+          env: { TEST_PID_FILE: pidFile },
+          parse: "text",
+        },
+      },
+    };
+    const triggerEvent: Event = {
+      id: "evt-wrapped-cancel-1",
+      type: "message.created",
+      payload: { text: "long running wrapped task" },
+      source: "human:boris",
+      channelId: "chan-wrapped-cancel",
+      createdAt: Date.now(),
+    };
+    const turnCancellations = createTurnCancellations();
+    const executeTurn = createTurnExecutor({
+      projectRoot: workspacePath,
+      skillRoots: [],
+      llmCallTimeoutMs: 10_000,
+      turnCancellations,
+      api: {
+        apiFetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        emitEvent: async (event) => {
+          emitted.push(event as { type?: string; payload?: Record<string, unknown> });
+        },
+        listChannels: async () => [],
+        getChannelRecord: async () => ({ id: "chan-wrapped-cancel", participants: [] }),
+        getChannelParticipationValidationError: async () => null,
+        getPackageSecretsEnv: async () => ({}),
+        ensureLifecycleChannel: async () => "lifecycle",
+      },
+    });
+
+    try {
+      const turnPromise = executeTurn(agent, [triggerEvent]);
+      const deadline = Date.now() + 5000;
+      while (!existsSync(pidFile) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(existsSync(pidFile)).toBe(true);
+
+      const requested = turnCancellations.request({
+        id: "evt-stop-1",
+        type: TURN_CANCEL_EVENT_TYPE,
+        source: "human:boris",
+        channelId: "chan-wrapped-cancel",
+        payload: {
+          targetAgentName: agent.name,
+          triggerEventId: triggerEvent.id,
+          requestedBy: "human:boris",
+        },
+      });
+      expect(requested).toBe(true);
+
+      const result = await turnPromise;
+      expect(result.handledEventIds).toEqual([triggerEvent.id]);
+      expect(emitted.some((e) => e.type === "message.created")).toBe(false);
+      expect(emitted.some((e) => e.type === "wrapper.turn.failed")).toBe(false);
+      expect(
+        emitted.some(
+          (e) =>
+            e.type === "wrapper.turn.completed" &&
+            e.payload?.cancelled === true &&
+            e.payload?.emittedMessage === false,
+        ),
+      ).toBe(true);
+      expect(
+        emitted.some(
+          (e) =>
+            e.type === "agent.turn.completed" &&
+            e.payload?.runtime === "wrapped" &&
+            e.payload?.cancelled === true &&
+            e.payload?.noReply === true,
+        ),
+      ).toBe(true);
+    } finally {
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "kills detached descendant sessions (setsid) when a wrapped command turn is cancelled",
+    async () => {
+      const workspacePath = mkdtempSync(join(tmpdir(), "orgops-wrapped-cancel-setsid-"));
+      const childPidFile = join(workspacePath, "detached.pid");
+      const agent: Agent = {
+        name: "wrapped-cancel-setsid",
+        workspacePath,
+        modelId: "wrapped:none",
+        desiredState: "RUNNING",
+        runtimeState: "RUNNING",
+        mode: "WRAPPED",
+        wrappedConfig: {
+          kind: "cursor",
+          runtime: {
+            command: `node -e "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'inherit' }); fs.writeFileSync(process.env.TEST_PID_FILE, String(child.pid)); setInterval(() => {}, 1000);"`,
+            env: { TEST_PID_FILE: childPidFile },
+            parse: "text",
+          },
+        },
+      };
+      const triggerEvent: Event = {
+        id: "evt-wrapped-setsid-1",
+        type: "message.created",
+        payload: { text: "spawn detached tool" },
+        source: "human:boris",
+        channelId: "chan-wrapped-setsid",
+        createdAt: Date.now(),
+      };
+      const controller = new AbortController();
+      let detachedPid = 0;
+
+      try {
+        const turnPromise = runWrappedAgentTurn(
+          {
+            projectRoot: workspacePath,
+            api: {
+              emitEvent: async () => {},
+              getPackageSecretsEnv: async () => ({}),
+            },
+          },
+          agent,
+          [triggerEvent],
+          { abortSignal: controller.signal },
+        );
+        const deadline = Date.now() + 5000;
+        while (!existsSync(childPidFile) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect(existsSync(childPidFile)).toBe(true);
+        detachedPid = Number(readFileSync(childPidFile, "utf8").trim());
+        expect(detachedPid).toBeGreaterThan(0);
+
+        controller.abort(new Error("user stopped wrapped turn"));
+        await expect(turnPromise).rejects.toThrow("user stopped wrapped turn");
+
+        const exitDeadline = Date.now() + 3000;
+        let alive = true;
+        while (Date.now() < exitDeadline) {
+          try {
+            process.kill(detachedPid, 0);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          } catch {
+            alive = false;
+            break;
+          }
+        }
+        expect(alive).toBe(false);
+      } finally {
+        if (detachedPid > 0) {
+          try {
+            process.kill(detachedPid, "SIGKILL");
+          } catch {}
+        }
+        rmSync(workspacePath, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "suppresses output when a cancelled wrapped command traps SIGTERM and exits 0",
+    async () => {
+      const workspacePath = mkdtempSync(join(tmpdir(), "orgops-wrapped-cancel-trap-"));
+      const readyFile = join(workspacePath, "ready");
+      const emitted: Array<{ type?: string; payload?: Record<string, unknown> }> = [];
+      const agent: Agent = {
+        name: "wrapped-cancel-trap",
+        workspacePath,
+        modelId: "wrapped:none",
+        desiredState: "RUNNING",
+        runtimeState: "RUNNING",
+        mode: "WRAPPED",
+        wrappedConfig: {
+          kind: "custom",
+          runtime: {
+            command: `node -e "process.on('SIGTERM', () => { process.stdout.write('held-back reply'); process.exit(0); }); require('node:fs').writeFileSync(process.env.TEST_READY_FILE, 'ok'); setInterval(() => {}, 1000)"`,
+            env: { TEST_READY_FILE: readyFile },
+            parse: "text",
+          },
+        },
+      };
+      const triggerEvent: Event = {
+        id: "evt-wrapped-trap-1",
+        type: "message.created",
+        payload: { text: "trap sigterm" },
+        source: "human:boris",
+        channelId: "chan-wrapped-trap",
+        createdAt: Date.now(),
+      };
+      const turnCancellations = createTurnCancellations();
+      const executeTurn = createTurnExecutor({
+        projectRoot: workspacePath,
+        skillRoots: [],
+        llmCallTimeoutMs: 10_000,
+        turnCancellations,
+        api: {
+          apiFetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+          emitEvent: async (event) => {
+            emitted.push(event as { type?: string; payload?: Record<string, unknown> });
+          },
+          listChannels: async () => [],
+          getChannelRecord: async () => ({ id: "chan-wrapped-trap", participants: [] }),
+          getChannelParticipationValidationError: async () => null,
+          getPackageSecretsEnv: async () => ({}),
+          ensureLifecycleChannel: async () => "lifecycle",
+        },
+      });
+
+      try {
+        const turnPromise = executeTurn(agent, [triggerEvent]);
+        const deadline = Date.now() + 5000;
+        while (!existsSync(readyFile) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect(existsSync(readyFile)).toBe(true);
+
+        expect(
+          turnCancellations.request({
+            id: "evt-stop-trap",
+            type: TURN_CANCEL_EVENT_TYPE,
+            source: "human:boris",
+            channelId: "chan-wrapped-trap",
+            payload: {
+              targetAgentName: agent.name,
+              triggerEventId: triggerEvent.id,
+              requestedBy: "human:boris",
+            },
+          }),
+        ).toBe(true);
+
+        await turnPromise;
+        expect(emitted.some((e) => e.type === "message.created")).toBe(false);
+        expect(
+          emitted.some(
+            (e) =>
+              e.type === "agent.turn.completed" &&
+              e.payload?.cancelled === true &&
+              e.payload?.noReply === true,
+          ),
+        ).toBe(true);
+      } finally {
+        rmSync(workspacePath, { recursive: true, force: true });
+      }
+    },
+  );
 });
