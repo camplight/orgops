@@ -10,5 +10,15 @@ memory/
 .release-tmp
 .agent-runner-id
 .opscli-output.log
+.opscli-backups/
+.opscli-toolchain.json
+.opscli-source.json
+.orgops-runtime/
+.orgops-start-*.ps1
+.orgops-run-*.sh
+.orgops-launch-stack.ps1
+.orgops-launch-stack.sh
+.orgops-*.log
+opscli-*.exe
 **/.vitepress/cache
 **/.astro

@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { InstallComponent } from "./components";
 import { isTruthyEnv } from "./env-flag";
 import { runChecked } from "./exec";
+import { loadState, sameInstallPath } from "./runtime-state";
 import { envWithToolchain, nodeCommandForInstall, servicePathValue } from "./toolchain";
 
 const COMPONENT_START_ARGS: Record<InstallComponent, string[]> = {
@@ -50,6 +51,53 @@ function shellQuote(value: string) {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+function psQuote(value: string) {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function processIsAlive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function servicePidPath(installDir: string, component: InstallComponent) {
+  return resolve(installDir, ".orgops-runtime", `${componentSlug(component)}.service.json`);
+}
+
+export function loadStoredServicePid(installDir: string, component: InstallComponent): number | null {
+  const file = servicePidPath(installDir, component);
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf-8")) as { pid?: number };
+    return typeof parsed.pid === "number" && Number.isFinite(parsed.pid) && parsed.pid > 0
+      ? parsed.pid
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadServicePid(installDir: string, component: InstallComponent): number | null {
+  const pid = loadStoredServicePid(installDir, component);
+  return pid && processIsAlive(pid) ? pid : null;
+}
+
+export function clearServicePid(installDir: string, component: InstallComponent) {
+  rmSync(servicePidPath(installDir, component), { force: true });
+}
+
+function killWindowsPidTree(pid: number) {
+  spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+    shell: false,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+}
+
 function serviceEnvironment(installDir: string): Record<string, string> {
   return {
     PATH: servicePathValue(installDir),
@@ -71,12 +119,17 @@ function runBestEffort(command: string, args: string[]) {
 
 function runSchtasks(args: string[]) {
   const result = spawnSync("schtasks", args, {
-    stdio: "inherit",
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
     shell: false,
     env: process.env,
+    windowsHide: true,
   });
   if (result.status !== 0) {
-    throw new Error(`schtasks ${args.join(" ")} failed with status ${result.status}`);
+    const detail = `${result.stderr ?? ""}${result.stdout ?? ""}`.trim();
+    throw new Error(
+      `schtasks ${args.join(" ")} failed with status ${result.status}${detail ? `: ${detail}` : ""}`
+    );
   }
 }
 
@@ -86,6 +139,79 @@ function runSchtasksBestEffort(args: string[]) {
   } catch {
     // Best effort for cleanup and re-registration steps.
   }
+}
+
+export function parseWindowsTaskScriptPath(schtasksVerboseOutput: string): string | null {
+  const quotedMatch = schtasksVerboseOutput.match(/-File\s+"([^"]+?\.orgops-start-[^"]+?\.ps1)"/i);
+  if (quotedMatch?.[1]) return quotedMatch[1].trim();
+  const bareMatch = schtasksVerboseOutput.match(/-File\s+(\S+?\.orgops-start-\S+?\.ps1)/i);
+  if (bareMatch?.[1]) return bareMatch[1].trim();
+  return null;
+}
+
+function queryWindowsTaskVerbose(taskName: string) {
+  return spawnSync("schtasks", ["/Query", "/TN", taskName, "/FO", "LIST", "/V"], {
+    encoding: "utf-8",
+    shell: false,
+    windowsHide: true,
+  });
+}
+
+export function parseMacosPlistWorkingDir(plistContents: string): string | null {
+  const match = plistContents.match(/<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/i);
+  if (!match?.[1]) return null;
+  return match[1]
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&")
+    .trim();
+}
+
+export function parseSystemdWorkingDir(unitContents: string): string | null {
+  const match = unitContents.match(/^\s*WorkingDirectory=(.+)$/m);
+  return match?.[1]?.trim() || null;
+}
+
+export function detectWindowsScheduledTaskInstallDir(): string | null {
+  if (process.platform !== "win32" || isServiceDryRun() || isTruthyEnv(process.env.ORGOPS_OPSCLI_INSTALL_SMOKE_MOCK)) {
+    return null;
+  }
+  const components: InstallComponent[] = ["api", "runner", "user-ui", "admin-ui"];
+  for (const component of components) {
+    const result = queryWindowsTaskVerbose(windowsTaskNameFor(component));
+    if (result.status !== 0) continue;
+    const scriptPath = parseWindowsTaskScriptPath(`${result.stdout ?? ""}\n${result.stderr ?? ""}`);
+    if (!scriptPath) continue;
+    const dir = dirname(scriptPath);
+    if (existsSync(dir)) return resolve(dir);
+  }
+  return null;
+}
+
+export function detectInstalledServiceDir(): string | null {
+  if (isServiceDryRun() || isTruthyEnv(process.env.ORGOPS_OPSCLI_INSTALL_SMOKE_MOCK)) {
+    return null;
+  }
+  if (process.platform === "win32") {
+    return detectWindowsScheduledTaskInstallDir();
+  }
+  const components: InstallComponent[] = ["api", "runner", "user-ui", "admin-ui"];
+  for (const component of components) {
+    const artifactPath = serviceArtifactPath(process.cwd(), component);
+    if (!existsSync(artifactPath)) continue;
+    try {
+      const body = readFileSync(artifactPath, "utf-8");
+      const dir =
+        process.platform === "darwin"
+          ? parseMacosPlistWorkingDir(body)
+          : parseSystemdWorkingDir(body);
+      if (dir && existsSync(dir)) return resolve(dir);
+    } catch {
+      // Ignore unreadable service artifacts.
+    }
+  }
+  return null;
 }
 
 export function componentSlug(component: InstallComponent) {
@@ -193,22 +319,30 @@ function writeMacosPlist(installDir: string, component: InstallComponent) {
   return { label, plistPath };
 }
 
-function writeWindowsScript(installDir: string, component: InstallComponent) {
+export function renderWindowsServiceScript(installDir: string, component: InstallComponent) {
   const slug = componentSlug(component);
-  const taskName = windowsTaskNameFor(component);
-  const scriptPath = serviceArtifactPath(installDir, component);
   const nodeCommand = nodeCommandForInstall(installDir);
-  const argumentList = COMPONENT_START_ARGS[component]
-    .map((arg) => `"${arg.replace(/"/g, '`"')}"`)
-    .join(", ");
+  const argumentList = COMPONENT_START_ARGS[component].map(psQuote).join(", ");
   const env = serviceEnvironment(installDir);
-  const script = [
-    '$ErrorActionPreference = "Stop"',
-    ...Object.entries(env).map(([key, value]) => `$env:${key} = "${value.replace(/"/g, '""')}"`),
-    `Set-Location -Path "${installDir.replace(/"/g, '""')}"`,
-    `Start-Process -FilePath "${nodeCommand.replace(/"/g, '""')}" -ArgumentList @(${argumentList}) -WorkingDirectory "${installDir.replace(/"/g, '""')}" -WindowStyle Hidden`,
+  const runtimeDir = resolve(installDir, ".orgops-runtime");
+  const pidFile = servicePidPath(installDir, component);
+  const outLog = join(installDir, `.orgops-${slug}.log`);
+  const errLog = join(installDir, `.orgops-${slug}.err.log`);
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    ...Object.entries(env).map(([key, value]) => `$env:${key} = ${psQuote(value)}`),
+    `Set-Location -Path ${psQuote(installDir)}`,
+    `New-Item -ItemType Directory -Path ${psQuote(runtimeDir)} -Force | Out-Null`,
+    `$proc = Start-Process -FilePath ${psQuote(nodeCommand)} -ArgumentList @(${argumentList}) -WorkingDirectory ${psQuote(installDir)} -WindowStyle Hidden -RedirectStandardOutput ${psQuote(outLog)} -RedirectStandardError ${psQuote(errLog)} -PassThru`,
+    `@{ pid = $proc.Id; component = ${psQuote(component)}; managedBy = 'service' } | ConvertTo-Json -Compress | Set-Content -Path ${psQuote(pidFile)} -Encoding UTF8`,
     "",
   ].join("\n");
+}
+
+function writeWindowsScript(installDir: string, component: InstallComponent) {
+  const taskName = windowsTaskNameFor(component);
+  const scriptPath = serviceArtifactPath(installDir, component);
+  const script = renderWindowsServiceScript(installDir, component);
   writeFileSync(scriptPath, script, "utf-8");
   return { taskName, scriptPath };
 }
@@ -243,8 +377,13 @@ function writeSystemdUnit(installDir: string, component: InstallComponent) {
   return { serviceName, servicePath };
 }
 
-export function registerAutostartServices(installDir: string, components: InstallComponent[]) {
+export function registerAutostartServices(
+  installDir: string,
+  components: InstallComponent[],
+  options?: { startNow?: boolean }
+) {
   if (components.length === 0) return [] as string[];
+  const startNow = options?.startNow !== false;
   envWithToolchain(installDir);
 
   if (process.platform === "darwin") {
@@ -255,8 +394,10 @@ export function registerAutostartServices(installDir: string, components: Instal
       if (!isServiceDryRun()) {
         runBestEffort("launchctl", ["bootout", `gui/${uid}/${label}`]);
         runBestEffort("launchctl", ["bootout", `gui/${uid}`, plistPath]);
-        runChecked("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
-        runChecked("launchctl", ["enable", `gui/${uid}/${label}`]);
+        if (startNow) {
+          runChecked("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
+          runChecked("launchctl", ["enable", `gui/${uid}/${label}`]);
+        }
       }
       messages.push(`LaunchAgent for ${component} registered at ${plistPath}`);
     }
@@ -268,19 +409,53 @@ export function registerAutostartServices(installDir: string, components: Instal
     for (const component of components) {
       const { taskName, scriptPath } = writeWindowsScript(installDir, component);
       if (!isServiceDryRun()) {
-        runSchtasksBestEffort(["/Delete", "/TN", taskName, "/F"]);
-        runSchtasks([
-          "/Create",
-          "/SC",
-          "ONLOGON",
-          "/TN",
-          taskName,
-          "/TR",
-          `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${scriptPath}"`,
-          "/F",
-        ]);
+        const existingQuery = queryWindowsTaskVerbose(taskName);
+        const existingScript =
+          existingQuery.status === 0
+            ? parseWindowsTaskScriptPath(`${existingQuery.stdout ?? ""}\n${existingQuery.stderr ?? ""}`)
+            : null;
+        const alreadyPointsToScript = Boolean(existingScript && sameInstallPath(existingScript, scriptPath));
+        try {
+          runSchtasks([
+            "/Create",
+            "/SC",
+            "ONLOGON",
+            "/TN",
+            taskName,
+            "/TR",
+            `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${scriptPath}"`,
+            "/F",
+          ]);
+        } catch (error) {
+          const message = String(error);
+          if (alreadyPointsToScript && /access is denied/i.test(message)) {
+            messages.push(
+              `Scheduled task ${taskName} kept existing registration (updated launcher script ${scriptPath})`
+            );
+            if (startNow && !isTruthyEnv(process.env.ORGOPS_OPSCLI_SKIP_SERVICE_RUN)) {
+              const existingPid = loadStoredServicePid(installDir, component);
+              if (existingPid) {
+                killWindowsPidTree(existingPid);
+                clearServicePid(installDir, component);
+              }
+              runSchtasks(["/Run", "/TN", taskName]);
+            }
+            continue;
+          }
+          if (/access is denied/i.test(message)) {
+            throw new Error(
+              `Failed to register Windows Scheduled Task ${taskName} (Access is denied). Re-run from an elevated PowerShell/Terminal (Run as Administrator) or run without --register-service. (${message})`
+            );
+          }
+          throw error;
+        }
       }
-      if (!isServiceDryRun() && !isTruthyEnv(process.env.ORGOPS_OPSCLI_SKIP_SERVICE_RUN)) {
+      if (startNow && !isServiceDryRun() && !isTruthyEnv(process.env.ORGOPS_OPSCLI_SKIP_SERVICE_RUN)) {
+        const existingPid = loadStoredServicePid(installDir, component);
+        if (existingPid) {
+          killWindowsPidTree(existingPid);
+          clearServicePid(installDir, component);
+        }
         runSchtasks(["/Run", "/TN", taskName]);
       }
       messages.push(`Scheduled task ${taskName} registered with script ${scriptPath}`);
@@ -298,7 +473,7 @@ export function registerAutostartServices(installDir: string, components: Instal
   if (!isServiceDryRun()) {
     runChecked("systemctl", ["--user", "daemon-reload"]);
     for (const serviceName of unitNames) {
-      runChecked("systemctl", ["--user", "enable", "--now", serviceName]);
+      runChecked("systemctl", startNow ? ["--user", "enable", "--now", serviceName] : ["--user", "enable", serviceName]);
     }
   }
   return messages;
@@ -347,8 +522,20 @@ export function controlAutostartServices(
     for (const component of components) {
       const taskName = windowsTaskNameFor(component);
       if (!isServiceDryRun()) {
-        if (action === "stop" || action === "restart") runSchtasksBestEffort(["/End", "/TN", taskName]);
-        if (action === "start" || action === "restart") runSchtasks(["/Run", "/TN", taskName]);
+        if (action === "stop" || action === "restart") {
+          const servicePid = loadStoredServicePid(installDir, component);
+          if (servicePid) {
+            killWindowsPidTree(servicePid);
+            clearServicePid(installDir, component);
+          }
+          runSchtasksBestEffort(["/End", "/TN", taskName]);
+        }
+        if (action === "start" || action === "restart") {
+          const livePid = action === "start" ? loadServicePid(installDir, component) : null;
+          if (!livePid) {
+            runSchtasks(["/Run", "/TN", taskName]);
+          }
+        }
       }
       messages.push(`Scheduled task ${taskName}: ${action}`);
     }
@@ -398,24 +585,34 @@ export function getAutostartServicesStatus(components: InstallComponent[], insta
     return components.map((component) => {
       const taskName = windowsTaskNameFor(component);
       const scriptPath = serviceArtifactPath(resolvedInstallDir, component);
+      const livePid = loadServicePid(resolvedInstallDir, component);
       if (isServiceDryRun()) {
         return {
           component,
           registered: existsSync(scriptPath),
-          running: false,
+          running: Boolean(livePid),
           detail: existsSync(scriptPath) ? "launcher script present (dry run)" : "launcher script missing (dry run)",
         };
       }
       const result = spawnSync("schtasks", ["/Query", "/TN", taskName, "/FO", "LIST"], {
         encoding: "utf-8",
         shell: false,
+        windowsHide: true,
       });
       const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+      const taskRunning = /Status:\s+Running/i.test(output);
+      const running = Boolean(livePid) || taskRunning;
+      const statusLine = output.split(/\r?\n/).find((line) => /^Status:/i.test(line));
       return {
         component,
         registered: result.status === 0,
-        running: /Status:\s+Running/i.test(output),
-        detail: result.status === 0 ? output.split(/\r?\n/).find((line) => /^Status:/i.test(line)) ?? "registered" : "task missing",
+        running,
+        detail:
+          result.status === 0
+            ? livePid
+              ? `running (pid ${livePid})`
+              : statusLine ?? "registered"
+            : "task missing",
       };
     });
   }
@@ -444,6 +641,50 @@ export function getAutostartServicesStatus(components: InstallComponent[], insta
   });
 }
 
+export function registeredServiceComponentsForInstall(
+  installDir: string,
+  components: InstallComponent[]
+): InstallComponent[] {
+  const resolvedInstallDir = resolve(installDir);
+  const state = loadState();
+  const matched = new Set<InstallComponent>();
+  if (sameInstallPath(state.installDir, resolvedInstallDir) && Array.isArray(state.serviceComponents)) {
+    for (const component of components) {
+      if (state.serviceComponents.includes(component)) matched.add(component);
+    }
+  }
+
+  for (const component of components) {
+    if (matched.has(component)) continue;
+    const artifactPath = serviceArtifactPath(resolvedInstallDir, component);
+    if (process.platform === "win32") {
+      if (isServiceDryRun()) {
+        if (existsSync(artifactPath)) matched.add(component);
+        continue;
+      }
+      const query = queryWindowsTaskVerbose(windowsTaskNameFor(component));
+      if (query.status !== 0) continue;
+      const scriptPath = parseWindowsTaskScriptPath(`${query.stdout ?? ""}\n${query.stderr ?? ""}`);
+      if (scriptPath && sameInstallPath(scriptPath, artifactPath)) {
+        matched.add(component);
+      } else if (!scriptPath && existsSync(artifactPath)) {
+        matched.add(component);
+      }
+      continue;
+    }
+
+    if (!existsSync(artifactPath)) continue;
+    try {
+      const body = readFileSync(artifactPath, "utf-8");
+      if (body.includes(resolvedInstallDir)) matched.add(component);
+    } catch {
+      // Ignore unreadable artifacts.
+    }
+  }
+
+  return components.filter((component) => matched.has(component));
+}
+
 export function unregisterAutostartServices(installDir: string, components: InstallComponent[]) {
   if (components.length === 0) return [] as string[];
 
@@ -470,9 +711,14 @@ export function unregisterAutostartServices(installDir: string, components: Inst
       const taskName = windowsTaskNameFor(component);
       const scriptPath = serviceArtifactPath(installDir, component);
       if (!isServiceDryRun()) {
+        const servicePid = loadStoredServicePid(installDir, component);
+        if (servicePid) {
+          killWindowsPidTree(servicePid);
+        }
         runSchtasksBestEffort(["/End", "/TN", taskName]);
         runSchtasksBestEffort(["/Delete", "/TN", taskName, "/F"]);
       }
+      clearServicePid(installDir, component);
       rmSync(scriptPath, { force: true });
       messages.push(`Scheduled task ${taskName} deleted`);
     }

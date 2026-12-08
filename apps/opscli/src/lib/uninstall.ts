@@ -22,7 +22,7 @@ function componentsToRemove(raw: string | undefined): InstallComponent[] {
 }
 
 function preserveData(installDir: string) {
-  const keep = [".env", ".orgops-data", "files", ".opscli-backups"];
+  const keep = [".env", ".orgops-data", "files", ".opscli-backups", ".agent-runner-id"];
   const preserveRoot = resolve(installDir, "..", `.orgops-preserved-${Date.now()}`);
   const preserved: string[] = [];
   mkdirSync(preserveRoot, { recursive: true });

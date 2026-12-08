@@ -54,7 +54,7 @@ output (`{ ok, command, result | error }`).
 | `opscli component add` / `remove` | Change installed components |
 | `opscli service register` / `unregister` | Add or remove auto-start per component |
 | `opscli service start` / `stop` / `restart` / `status` | Control registered OS services |
-| `opscli shortcut create` | Desktop shortcut for the user UI or admin UI |
+| `opscli shortcut create` | Desktop shortcut to start OrgOps (`--target stack`) or open User/Admin UI |
 | `opscli uninstall` | Stop and remove; keeps `.env`, `.orgops-data`, `files`, backups unless `--purge-data` |
 | `opscli chat [--goal "..."]` | Agentic chat mode |
 
@@ -62,10 +62,49 @@ Most commands accept `--dir <path>` to target a specific installation.
 
 ## Upgrades
 
-`opscli upgrade` backs up `.orgops-data`, `files` and `.env`, stops the selected
-components, updates and restarts the ones that were running. For git installs with local
-changes it first creates an autosave commit, then rebases onto the requested ref
-(`--ref`).
+`opscli upgrade` works across Windows, macOS, and Linux. It locates an existing
+installation (via `--dir`, saved OpsCLI state, the current working directory, `~/orgops`,
+or registered OS services), stops running components and waits for file handles to close,
+backs up `.orgops-data`, `files`, `.env`, and `.agent-runner-id`, updates the code and
+dependencies, refreshes registered services and any existing stack shortcut, and restarts
+only the components that were running. For git installs with local changes it first
+creates an autosave commit (excluding OpsCLI backups and runtime artifacts), then rebases
+onto the requested ref (`--ref`).
+
+### Upgrading an existing Windows installation & Desktop launcher
+
+Download `opscli-windows.exe` from
+[GitHub Releases](https://github.com/camplight/orgops/releases) and run from PowerShell:
+
+```powershell
+# Auto-detect existing install (or pass --dir explicitly) and create/refresh the Desktop shortcut
+.\opscli-windows.exe upgrade --dir "$env:USERPROFILE\orgops" --create-shortcut
+
+# If the existing install was unpacked from a release archive (no .git folder)
+.\opscli-windows.exe upgrade --dir "$env:USERPROFILE\orgops" --no-git --create-shortcut
+```
+
+OpsCLI stops running OrgOps Windows Scheduled Tasks and lingering `node.exe` processes for
+that installation before backing up SQLite data and running `npm ci`, updates the
+`.orgops-start-*.ps1` launcher scripts with PID tracking and log files, and restarts the
+components that were running. Pass `--register-service` to also register Windows Scheduled
+Tasks when upgrading a manual install (run PowerShell as Administrator if Windows denies
+`schtasks` registration).
+
+### Starting OrgOps from the Desktop shortcut
+
+Pass `--create-shortcut` to `install` or `upgrade`, or run:
+
+```bash
+opscli shortcut create --target stack --dir /path/to/orgops
+```
+
+This creates a cross-platform Desktop launcher (`OrgOps Start.vbs` on Windows,
+`OrgOps Start.command` on macOS, `orgops-start.desktop` on Linux) pinned to the install's
+managed Node toolchain. Double-clicking it starts the OrgOps components cleanly (without a
+visible console window on Windows) and opens both the **User UI** (`http://localhost:4190`)
+and **Admin UI** (`http://localhost:4173`) in your preferred browser (**Brave > Chrome >
+Edge**, falling back to the system default browser).
 
 ## Auto-start services
 

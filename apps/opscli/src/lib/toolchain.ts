@@ -55,8 +55,9 @@ function managedNpmPath(rootDir: string) {
 
 function downloadFile(url: string, outputPath: string) {
   return new Promise<void>((resolveDone, reject) => {
-    const request = get(url, (response) => {
+    const request = get(url, { headers: { "User-Agent": "orgops-opscli" } }, (response) => {
       if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+        response.resume();
         downloadFile(response.headers.location, outputPath).then(resolveDone, reject);
         return;
       }
