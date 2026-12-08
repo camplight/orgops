@@ -8,7 +8,11 @@ import { registerServiceAction, unregisterServiceAction } from "../src/lib/lifec
 import { loadState, saveState } from "../src/lib/runtime-state.ts";
 import {
   getAutostartServicesStatus,
+  parseMacosPlistWorkingDir,
+  parseSystemdWorkingDir,
+  parseWindowsTaskScriptPath,
   registerAutostartServices,
+  renderWindowsServiceScript,
   serviceArtifactPath,
   unregisterAutostartServices,
 } from "../src/lib/service.ts";
@@ -102,4 +106,66 @@ test("service register merges components instead of replacing them", () => {
     assert.deepEqual(removed.serviceComponents, ["api"]);
     writeFileSync(resolve(home, "keep.txt"), "ok");
   });
+});
+
+test("renderWindowsServiceScript safely quotes spaced paths, redirects logs, and records service PID", () => {
+  withTempHome((home) => {
+    const installDir = mkdtempSync(join(home, "John Doe OrgOps "));
+    writeInstallToolchain(installDir, {
+      mode: "managed",
+      nodeVersion: "22.20.0",
+      rootDir: resolve(home, "John Doe Toolchains", "node-v22.20.0-win-x64"),
+      nodePath: resolve(home, "John Doe Toolchains", "node-v22.20.0-win-x64", "node.exe"),
+      npmPath: resolve(home, "John Doe Toolchains", "node-v22.20.0-win-x64", "npm.cmd"),
+    });
+    const script = renderWindowsServiceScript(installDir, "api");
+    assert.match(script, /WindowStyle Hidden/);
+    assert.match(script, /-WorkingDirectory '.*John Doe OrgOps [^']+'/);
+    assert.match(script, /\$env:PATH = '/);
+    assert.match(script, /-RedirectStandardOutput '.*\.orgops-api\.log'/);
+    assert.match(script, /-RedirectStandardError '.*\.orgops-api\.err\.log'/);
+    assert.match(script, /-PassThru/);
+    assert.match(script, /api\.service\.json/);
+    assert.doesNotMatch(script, /npm run /);
+  });
+});
+
+test("parseWindowsTaskScriptPath extracts script path across localized schtasks output", () => {
+  const englishOutput = [
+    "TaskName:                             \\OrgOpsApi",
+    'Task To Run:                          powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\\Users\\John Doe\\orgops\\.orgops-start-api.ps1"',
+    "Status:                               Ready",
+  ].join("\r\n");
+  assert.equal(
+    parseWindowsTaskScriptPath(englishOutput),
+    "C:\\Users\\John Doe\\orgops\\.orgops-start-api.ps1"
+  );
+
+  const nonEnglishOutput = [
+    "Задача:                               \\OrgOpsRunner",
+    "Команда:                              powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\orgops\\.orgops-start-runner.ps1",
+    "Статус:                               Готово",
+  ].join("\r\n");
+  assert.equal(
+    parseWindowsTaskScriptPath(nonEnglishOutput),
+    "C:\\orgops\\.orgops-start-runner.ps1"
+  );
+});
+
+test("parseMacosPlistWorkingDir and parseSystemdWorkingDir extract installDir across platforms", () => {
+  const plist = [
+    "<dict>",
+    "<key>WorkingDirectory</key>",
+    "<string>/Users/alice/orgops &amp; tools</string>",
+    "</dict>",
+  ].join("\n");
+  assert.equal(parseMacosPlistWorkingDir(plist), "/Users/alice/orgops & tools");
+
+  const unit = [
+    "[Service]",
+    "Type=simple",
+    "WorkingDirectory=/home/alice/orgops",
+    "ExecStart=/home/alice/.orgops/toolchains/node/bin/node apps/api/src/server.ts",
+  ].join("\n");
+  assert.equal(parseSystemdWorkingDir(unit), "/home/alice/orgops");
 });

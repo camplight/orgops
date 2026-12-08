@@ -186,7 +186,9 @@ try {
   writeFileSync(resolve(installDir, ".env"), "ORGOPS_ADMIN_USER=admin\n", "utf-8");
   writeFileSync(resolve(installDir, ".orgops-data", "seed.txt"), "seed\n", "utf-8");
   writeFileSync(resolve(installDir, "files", "seed.txt"), "seed\n", "utf-8");
+  writeFileSync(resolve(installDir, ".agent-runner-id"), "smoke-runner-id\n", "utf-8");
 
+  run(binaryPath, ["shortcut", "create", "--target", "stack", "--dir", installDir], smokeEnv);
   run(binaryPath, ["upgrade", "--dir", installDir, "--no-restart", "--no-git"], smokeEnv);
 
   const backupsDir = resolve(installDir, ".opscli-backups");
@@ -195,6 +197,7 @@ try {
   if (backupArtifacts.length === 0) {
     fail("Missing expected upgrade backup artifact under .opscli-backups");
   }
+  assertPath(resolve(installDir, ".agent-runner-id"), "preserved .agent-runner-id after upgrade");
 
   run(binaryPath, ["component", "remove", "--dir", installDir, "--components", "admin-ui"], smokeEnv);
   run(binaryPath, ["component", "add", "--dir", installDir, "--components", "admin-ui", "--no-git"], smokeEnv);
@@ -227,6 +230,9 @@ try {
     }
     if (process.platform === "win32" && !body.includes("WindowStyle Hidden")) {
       fail(`Expected hidden-window start in ${artifact}`);
+    }
+    if (process.platform === "win32" && !body.includes(".service.json")) {
+      fail(`Expected service PID tracking in ${artifact}`);
     }
   }
   run(binaryPath, ["service", "status", "--dir", installDir, "--components", "api,runner,admin-ui,user-ui"], smokeEnv);

@@ -4,9 +4,10 @@ import { request as httpsRequest } from "node:https";
 import { spawn, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { npmCommandForHost } from "./exec";
+import { resolveSpawnCommand } from "./exec";
 import { openUrlInBrowser } from "./browser";
 import { loadState } from "./runtime-state";
+import { envWithToolchain, npmCommandForInstall } from "./toolchain";
 
 export const ADMIN_UI_URL = "http://localhost:4173";
 
@@ -61,13 +62,16 @@ export async function startAndOpenAdminUi(options?: { installDir?: string; openB
     const logPath = resolve(runtimeDir, "admin-ui.log");
     const outFd = openSync(logPath, "a");
     const errFd = openSync(logPath, "a");
-    const child = spawn(npmCommandForHost(), ["run", "start:admin-ui:preview:env"], {
+    const npmCommand = npmCommandForInstall(installDir);
+    const resolved = resolveSpawnCommand(npmCommand, ["run", "start:admin-ui:preview:env"]);
+    const child = spawn(resolved.command, resolved.args, {
       cwd: installDir,
       detached: true,
       stdio: ["ignore", outFd, errFd],
-      env: process.env,
-      shell: process.platform === "win32",
+      env: envWithToolchain(installDir),
+      shell: resolved.shell,
       windowsHide: true,
+      windowsVerbatimArguments: resolved.windowsVerbatimArguments,
     });
     closeSync(outFd);
     closeSync(errFd);

@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { commandAvailable, runChecked } from "./exec";
 import { isTruthyEnv } from "./env-flag";
 
@@ -8,6 +10,31 @@ export type GitEnsureResult = {
   skipped: boolean;
   hint: string;
 };
+
+function ensureWindowsGitOnPath() {
+  if (process.platform !== "win32") return false;
+  const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+  const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const localAppData = process.env.LOCALAPPDATA || "";
+  const candidates = [
+    join(programFiles, "Git", "cmd"),
+    join(programFiles, "Git", "bin"),
+    join(programFilesX86, "Git", "cmd"),
+    ...(localAppData ? [join(localAppData, "Programs", "Git", "cmd")] : []),
+  ];
+  for (const dir of candidates) {
+    if (!existsSync(join(dir, "git.exe"))) continue;
+    const currentPath = process.env.PATH ?? process.env.Path ?? "";
+    const entries = currentPath.split(delimiter).map((part) => part.trim().toLowerCase());
+    if (!entries.includes(dir.toLowerCase())) {
+      const nextPath = currentPath ? `${dir}${delimiter}${currentPath}` : dir;
+      process.env.PATH = nextPath;
+      process.env.Path = nextPath;
+    }
+    return true;
+  }
+  return false;
+}
 
 function tryInstallGit() {
   if (isTruthyEnv(process.env.ORGOPS_OPSCLI_INSTALL_SMOKE_MOCK)) return false;
@@ -29,6 +56,7 @@ function tryInstallGit() {
         "--accept-package-agreements",
         "--accept-source-agreements",
       ]);
+      ensureWindowsGitOnPath();
       return commandAvailable("git");
     }
     if (process.platform === "linux") {
@@ -49,6 +77,7 @@ function tryInstallGit() {
 
 export function ensureGit(options?: { required?: boolean }): GitEnsureResult {
   const required = options?.required !== false;
+  ensureWindowsGitOnPath();
   if (!required) {
     return {
       ok: true,

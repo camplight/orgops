@@ -7,6 +7,7 @@ import {
   ensureGeneratedInstallEnv,
   generateMasterKey,
   parseSimpleEnv,
+  writeMergedEnvFile,
 } from "../src/lib/env.ts";
 
 test("first install writes a generated working .env instead of .env.example", () => {
@@ -45,4 +46,33 @@ test("first install writes a generated working .env instead of .env.example", ()
 test("generated master keys are 32-byte base64", () => {
   const key = generateMasterKey();
   assert.equal(Buffer.from(key, "base64").length, 32);
+});
+
+test("writeMergedEnvFile preserves existing comments, CRLF endings, and Windows paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "orgops-env-merge-"));
+  try {
+    const envPath = join(dir, ".env");
+    writeFileSync(
+      envPath,
+      "# Personal Windows OrgOps config\r\nPORT=9100\r\nORGOPS_RUNNER_NAME=My Windows PC\r\nOPENAI_API_KEY=sk-test\r\n",
+      "utf-8"
+    );
+    writeMergedEnvFile(envPath, {
+      ORGOPS_OPSCLI_NODE_PATH: "C:\\Users\\John Doe\\.orgops\\toolchains\\node-v22.20.0-win-x64\\node.exe",
+      ORGOPS_RUNNER_NAME: "Updated # Home PC",
+    });
+    const raw = readFileSync(envPath, "utf-8");
+    assert.match(raw, /^# Personal Windows OrgOps config\r\n/);
+    assert.match(raw, /PORT=9100\r\n/);
+    assert.match(raw, /OPENAI_API_KEY=sk-test\r\n/);
+    const parsed = parseSimpleEnv(raw);
+    assert.equal(
+      parsed.ORGOPS_OPSCLI_NODE_PATH,
+      "C:\\Users\\John Doe\\.orgops\\toolchains\\node-v22.20.0-win-x64\\node.exe"
+    );
+    assert.equal(parsed.ORGOPS_RUNNER_NAME, "Updated # Home PC");
+    assert.equal(parsed.PORT, "9100");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

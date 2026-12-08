@@ -1037,7 +1037,7 @@ Audit events are emitted around tool/process operations and RLM execution.
 
 - deterministic commands:
   - `install` (source checkout/archive + managed toolchain + `npm ci` + component-scoped build/config)
-  - `upgrade` (safety backup + component-scoped stop/update + optional restart)
+  - `upgrade` (auto-detects existing install directory from `--dir`, saved state, current directory, `~/orgops`, or registered OS services across Windows/macOS/Linux; stops running components/services and waits for handles to release before backing up `.orgops-data`, `files`, `.env`, and `.agent-runner-id`; updates source + toolchain + dependencies/builds; refreshes registered services without premature restart and refreshes existing desktop stack shortcuts; supports `--register-service` and `--create-shortcut`; and optionally restarts only components that were running)
   - `uninstall` (stop components + unregister services + remove install, preserving data by default)
   - `component add` / `component remove` for post-install component changes
   - `doctor` (host prerequisite report; git is optional)
@@ -1047,7 +1047,7 @@ Audit events are emitted around tool/process operations and RLM execution.
   - `service register` to register/start OS-specific auto-start per component (`api`, `runner`, `user-ui`, `admin-ui`) without install/upgrade
   - `service unregister` to remove OS-specific auto-start per component without install/upgrade
   - `service start` / `service stop` / `service restart` / `service status` for registered OS services
-  - `shortcut create` to create a cross-OS desktop shortcut for `user-ui` or `admin-ui` without install/upgrade
+  - `shortcut create` to create a cross-OS desktop shortcut for `stack` (starts OrgOps and opens both `user-ui` and `admin-ui`), `user-ui`, or `admin-ui` without install/upgrade
   - install/upgrade support runner bootstrap via:
     - explicit `--runner-api-url` + `--runner-token` (+ optional `--runner-name`)
     - invite bootstrap URL from `GET /api/runners/invites/:token`
@@ -1059,13 +1059,15 @@ Audit events are emitted around tool/process operations and RLM execution.
 - install writes `.opscli-toolchain.json` plus a generated working `.env` (random `ORGOPS_MASTER_KEY`, runner token, and admin password, plus local API URL/port). It does not copy `.env.example`. Existing `.env` keys are left unchanged; generated admin credentials are printed once when created
 - install also writes `.env` path hints for the Node/npm runtime used by services; by default OpsCLI downloads a private Node toolchain under `~/.orgops/toolchains`, with `ORGOPS_OPSCLI_USE_SYSTEM_TOOLCHAIN=1` as an explicit system-toolchain override
 - git is the default source mode so installed OrgOps is a local repository for agent workflows; if git is missing, OpsCLI tries to install it, and `--no-git` opts into a GitHub source archive path instead
-- git upgrades checkpoint dirty trees with a local autosave commit, then rebase local changes onto the requested upstream ref
-- uninstall preserves `.env`, `.orgops-data`, `files`, and `.opscli-backups` unless `--purge-data` is passed
+- git upgrades write OpsCLI runtime/backup patterns to `.git/info/exclude` before checkpointing dirty trees with a local autosave commit, then rebase local changes onto the requested upstream ref (or check out tags/commits directly)
+- archive (`--no-git`) upgrades stage mutable state (`.env`, `.orgops-data`, `files`, `.agent-runner-id`, `.opscli-toolchain.json`, `.opscli-backups`, `.orgops-runtime`) outside `installDir` and replace directory contents in place without removing `installDir` itself (avoiding Windows CWD/Explorer `EBUSY` failures)
+- uninstall preserves `.env`, `.orgops-data`, `files`, `.agent-runner-id`, and `.opscli-backups` unless `--purge-data` is passed
 - auto-start registration is OS-specific per-user login services that run from source with a managed Node PATH and no visible windows:
   - macOS LaunchAgent (`ProcessType=Background`)
   - Linux systemd user service
-  - Windows Scheduled Task (`WindowStyle Hidden`)
-- `start` / `stop` / `restart` / `status` prefer registered OS services when a component is in `serviceComponents`, otherwise they use detached PID-file processes
+  - Windows Scheduled Task (`WindowStyle Hidden`, single-quoted PowerShell launcher script with log redirection to `.orgops-<component>.log`/`.err.log` and PID tracking in `.orgops-runtime/<component>.service.json`)
+- `start` / `stop` / `restart` / `status` prefer registered OS services for the target `installDir`, otherwise they use detached PID-file processes; across Windows, macOS, and Linux, live OrgOps `node` processes for `installDir` (including legacy/manual runs without PID files) are also detected and stopped cleanly before upgrades
+- browser launches (`start`, `restart`, `install --register-service`, `admin open`, and the desktop stack shortcut) open all started UIs (`user-ui` and `admin-ui`) preferring `Brave > Chrome > Edge`, falling back to the OS default browser; `--create-shortcut` / `shortcut create --target stack` creates a cross-platform desktop launcher (`OrgOps Start.vbs` + `.orgops-launch-stack.ps1` on Windows, `OrgOps Start.command` on macOS, `orgops-start.desktop` + `.orgops-launch-stack.sh` on Linux) pinned to the install's managed Node toolchain
 
 Security note: wrapped `source`, `setup.command`, and `runtime.command` are host code execution. Native orgops agents and opscli should treat GitHub-derived wrapper recipes as privileged changes and should prefer explicit user approval or trusted repo allowlists before enabling them on shared hosts.
 

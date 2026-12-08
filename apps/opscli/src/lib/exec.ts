@@ -5,19 +5,44 @@ export function npmCommandForHost() {
 }
 
 function quoteWindowsArg(value: string) {
-  if (!/[\s"]/.test(value)) return value;
+  if (!value) return '""';
+  if (!/[\s"&|<>^()]/.test(value)) return value;
   return `"${value.replace(/"/g, '""')}"`;
 }
 
-function usesWindowsShell(command: string) {
+export function usesWindowsShell(command: string) {
   return process.platform === "win32" && (/\.(cmd|bat)$/i.test(command) || /^(npm|npx)$/i.test(command));
 }
 
+export function buildWindowsCmdLine(command: string, args: string[]) {
+  const quotedCommand = quoteWindowsArg(command);
+  const quotedArgs = args.map(quoteWindowsArg);
+  return [quotedCommand, ...quotedArgs].join(" ");
+}
+
+export function resolveSpawnCommand(command: string, args: string[]) {
+  if (usesWindowsShell(command)) {
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", `"${buildWindowsCmdLine(command, args)}"`],
+      shell: false,
+      windowsVerbatimArguments: true,
+    };
+  }
+  return {
+    command,
+    args,
+    shell: false,
+    windowsVerbatimArguments: false,
+  };
+}
+
 function spawnCommand(command: string, args: string[], extra: SpawnSyncOptions) {
-  const shell = usesWindowsShell(command);
-  return spawnSync(command, shell ? args.map(quoteWindowsArg) : args, {
+  const resolved = resolveSpawnCommand(command, args);
+  return spawnSync(resolved.command, resolved.args, {
     ...extra,
-    shell,
+    shell: resolved.shell,
+    windowsVerbatimArguments: resolved.windowsVerbatimArguments,
   });
 }
 

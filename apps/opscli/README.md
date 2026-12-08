@@ -11,7 +11,7 @@
 `opscli` command surface:
 
 - `opscli install [--dir <path>] [--repo <url>] [--ref <git-ref>] [--components <csv>] [--runner-api-url <url>] [--runner-token <token>] [--runner-name <name>] [--runner-invite-url <url>] [--register-service] [--create-shortcut] [--no-git] [--no-open] [--yes] [--json]`
-- `opscli upgrade [--dir <path>] [--repo <url>] [--ref <git-ref>] [--components <csv>] [--runner-api-url <url>] [--runner-token <token>] [--runner-name <name>] [--runner-invite-url <url>] [--no-restart] [--no-git]`
+- `opscli upgrade [--dir <path>] [--repo <url>] [--ref <git-ref>] [--components <csv>] [--runner-api-url <url>] [--runner-token <token>] [--runner-name <name>] [--runner-invite-url <url>] [--register-service] [--create-shortcut] [--no-restart] [--no-git]`
 - `opscli uninstall [--dir <path>] [--components <csv>] [--purge-data]`
 - `opscli component add --components <csv> [--dir <path>] [--register-service] [--no-git]`
 - `opscli component remove --components <csv> [--dir <path>] [--purge-data]`
@@ -23,7 +23,7 @@
 - `opscli service register [--dir <path>] [--components <csv>]`
 - `opscli service unregister [--dir <path>] [--components <csv>]`
 - `opscli service start|stop|restart|status [--dir <path>] [--components <csv>]`
-- `opscli shortcut create [--target user-ui|admin-ui] [--url <url>]`
+- `opscli shortcut create [--target stack|user-ui|admin-ui] [--dir <path>] [--components <csv>] [--url <url>]`
 - `opscli admin open [--dir <path>]`
 - `opscli admin stop [--dir <path>]`
 - `opscli admin status [--dir <path>]`
@@ -46,10 +46,12 @@ When `runner` is installed/upgraded, OpsCLI can bootstrap config from either:
 - `--runner-invite-url <url>` (recommended secure flow from Admin UI runner invite)
 - explicit `--runner-api-url` + `--runner-token` (+ optional `--runner-name`)
 
-During `upgrade`, OpsCLI creates a safety backup of `.orgops-data`/`files`/`.env` (if present), updates selected components, and optionally restarts only components that were running before upgrade.
-For git installs, upgrade creates an automatic local checkpoint commit when the source tree is dirty, then rebases local changes on top of the requested upstream ref.
+During `upgrade`, OpsCLI locates the existing installation (`--dir`, saved `~/.orgops/opscli-state.json`, current directory, `./orgops`, `~/orgops`, or existing OS services across Windows/macOS/Linux), stops running components/services (including untracked OrgOps processes for that install) and waits for file locks to clear, creates a safety backup of `.orgops-data`/`files`/`.env`/`.agent-runner-id` (if present), updates selected components, refreshes any registered OS services (without premature restart) and any existing stack desktop shortcut, and optionally restarts only components that were running before upgrade.
+For git installs, upgrade excludes OpsCLI runtime/backup artifacts in `.git/info/exclude`, creates an automatic local checkpoint commit when the source tree has genuine local changes, then rebases local changes on top of the requested upstream ref (or checks out tags/commits directly). For `--no-git` archive installs, mutable state is preserved outside `installDir` and restored in place without unlinking `installDir` itself.
 
-`uninstall` stops components, unregisters services, and preserves `.env`, `.orgops-data`, `files`, and `.opscli-backups` by default. Pass `--purge-data` to delete runtime data too. `component add` and `component remove` provide explicit post-install component changes.
+When launching UIs (`start`, `restart`, `install --register-service`, `admin open`, or the desktop stack launcher created by `--create-shortcut` / `shortcut create --target stack`), OpsCLI opens both `user-ui` and `admin-ui` (whichever are included) using the first installed browser in priority order: **Brave > Chrome > Edge**, falling back to the OS default browser.
+
+`uninstall` stops components, unregisters services, and preserves `.env`, `.orgops-data`, `files`, `.agent-runner-id`, and `.opscli-backups` by default. Pass `--purge-data` to delete runtime data too. `component add` and `component remove` provide explicit post-install component changes.
 
 `service register` / `service unregister` / `service start` / `service stop` / `service restart` / `service status` operate per component and can target any subset of `api`, `runner`, `user-ui`, `admin-ui`. Without `--components`, OpsCLI defaults to saved service components, then installed components, then the default component set.
 

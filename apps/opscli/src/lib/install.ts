@@ -1,16 +1,17 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isTruthyEnv } from "./env-flag";
 import { runChecked } from "./exec";
 import { ensureGit } from "./git";
 import { checkHostTools } from "./prereqs";
 import {
-  createUserUiShortcut,
-  createWindowsStackLauncherShortcut,
-  openUrlInBrowser,
+  createStackLauncherShortcut,
+  openUrlsInBrowser,
 } from "./browser";
+import { ADMIN_UI_URL } from "./admin-ui";
 import { registerAutostartServices } from "./service";
-import { loadState, saveState } from "./runtime-state";
+import { loadState, sameInstallPath, saveState } from "./runtime-state";
 import {
   formatComponents,
   includesComponent,
@@ -24,7 +25,7 @@ import {
 } from "./runner-bootstrap";
 import { ensureGeneratedInstallEnv } from "./env";
 import { ensureManagedToolchain, envWithToolchain, npmCommandForInstall } from "./toolchain";
-import { ensureSourceReady } from "./source";
+import { ensureSourceReady, readGitOriginUrl } from "./source";
 
 export const USER_UI_URL = "http://localhost:4190";
 
@@ -64,9 +65,29 @@ function buildSelectedComponents(installDir: string, components: InstallComponen
   }
 }
 
+async function installNodeDependencies(npmPath: string, installDir: string, env: NodeJS.ProcessEnv) {
+  const npmArgs = existsSync(resolve(installDir, "package-lock.json")) ? ["ci"] : ["install"];
+  try {
+    runChecked(npmPath, npmArgs, { cwd: installDir, env });
+  } catch (error) {
+    const message = String(error);
+    const isWindowsLockError = process.platform === "win32" && /\b(EPERM|EBUSY|ENOTEMPTY)\b/i.test(message);
+    if (!isWindowsLockError) throw error;
+    await delay(2_000);
+    try {
+      runChecked(npmPath, npmArgs, { cwd: installDir, env });
+    } catch (retryError) {
+      throw new Error(
+        `Dependency install failed because files inside ${installDir}\\node_modules are locked by another process. Close any running OrgOps/Node terminals or editors using this directory and retry. (${String(retryError)})`
+      );
+    }
+  }
+}
+
 export async function runInstall(rawOptions: InstallOptions) {
   const installDir = resolve(rawOptions.installDir ?? "orgops");
-  const repoUrl = rawOptions.repoUrl ?? DEFAULT_REPO_URL;
+  const existingOrigin = !rawOptions.noGit ? readGitOriginUrl(installDir) : null;
+  const repoUrl = rawOptions.repoUrl ?? existingOrigin ?? DEFAULT_REPO_URL;
   const repoRef = rawOptions.repoRef ?? DEFAULT_REPO_REF;
   const components = parseComponentsArg(rawOptions.components);
   const smokeMockEnabled = isTruthyEnv(process.env.ORGOPS_OPSCLI_INSTALL_SMOKE_MOCK);
@@ -84,7 +105,7 @@ export async function runInstall(rawOptions: InstallOptions) {
   } else {
     const toolchain = await ensureManagedToolchain(installDir);
     const env = envWithToolchain(installDir);
-    runChecked(toolchain.npmPath, ["ci"], { cwd: installDir, env });
+    await installNodeDependencies(toolchain.npmPath, installDir, env);
     buildSelectedComponents(installDir, components);
   }
 
@@ -105,26 +126,29 @@ export async function runInstall(rawOptions: InstallOptions) {
   }
 
   let shortcutPath = "";
-  if (rawOptions.createShortcut && includesComponent(components, "user-ui")) {
+  if (rawOptions.createShortcut) {
     if (smokeMockEnabled) {
       shortcutPath = createMockShortcut(installDir);
-    } else if (process.platform === "win32") {
-      shortcutPath = createWindowsStackLauncherShortcut({
+    } else {
+      shortcutPath = createStackLauncherShortcut({
         installDir,
         componentsCsv: components.join(","),
       });
-    } else {
-      shortcutPath = createUserUiShortcut(USER_UI_URL);
     }
   }
 
   const prior = loadState();
+  const priorMatches = sameInstallPath(prior.installDir, installDir);
   const serviceRegistered = rawOptions.registerService
     ? true
-    : Boolean(prior.serviceRegistered);
+    : priorMatches
+      ? Boolean(prior.serviceRegistered)
+      : false;
   const serviceComponents = rawOptions.registerService
     ? components
-    : (Array.isArray(prior.serviceComponents) ? prior.serviceComponents : []);
+    : priorMatches && Array.isArray(prior.serviceComponents)
+      ? prior.serviceComponents
+      : [];
   saveState({
     ...prior,
     installDir,
@@ -142,7 +166,10 @@ export async function runInstall(rawOptions: InstallOptions) {
     rawOptions.yes !== true &&
     rawOptions.openBrowser !== false;
   if (shouldOpenBrowser) {
-    openUrlInBrowser(USER_UI_URL);
+    const urlsToOpen: string[] = [];
+    if (includesComponent(components, "user-ui")) urlsToOpen.push(USER_UI_URL);
+    if (includesComponent(components, "admin-ui")) urlsToOpen.push(ADMIN_UI_URL);
+    if (urlsToOpen.length > 0) openUrlsInBrowser(urlsToOpen);
   }
 
   return {
