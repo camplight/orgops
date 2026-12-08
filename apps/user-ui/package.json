@@ -21,13 +21,13 @@
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^6.0.1",
     "typescript": "^5.5.4",
-    "vite": "8.2.4"
+    "vite": "8.4.1"
   },
   "optionalDependencies": {
-    "@rolldown/binding-darwin-arm64": "1.2.4",
-    "@rolldown/binding-linux-arm64-gnu": "1.2.4",
-    "@rolldown/binding-linux-x64-gnu": "1.2.4",
-    "@rolldown/binding-win32-x64-msvc": "1.2.4",
+    "@rolldown/binding-darwin-arm64": "1.4.0",
+    "@rolldown/binding-linux-arm64-gnu": "1.4.0",
+    "@rolldown/binding-linux-x64-gnu": "1.4.0",
+    "@rolldown/binding-win32-x64-msvc": "1.4.0",
     "lightningcss-darwin-arm64": "1.33.0",
     "lightningcss-linux-arm64-gnu": "1.33.0",
     "lightningcss-linux-x64-gnu": "1.33.0",
