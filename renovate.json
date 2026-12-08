@@ -21,6 +21,11 @@
       "groupSlug": "all-non-major"
     },
     {
+      "description": "Bump npm override ranges directly so lockfile-only updates do not trigger npm EOVERRIDE",
+      "matchDepTypes": ["overrides"],
+      "rangeStrategy": "bump"
+    },
+    {
       "description": "Node 22 / npm 10 are pinned on purpose (Dockerfile, devEngines, CI); Node 20 in the opscli/release matrices is a deliberate compatibility check",
       "matchPackageNames": ["node", "npm"],
       "matchUpdateTypes": ["major"],
