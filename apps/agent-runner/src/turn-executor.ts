@@ -136,7 +136,7 @@ type CreateTurnExecutorInput = {
   projectRoot: string;
   skillRoots: Array<{ path: string }>;
   llmCallTimeoutMs: number;
-  // Running CLASSIC turns; a Stop event the runner fetches cancels the turn it names.
+  // Running CLASSIC and WRAPPED turns; a Stop event the runner fetches cancels the turn it names.
   turnCancellations?: TurnCancellations;
   runtimeAuth?: {
     apiBaseUrl?: string;
@@ -597,8 +597,8 @@ export async function reconcileLateInjectedMessages(input: {
 }
 
 export function createTurnExecutor(input: CreateTurnExecutorInput) {
-  // `cancel` is set for CLASSIC turns a participant may stop; see executeTurn below. The caller may
-  // pass the set that collects handled events, so a stopped turn still reports the ones it read.
+  // `cancel` is set for CLASSIC and WRAPPED turns a participant may stop; see executeTurn below.
+  // The caller may pass the set that collects handled events, so a stopped turn still reports the ones it read.
   const runTurn = async (
     agent: Agent,
     events: Event[],
@@ -654,6 +654,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         events,
         { abortSignal },
       );
+      abortSignal?.throwIfAborted();
       await emitTurnEvent("agent.turn.completed", { runtime: "wrapped" });
       return done();
     }
@@ -1720,13 +1721,15 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
   return async function executeTurn(agent: Agent, events: Event[]) {
     const triggerEvent = events[events.length - 1];
     const channelId = triggerEvent?.channelId;
-    if (!triggerEvent || !channelId || (agent.mode ?? "CLASSIC") !== "CLASSIC") {
+    const mode = agent.mode ?? "CLASSIC";
+    if (!triggerEvent || !channelId || (mode !== "CLASSIC" && mode !== "WRAPPED")) {
       return runTurn(agent, events);
     }
     if (!input.turnCancellations) return runTurn(agent, events);
-    // A participant may stop a CLASSIC turn (POST /api/agents/:name/turns/cancel records a Stop
-    // event; the runner hands it to turnCancellations). The model call is aborted, held-back
-    // replies are dropped, the turn's processes are stopped, and the batch counts as handled.
+    // A participant may stop a CLASSIC or WRAPPED turn (POST /api/agents/:name/turns/cancel or
+    // POST /api/channels/:id/stop records a Stop event; the runner hands it to turnCancellations).
+    // The model call or wrapped runtime is aborted, held-back replies are dropped, the turn's
+    // processes are stopped, and the batch counts as handled.
     const cancel = input.turnCancellations.begin({
       agentName: agent.name,
       channelId,
@@ -1747,6 +1750,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           payload: {
             triggerEventId: triggerEvent.id,
             eventCount: events.length,
+            ...(mode === "WRAPPED" ? { runtime: "wrapped" } : {}),
             cancelled: true,
             noReply: true,
           },

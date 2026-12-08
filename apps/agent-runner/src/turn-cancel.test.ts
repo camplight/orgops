@@ -74,6 +74,18 @@ describe("turn cancellations", () => {
     expect(turns.request(stop("pip", "c", "t2"))).toBe(true);
     expect(second.signal.aborted).toBe(true);
   });
+
+  it("cancelAgent aborts all running turns for one agent across channels", () => {
+    const turns = createTurnCancellations();
+    const pipOne = turns.begin({ agentName: "pip", channelId: "c1", triggerEventId: "t1" });
+    const pipTwo = turns.begin({ agentName: "pip", channelId: "c2", triggerEventId: "t2" });
+    const ann = turns.begin({ agentName: "ann", channelId: "c1", triggerEventId: "t3" });
+    expect(turns.cancelAgent("pip")).toBe(2);
+    expect(pipOne.signal.aborted).toBe(true);
+    expect(pipTwo.signal.aborted).toBe(true);
+    expect(ann.signal.aborted).toBe(false);
+    expect(turns.cancelAgent("pip")).toBe(0);
+  });
 });
 
 describe("busy channel fetch", () => {

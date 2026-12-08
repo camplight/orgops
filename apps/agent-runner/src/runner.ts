@@ -314,6 +314,7 @@ async function pollAgent(
     state.bootstrappedAgentKeys.delete(agent.name);
     clearAgentIntentWatch(state.intentWatch, agent.name);
     maintenanceLoop.clearAgent(agent.name);
+    turnCancellations.cancelAgent(agent.name);
     await realtimeVoice.endAgentCalls(agent.name);
     if ((agent.mode ?? "CLASSIC") === "WRAPPED") {
       await stopWrappedAgentRuntime(agent.name);
@@ -494,6 +495,7 @@ async function reconcileRemovedAgents(activeAgents: Agent[]) {
     state.bootstrappedAgentKeys.delete(agentName);
     clearAgentIntentWatch(state.intentWatch, agentName);
     maintenanceLoop.clearAgent(agentName);
+    turnCancellations.cancelAgent(agentName);
     await realtimeVoice.endAgentCalls(agentName, "agent_removed");
     await stopWrappedAgentRuntime(agentName);
   }
