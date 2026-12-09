@@ -318,6 +318,43 @@ export type AgentInvite = {
   inviteLink?: string;
 };
 
+export type SubscriptionProvider =
+  | "openai_chatgpt"
+  | "anthropic_credits"
+  | "anthropic_claude_code"
+  | "google_gemini_credits";
+
+export type ProviderSubscription = {
+  id: string;
+  provider: SubscriptionProvider;
+  label: string;
+  scopeType: "public" | "team" | "human" | "private";
+  scopeId?: string | null;
+  accountId?: string | null;
+  accountEmail?: string | null;
+  status: "ACTIVE" | "NEEDS_REAUTH" | "RATE_LIMITED" | "ERROR";
+  expiresAt?: number | null;
+  lastError?: string | null;
+  lastVerifiedAt?: number | null;
+  syncedModels: string[];
+  createdByHumanId?: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type SubscriptionGuides = {
+  canUseLocalCallback: boolean;
+  instanceOrigin: string;
+  onlineRunnerCount: number;
+  providers: Record<string, Record<string, unknown>>;
+};
+
+export type ModelOption = {
+  id: string;
+  provider: string;
+  name: string;
+};
+
 export type Screen =
   | "dashboard"
   | "agents"
@@ -331,6 +368,7 @@ export type Screen =
   | "processes"
   | "schedules"
   | "skills"
+  | "subscriptions"
   | "secrets"
   | "api-keys"
   | "agent-invites"

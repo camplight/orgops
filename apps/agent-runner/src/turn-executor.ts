@@ -3,7 +3,10 @@ import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import {
   generate,
+  isSubscriptionProvider,
+  isSubscriptionUsageError,
   normalizeLlmStyle,
+  type GenerateOptions,
   type GenerateResult,
   type LlmMessage,
   type LlmMessageContent,
@@ -1265,6 +1268,45 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       });
       return true;
     };
+    const resolveSubscriptionToken: GenerateOptions["resolveSubscriptionToken"] = async (req) => {
+      const subscriptionId = req.subscriptionId || injectionEnv.OPENAI_SUBSCRIPTION_ID;
+      if (!subscriptionId) return null;
+      const res = await input.api.apiFetch(
+        `/api/subscriptions/${encodeURIComponent(subscriptionId)}/refresh`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-orgops-agent-name": agent.name,
+          },
+          body: JSON.stringify({ forceRefresh: req.forceRefresh === true }),
+        },
+      );
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => null)) as
+        | { accessToken?: string; expiresAt?: number | null }
+        | null;
+      if (!data?.accessToken) return null;
+      injectionEnv.OPENAI_SUBSCRIPTION_ACCESS_TOKEN = data.accessToken;
+      if (data.expiresAt) {
+        injectionEnv.OPENAI_SUBSCRIPTION_EXPIRES_AT = String(data.expiresAt);
+      }
+      return { accessToken: data.accessToken, expiresAt: data.expiresAt ?? null };
+    };
+
+    const reportSubscriptionError = async (error: unknown) => {
+      if (!isSubscriptionUsageError(error)) return;
+      const subscriptionId = error.subscriptionId || injectionEnv.OPENAI_SUBSCRIPTION_ID;
+      if (!subscriptionId) return;
+      await input.api
+        .apiFetch(`/api/subscriptions/${encodeURIComponent(subscriptionId)}/report-error`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code: error.code, message: error.message }),
+        })
+        .catch(() => {});
+    };
+
     for (let attempt = 1; attempt <= maxModelAttempts; attempt += 1) {
       abortSignal?.throwIfAborted();
       pendingMessages = [];
@@ -1284,6 +1326,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             openaiCompatibleReasoningEffort:
               agent.openaiCompatibleReasoningEffort ?? undefined,
             env: injectionEnv,
+            resolveSubscriptionToken,
             ...(abortSignal ? { abortSignal } : {}),
             pullMessages: async () => {
               // A Stop aborts the model call through abortSignal; nothing more to inject.
@@ -1307,6 +1350,10 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       } catch (error) {
         // A cancelled turn is not retried.
         if (abortSignal?.aborted) throw error;
+        if (isSubscriptionUsageError(error)) {
+          await reportSubscriptionError(error);
+          throw error;
+        }
         if (
           !imagesUnsupported &&
           !imageRetryUsed &&
@@ -1346,6 +1393,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           metadata: {
             attempt,
             finishReason: result.finishReason ?? "unknown",
+            ...(isSubscriptionProvider(agent.modelId) ? { authMode: "subscription" } : {}),
           },
         });
         await emitContextWindowTelemetry({
@@ -1602,6 +1650,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
                   openaiCompatibleReasoningEffort:
                     agent.openaiCompatibleReasoningEffort ?? undefined,
                   env: injectionEnv,
+                  resolveSubscriptionToken,
                   abortSignal: abortSignal
                     ? AbortSignal.any([abortSignal, AbortSignal.timeout(finalSummaryTimeoutMs)])
                     : AbortSignal.timeout(finalSummaryTimeoutMs),
@@ -1619,7 +1668,11 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
                 purpose: "turn",
                 triggerEventId: triggerEvent.id,
                 usage: summary.usage,
-                metadata: { attempt, finalSummary: true },
+                metadata: {
+                  attempt,
+                  finalSummary: true,
+                  ...(isSubscriptionProvider(agent.modelId) ? { authMode: "subscription" } : {}),
+                },
               });
             }
             const text = summary.text?.trim();

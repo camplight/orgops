@@ -928,6 +928,30 @@ const coreEventShapes: EventShapeDefinition[] = [
     payloadSchema: z.record(z.string(), z.unknown()),
   },
   {
+    type: "audit.subscription.connected",
+    description: "Audit record when a provider subscription is connected or updated.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
+    type: "audit.subscription.refreshed",
+    description: "Audit record when a provider subscription token is refreshed.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
+    type: "audit.subscription.disconnected",
+    description: "Audit record when a provider subscription is disconnected.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
+    type: "audit.subscription.error",
+    description: "Audit record when a provider subscription encounters a quota or auth error.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
     type: "audit.sensitive_message.revealed",
     description: "Audit record for revealing encrypted sensitive message content.",
     source: "core",

@@ -17,7 +17,11 @@ const MIN_WAKE_ON_OUTPUT_DEBOUNCE_MS = 250;
 const MAX_WAKE_ON_OUTPUT_DEBOUNCE_MS = 60_000;
 const PROVIDER_SECRET_ENV_KEYS = [
   "OPENAI_API_KEY",
+  "OPENAI_SUBSCRIPTION_ACCESS_TOKEN",
+  "OPENAI_SUBSCRIPTION_ID",
+  "OPENAI_SUBSCRIPTION_EXPIRES_AT",
   "ANTHROPIC_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
   "OPENROUTER_API_KEY",
   "MISTRAL_API_KEY",
   "LIQUID_API_KEY",
@@ -35,6 +39,14 @@ const RUNNER_INTERNAL_SECRET_ENV_KEYS = [
   "ORGOPS_SECRET_ENCRYPTION_KEY",
   "ORGOPS_MASTER_KEY",
   "ORGOPS_SESSION_SECRET",
+] as const;
+// Subscription OAuth tokens are injected by OrgOps for LLM/wrapper runtimes only and must never
+// leak into agent shell_run processes via /api/secrets/env unless explicitly allowlisted by policy.
+const SUBSCRIPTION_INTERNAL_ENV_KEYS = [
+  "OPENAI_SUBSCRIPTION_ACCESS_TOKEN",
+  "OPENAI_SUBSCRIPTION_ID",
+  "OPENAI_SUBSCRIPTION_EXPIRES_AT",
+  "CLAUDE_CODE_OAUTH_TOKEN",
 ] as const;
 const BASE_SHELL_ENV_KEYS = new Set([
   "PATH",
@@ -112,6 +124,16 @@ export function buildShellEnv(input: {
       key in input.injectionEnv && (allowedPatterns.length === 0 || allowedByPolicy);
     const passedExplicitly = key in input.explicitEnv;
     if (!allowedByPolicy && !passedByInjection && !passedExplicitly) {
+      delete mergedEnv[key];
+    }
+  }
+
+  // Always strip subscription OAuth tokens from shell_run (even when present in injectionEnv)
+  // unless explicitly allowlisted by shellEnvPolicy.allowedKeys or passed explicitly.
+  for (const key of SUBSCRIPTION_INTERNAL_ENV_KEYS) {
+    const allowedByPolicy = isExplicitlyAllowed(key);
+    const passedExplicitly = key in input.explicitEnv;
+    if (!allowedByPolicy && !passedExplicitly) {
       delete mergedEnv[key];
     }
   }

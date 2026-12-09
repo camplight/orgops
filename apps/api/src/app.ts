@@ -55,6 +55,7 @@ import { registerSkillsRoutes } from "./routes/skills";
 import { registerMarketplaceRoutes } from "./routes/marketplace";
 import { registerMeetingRoutes } from "./routes/meetings";
 import { registerSecretsRoutes } from "./routes/secrets";
+import { registerSubscriptionRoutes } from "./routes/subscriptions";
 import { registerWsRoutes, type WsServerMessage } from "./routes/ws";
 import { registerHumansRoutes } from "./routes/humans";
 import { registerRunnersRoutes } from "./routes/runners";
@@ -108,6 +109,8 @@ export type AppConfig = {
   realtimeFetch?: typeof fetch;
   /** Overrides the HTTP client used to sync live provider pricing (tests). */
   billingPriceFetch?: typeof fetch;
+  /** Overrides the HTTP client used for provider subscription OAuth & key verification (tests). */
+  subscriptionFetch?: typeof fetch;
 };
 
 type AppEnv = {
@@ -980,6 +983,17 @@ export function createApp(config: AppConfig = {}) {
     },
   });
 
+  const subscriptions = registerSubscriptionRoutes(app as any, {
+    orm,
+    dataDir: DATA_DIR,
+    jsonResponse,
+    requireAuth,
+    requireRunnerAuth,
+    insertEvent,
+    access,
+    subscriptionFetch: config.subscriptionFetch,
+  });
+
   registerSecretsRoutes(app as any, {
     orm,
     jsonResponse,
@@ -987,6 +1001,7 @@ export function createApp(config: AppConfig = {}) {
     requireRunnerAuth,
     insertEvent,
     access,
+    resolveSubscriptionEnvEntries: subscriptions.resolveAgentSubscriptionEnvEntries,
   });
 
   const activeChannelByConnection = new Map<string, { username: string; channelId: string }>();

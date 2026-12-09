@@ -7,9 +7,21 @@ const mocks = vi.hoisted(() => ({
     toolResults: [],
     response: { messages: [{role: "assistant" as const, content: "mock response"}] },
   })),
+  streamText: vi.fn((_input: Record<string, unknown>) => ({
+    text: Promise.resolve("mock streamed subscription response"),
+    response: Promise.resolve({
+      messages: [{ role: "assistant" as const, content: "mock streamed subscription response" }],
+    }),
+    toolCalls: Promise.resolve([]),
+    toolResults: Promise.resolve([]),
+    finishReason: Promise.resolve("stop"),
+    usage: Promise.resolve({ inputTokens: 12, outputTokens: 8, totalTokens: 20 }),
+    providerMetadata: Promise.resolve({}),
+  })),
   stepCountIs: vi.fn((stepCount: number) => ({ stepCount })),
-  createOpenAI: vi.fn(() => ({
+  createOpenAI: vi.fn((_opts?: Record<string, unknown>) => ({
     chat: vi.fn((modelName: string) => ({ provider: "openai-chat", modelName })),
+    responses: vi.fn((modelName: string) => ({ provider: "openai-responses", modelName })),
     completion: vi.fn((modelName: string) => ({
       provider: "openai-completion",
       modelName,
@@ -42,6 +54,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("ai", () => ({
   generateText: mocks.generateText,
+  streamText: mocks.streamText,
   stepCountIs: mocks.stepCountIs,
   experimental_transcribe: mocks.experimentalTranscribe,
 }));
@@ -63,9 +76,12 @@ vi.mock("@ai-sdk/google", () => ({
 }));
 
 import {
+  createOpenAISubscriptionFetch,
   generate,
   isOpenAICompletionModel,
   isOpenAIReasoningModel,
+  isSubscriptionProvider,
+  isSubscriptionUsageError,
   normalizeLlmStyle,
   openaiChatForbidsToolsWithReasoning,
   resolveLlmStyleCallOptions,
@@ -77,6 +93,7 @@ import {
 describe("llm", () => {
   beforeEach(() => {
     mocks.generateText.mockClear();
+    mocks.streamText.mockClear();
     mocks.stepCountIs.mockClear();
     mocks.createOpenAI.mockClear();
     mocks.createAnthropic.mockClear();
@@ -461,5 +478,123 @@ describe("llm", () => {
     await expect(
       transcribe("anthropic:claude-sonnet-4", { data: new Uint8Array([1]) }),
     ).rejects.toThrow("does not support transcription");
+  });
+
+  it("routes openai-chatgpt models through Responses API streaming with store:false and instructions", async () => {
+    expect(isSubscriptionProvider("openai-chatgpt:gpt-6.1-sol")).toBe(true);
+    expect(isSubscriptionProvider("openai:gpt-5.2")).toBe(false);
+
+    const result = await generate(
+      "openai-chatgpt:gpt-6.1-sol",
+      [
+        { role: "system", content: "You are a helpful agent." },
+        { role: "user", content: "Hello" },
+      ],
+      {
+        temperature: 0.7,
+        maxTokens: 2048,
+        env: {
+          OPENAI_SUBSCRIPTION_ACCESS_TOKEN: "siwc-access-token",
+          OPENAI_SUBSCRIPTION_ID: "sub-1",
+        },
+      },
+    );
+
+    expect(result.text).toBe("mock streamed subscription response");
+    expect(result.usage?.totalTokens).toBe(20);
+    expect(mocks.generateText).not.toHaveBeenCalled();
+    expect(mocks.streamText).toHaveBeenCalledTimes(1);
+    const streamArg = mocks.streamText.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(streamArg.model).toEqual({ provider: "openai-responses", modelName: "gpt-6.1-sol" });
+    expect(streamArg.maxRetries).toBe(0);
+    expect(streamArg.temperature).toBeUndefined();
+    expect(streamArg.maxOutputTokens).toBeUndefined();
+    expect(streamArg.providerOptions).toEqual({
+      openai: {
+        store: false,
+        instructions: "You are a helpful agent.",
+      },
+    });
+  });
+
+  it("sanitizes unsupported Responses fields, retries once on 401 refresh, and classifies 429 quota errors", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const seenAuthHeaders: string[] = [];
+    let callCount = 0;
+
+    const fakeFetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      callCount += 1;
+      const headers = new Headers(init?.headers);
+      seenAuthHeaders.push(headers.get("Authorization") ?? "");
+      if (typeof init?.body === "string") {
+        seenBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      if (callCount === 1) {
+        return new Response(JSON.stringify({ error: { message: "expired" } }), { status: 401 });
+      }
+      if (callCount === 2) {
+        return new Response("ok", { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: "subscription_sharing_usage_limit_exceeded",
+            message: "Plan limit reached",
+          },
+        }),
+        { status: 429 },
+      );
+    }) as unknown as typeof fetch;
+
+    const wrappedFetch = createOpenAISubscriptionFetch({
+      initialAccessToken: "old-token",
+      subscriptionId: "sub-1",
+      resolveSubscriptionToken: async ({ forceRefresh }) =>
+        forceRefresh ? { accessToken: "fresh-token", expiresAt: Date.now() + 3_600_000 } : null,
+      baseFetch: fakeFetch,
+    });
+
+    const okRes = await wrappedFetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "gpt-6.1-sol",
+        temperature: 0.4,
+        max_output_tokens: 512,
+        top_p: 0.9,
+        metadata: { foo: "bar" },
+        store: true,
+        stream: false,
+        input: [
+          { role: "system", content: "sys" },
+          { role: "user", content: "hi" },
+        ],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(seenAuthHeaders).toEqual(["Bearer old-token", "Bearer fresh-token"]);
+    expect(seenBodies[0]).toEqual({
+      model: "gpt-6.1-sol",
+      store: false,
+      stream: true,
+      input: [
+        { role: "developer", content: "sys" },
+        { role: "user", content: "hi" },
+      ],
+    });
+
+    let caught: unknown;
+    try {
+      await wrappedFetch("https://api.openai.com/v1/responses", {
+        method: "POST",
+        body: JSON.stringify({ model: "gpt-6.1-sol", input: [] }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(isSubscriptionUsageError(caught)).toBe(true);
+    expect((caught as { code?: string; status?: number }).code).toBe(
+      "subscription_sharing_usage_limit_exceeded",
+    );
+    expect((caught as { status?: number }).status).toBe(429);
   });
 });

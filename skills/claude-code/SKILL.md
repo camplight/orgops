@@ -50,7 +50,9 @@ Example `agents_create` arguments:
 
 ## Store the token
 
-Ask the human to add it under Secrets in the admin UI: name `CLAUDE_CODE_OAUTH_TOKEN`, scope private, scope id the agent's name. Never ask for the token in chat. Secrets are read every turn, so storing or rotating it needs no restart.
+Recommended: open **Subscriptions → Anthropic · Claude Plan → Claude Code** in the admin UI, paste the `sk-ant-oat01-...` token from `claude setup-token`, and keep the default **All agents (shared)** scope (or narrow to a team/agent). You can also click **Create** right on that card to provision a Claude Code wrapped agent with `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` automatically denied.
+
+Alternatively, add it under **Secrets** in the admin UI: name `CLAUDE_CODE_OAUTH_TOKEN`, scope `public` (shared) or `private` (single agent). Never ask for the token in chat. Subscriptions and secrets are read every turn, so storing or rotating the token needs no restart.
 
 ## Verify
 

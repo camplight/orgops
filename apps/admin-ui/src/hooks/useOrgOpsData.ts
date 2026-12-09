@@ -10,8 +10,10 @@ import type {
   FederationChannelLink,
   FederationInstance,
   Human,
+  ModelOption,
   ProcessRow,
   ProcessOutputRow,
+  ProviderSubscription,
   SecretRow,
   IntegrationKey,
   SkillMeta,
@@ -58,6 +60,8 @@ export function useOrgOpsData(authenticated: boolean) {
     Record<string, ProcessOutputRow[]>
   >({});
   const [secrets, setSecrets] = useState<SecretRow[]>([]);
+  const [subscriptions, setSubscriptions] = useState<ProviderSubscription[]>([]);
+  const [models, setModels] = useState<ModelOption[]>([]);
   const [integrationKeys, setIntegrationKeys] = useState<IntegrationKey[]>([]);
   const [agentInvites, setAgentInvites] = useState<AgentInvite[]>([]);
   const [federationInstances, setFederationInstances] = useState<FederationInstance[]>([]);
@@ -143,6 +147,18 @@ export function useOrgOpsData(authenticated: boolean) {
     () => apiJson<IntegrationKey[]>("/api/integration-keys").then(setIntegrationKeys),
     [],
   );
+  const refreshSubscriptions = useCallback(async () => {
+    const [subs, modelsList] = await Promise.all([
+      apiJson<ProviderSubscription[]>("/api/subscriptions"),
+      apiJson<ModelOption[]>("/api/models"),
+    ]);
+    setSubscriptions(subs);
+    setModels(modelsList);
+  }, []);
+  const refreshModels = useCallback(
+    () => apiJson<ModelOption[]>("/api/models").then(setModels),
+    [],
+  );
   const refreshAgentInvites = useCallback(
     () => apiJson<AgentInvite[]>("/api/agent-invites").then(setAgentInvites),
     [],
@@ -166,6 +182,7 @@ export function useOrgOpsData(authenticated: boolean) {
     refreshRunners();
     refreshProcesses();
     refreshSecrets();
+    refreshSubscriptions();
     refreshIntegrationKeys();
     refreshAgentInvites();
     refreshFederation();
@@ -181,6 +198,7 @@ export function useOrgOpsData(authenticated: boolean) {
     refreshRunners,
     refreshProcesses,
     refreshSecrets,
+    refreshSubscriptions,
     refreshIntegrationKeys,
     refreshAgentInvites,
     refreshFederation,
@@ -255,6 +273,10 @@ export function useOrgOpsData(authenticated: boolean) {
     setProcessOutput,
     secrets,
     setSecrets,
+    subscriptions,
+    setSubscriptions,
+    models,
+    setModels,
     integrationKeys,
     setIntegrationKeys,
     agentInvites,
@@ -275,6 +297,8 @@ export function useOrgOpsData(authenticated: boolean) {
     refreshConversations,
     refreshProcesses,
     refreshSecrets,
+    refreshSubscriptions,
+    refreshModels,
     refreshIntegrationKeys,
     refreshAgentInvites,
     refreshFederation,

@@ -480,13 +480,23 @@ export function registerBillingRoutes(app: Hono<any>, deps: BillingDeps) {
     const cachedInputTokens = parsed.data.cachedInputTokens ?? 0;
     const totalTokens =
       parsed.data.totalTokens ?? inputTokens + outputTokens + reasoningTokens;
-    const price = findPrice(parsed.data.modelId, now);
-    const costUsdMicros = calculateCostUsdMicros(price, {
-      inputTokens,
-      outputTokens,
-      reasoningTokens,
-      cachedInputTokens,
-    });
+    const isSubscriptionUsage =
+      provider === "openai-chatgpt" ||
+      provider === "openai_chatgpt" ||
+      provider === "chatgpt" ||
+      parsed.data.metadata?.authMode === "subscription";
+    const price = isSubscriptionUsage ? null : findPrice(parsed.data.modelId, now);
+    const costUsdMicros = isSubscriptionUsage
+      ? 0
+      : calculateCostUsdMicros(price, {
+          inputTokens,
+          outputTokens,
+          reasoningTokens,
+          cachedInputTokens,
+        });
+    const priceSnapshotJson = isSubscriptionUsage
+      ? JSON.stringify({ source: "subscription", costUsd: 0 })
+      : JSON.stringify(price ?? {});
     const id = randomUUID();
     orm
       .insert(schema.llmUsage)
@@ -508,11 +518,15 @@ export function registerBillingRoutes(app: Hono<any>, deps: BillingDeps) {
         reasoning_tokens: reasoningTokens,
         cached_input_tokens: cachedInputTokens,
         cost_usd_micros: costUsdMicros,
-        price_snapshot_json: JSON.stringify(price ?? {}),
+        price_snapshot_json: priceSnapshotJson,
         metadata_json: JSON.stringify(parsed.data.metadata ?? {}),
       })
       .run();
-    return jsonResponse(c, { id, costUsdMicros, priceFound: Boolean(price) }, 201);
+    return jsonResponse(
+      c,
+      { id, costUsdMicros, priceFound: isSubscriptionUsage || Boolean(price) },
+      201,
+    );
   });
 
   app.get("/api/billing/usage", requireAuth, (c) => {

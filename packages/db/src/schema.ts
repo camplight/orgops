@@ -893,6 +893,38 @@ export const marketplaceHires = sqliteTable(
   }),
 );
 
+export const providerSubscriptions = sqliteTable(
+  "provider_subscriptions",
+  {
+    id: text("id").primaryKey(),
+    provider: text("provider").notNull(),
+    label: text("label").notNull(),
+    scope_type: text("scope_type").notNull(),
+    scope_id: text("scope_id"),
+    auth_kind: text("auth_kind").notNull(),
+    account_email: text("account_email"),
+    account_subject: text("account_subject"),
+    client_id: text("client_id"),
+    ext_agent_host_id: text("ext_agent_host_id"),
+    granted_scopes_json: text("granted_scopes_json").notNull().default("[]"),
+    synced_models_json: text("synced_models_json").notNull().default("[]"),
+    expires_at: integer("expires_at"),
+    status: text("status").notNull().default("ACTIVE"),
+    last_refreshed_at: integer("last_refreshed_at"),
+    last_verified_at: integer("last_verified_at"),
+    last_error: text("last_error"),
+    ciphertext_b64: text("ciphertext_b64").notNull(),
+    created_by_human_id: text("created_by_human_id"),
+    created_at: integer("created_at").notNull(),
+    updated_at: integer("updated_at").notNull(),
+  },
+  (table) => ({
+    idxProviderSubscriptionsProviderScope: index(
+      "idx_provider_subscriptions_provider_scope",
+    ).on(table.provider, table.scope_type, table.scope_id),
+  }),
+);
+
 export const schema = {
   migrations,
   agents,
@@ -926,6 +958,7 @@ export const schema = {
   workspacePublicationBlobs,
   workspacePublicationRevisions,
   secrets,
+  providerSubscriptions,
   models,
   llmModelPrices,
   llmUsage,
