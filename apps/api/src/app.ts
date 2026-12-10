@@ -1,7 +1,5 @@
-import {
-  registerGoogleAuthRoutes,
-  type HumanSession,
-} from "./routes/google-auth";
+import { registerGoogleAuthRoutes } from "./routes/google-auth";
+import { createSessionStore, sessionLifetimeFromEnv } from "./session-store";
 import { Hono } from "hono";
 import {registerHttpBoundaries} from "./http-boundaries";
 import { createNodeWebSocket } from "@hono/node-ws";
@@ -108,6 +106,10 @@ export type AppConfig = {
   realtimeFetch?: typeof fetch;
   /** Overrides the HTTP client used to sync live provider pricing (tests). */
   billingPriceFetch?: typeof fetch;
+  /** Overrides how long a human session may stay idle (defaults to ORGOPS_SESSION_IDLE_TIMEOUT_HOURS). */
+  sessionIdleTimeoutMs?: number;
+  /** Overrides how long a human session may last after sign-in (defaults to ORGOPS_SESSION_MAX_AGE_HOURS). */
+  sessionMaxAgeMs?: number;
 };
 
 type AppEnv = {
@@ -142,7 +144,12 @@ export function createApp(config: AppConfig = {}) {
   const orm = createDrizzleDb(db);
 
   const bus = new EventBus<WsServerMessage>();
-  const sessions = new Map<string, HumanSession>();
+  const sessionLifetime = sessionLifetimeFromEnv();
+  const sessions = createSessionStore({
+    db,
+    idleTimeoutMs: config.sessionIdleTimeoutMs ?? sessionLifetime.idleTimeoutMs,
+    maxAgeMs: config.sessionMaxAgeMs ?? sessionLifetime.maxAgeMs,
+  });
 
   const ADMIN_USER =
     config.adminUser ?? process.env.ORGOPS_ADMIN_USER ?? "admin";
@@ -324,10 +331,7 @@ export function createApp(config: AppConfig = {}) {
     const match = cookie.match(/orgops_session=([^;]+)/);
     if (!match) return jsonResponse(c, { error: "Unauthorized" }, 401);
     const session = sessions.get(match[1]);
-    if (!session || (session.expiresAt && session.expiresAt <= Date.now())) {
-      sessions.delete(match[1]);
-      return jsonResponse(c, { error: "Unauthorized" }, 401);
-    }
+    if (!session) return jsonResponse(c, { error: "Unauthorized" }, 401);
     c.set("user", session);
     return next();
   }
@@ -554,7 +558,7 @@ export function createApp(config: AppConfig = {}) {
         .map((part: string) => part.trim())
         .find((part: string) => part.startsWith("orgops_session="))
         ?.slice("orgops_session=".length);
-      return token ? sessions.get(token) ?? null : null;
+      return token ? sessions.get(token) : null;
     },
   });
 
@@ -739,9 +743,7 @@ export function createApp(config: AppConfig = {}) {
   });
 
   registerHumansRoutes(app as any, {
-    revokeSessions: (humanId) => {
-      for (const [id, session] of sessions) if (session.id === humanId) sessions.delete(id);
-    },
+    revokeSessions: (humanId) => sessions.revokeHuman(humanId),
     orm,
     jsonResponse,
     humanSchema: schema.humans,
@@ -1031,12 +1033,7 @@ export function createApp(config: AppConfig = {}) {
       const cookie = c.req.header("cookie") ?? "";
       const match = cookie.match(/orgops_session=([^;]+)/);
       if (!match) return null;
-      const session = sessions.get(match[1]);
-      if (!session || (session.expiresAt && session.expiresAt <= Date.now())) {
-        sessions.delete(match[1]);
-        return null;
-      }
-      return session;
+      return sessions.get(match[1]);
     },
     access,
   });

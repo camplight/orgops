@@ -27,7 +27,7 @@ describe('Google Workspace sign-in',()=>{
  it('provisions one stable human and team membership, issues session, rejects replay and preserves owner',async()=>{
   const first=await flow();expect(first.url.searchParams.get('code_challenge_method')).toBe('S256');expect(first.url.searchParams.get('hd')).toBe('camplight.net');expect(first.get).toHaveBeenCalledWith(expect.objectContaining({codeVerifier:expect.any(String)}));expect(first.verify).toHaveBeenCalledWith({idToken:'signed-test-token',audience:'test.apps.googleusercontent.com'});
   expect(first.result.headers.get('location')).toBe('/');
-  const session=first.result.headers.getSetCookie().find(c=>c.startsWith('orgops_session='))!;expect(session).toContain('HttpOnly');expect(session).toContain('Max-Age=28800');
+  const session=first.result.headers.getSetCookie().find(c=>c.startsWith('orgops_session='))!;expect(session).toContain('HttpOnly');expect(session).toContain('Max-Age=2592000');
   const me=await system.app.request('/api/auth/me',{headers:{cookie:session.split(';')[0]}});expect(me.status).toBe(200);expect((await me.json()).mustChangePassword).toBe(false);
   expect(await (await system.app.request('/api/teams/me',{headers:{cookie:session.split(';')[0]}})).json()).toEqual([expect.objectContaining({name:'Camplight'})]);
   expect((await system.app.request(first.callback,{headers:{cookie:first.cookie}})).headers.get('location')).toContain('google_state');

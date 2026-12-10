@@ -2,19 +2,19 @@ import type { Hono } from 'hono';
 import {bodyLimit} from 'hono/body-limit';
 import type { OrgOpsDb } from '@orgops/db';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
+import type { SessionStore } from '../session-store';
 import { OAuth2Client, CodeChallengeMethod } from 'google-auth-library';
 import { buildSessionCookie } from './auth';
 
-export type HumanSession = { id?: string; username: string; mustChangePassword: boolean; humanRole?: "OWNER" | "ADMIN" | "MEMBER"; expiresAt?: number; google?: boolean };
+export type { HumanSession } from '../session-store';
 type Settings = { enabled: number; allowed_domain: string; team_name: string };
 type Pending = { nonce: string; verifier: string; binding: string; expiresAt: number; returnTo: string; settings: string };
 const random = () => randomBytes(32).toString('base64url');
 const hash = (s: string) => createHash('sha256').update(s).digest('base64url');
 const domainPattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-const sessionAge = 8 * 60 * 60;
 
 export function registerGoogleAuthRoutes(app: Hono<any>, { db, sessions, hashPassword, requireAuth }: {
-  db: OrgOpsDb; sessions: Map<string, HumanSession>; hashPassword: (password: string) => string;
+  db: OrgOpsDb; sessions: SessionStore; hashPassword: (password: string) => string;
   requireAuth: (c: any, next: any) => any;
 }) {
   const pending = new Map<string, Pending>();
@@ -53,7 +53,7 @@ export function registerGoogleAuthRoutes(app: Hono<any>, { db, sessions, hashPas
     if (body.enabled && !configuration().ready) return c.json({error: 'Configure Google client ID, client secret and callback URI on the server first'}, 409);
     db.prepare('INSERT INTO google_auth_settings VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,allowed_domain=excluded.allowed_domain,team_name=excluded.team_name,updated_at=excluded.updated_at').run(Number(body.enabled), domain, team, Date.now());
     pending.clear();
-    for (const [id, session] of sessions) if (session.google) sessions.delete(id);
+    sessions.revokeGoogle();
     return c.json({ok: true});
   });
   app.get('/api/auth/google/start', c => {
@@ -105,9 +105,8 @@ export function registerGoogleAuthRoutes(app: Hono<any>, { db, sessions, hashPas
       const human = provision(claims.sub, claims.email.toLowerCase(), value.allowed_domain, value.team_name);
       const roleRow = db.prepare('SELECT human_role FROM humans WHERE id=?').get(human.id) as { human_role?: string } | undefined;
       const old = c.req.header('cookie')?.match(/(?:^|;\s*)orgops_session=([^;]+)/)?.[1]; if (old) sessions.delete(old);
-      const sessionId = randomUUID();
-      sessions.set(sessionId, {...human, mustChangePassword: false, humanRole: roleRow?.human_role === 'OWNER' || roleRow?.human_role === 'ADMIN' ? roleRow.human_role : 'MEMBER', google: true, expiresAt: Date.now()+sessionAge*1000});
-      let sessionCookie = buildSessionCookie(c,sessionId,sessionAge);
+      const session = sessions.create({...human, mustChangePassword: false, humanRole: roleRow?.human_role === 'OWNER' || roleRow?.human_role === 'ADMIN' ? roleRow.human_role : 'MEMBER', google: true});
+      let sessionCookie = buildSessionCookie(c,session.token,session.maxAgeSeconds);
       if (configuration().redirectUri.startsWith('https:') && !sessionCookie.includes('; Secure')) sessionCookie += '; Secure';
       c.header('Set-Cookie', sessionCookie, {append: true});
       return c.redirect(entry.returnTo);

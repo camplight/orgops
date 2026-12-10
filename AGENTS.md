@@ -102,7 +102,7 @@ Hand-written, numbered SQL migrations in `packages/db/migrations/` (`NNN_name.sq
 
 `apps/api/src/app.ts` is the composition root: it opens the DB, migrates, seeds admin, defines shared helpers (`insertEvent`, `jsonResponse`, `requireAuth`, `requireRunnerAuth`, password hashing), then calls `registerXRoutes(app, deps)` for each route module. Route modules receive everything through that deps object rather than importing the DB — preserve that when adding routes.
 
-Auth has two paths: human session cookie (`orgops_session`, in-memory `sessions` map, so sessions die on restart) and the `x-orgops-runner-token` header, which satisfies `requireAuth` as the pseudo-user `runner`. `routes/access.ts` layers public/private visibility on channels and agents; the `runner` user bypasses all of it.
+Auth has two paths: human session cookie (`orgops_session`, stored hashed in the `human_sessions` table by `session-store.ts`, so sessions survive restarts; 7-day idle and 30-day absolute limits by default) and the `x-orgops-runner-token` header, which satisfies `requireAuth` as the pseudo-user `runner`. `routes/access.ts` layers public/private visibility on channels and agents; the `runner` user bypasses all of it.
 
 ### Skills
 

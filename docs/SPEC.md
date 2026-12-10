@@ -207,6 +207,7 @@ of truth for ordering and policy.
 ### Collaboration
 
 - `humans`: login users, password hash, `must_change_password`, inviter metadata
+- `human_sessions`: signed-in sessions keyed by a SHA-256 of the cookie value, with a snapshot of username/role, `last_seen_at` and the absolute `expires_at`
 - `teams`, `team_memberships`
 - `channels`: includes `kind`, optional `metadata_json`, optional `direct_participant_key`
 - `channel_subscriptions`: channel participants/subscribers (`AGENT`, `HUMAN`, `TEAM`)
@@ -318,9 +319,15 @@ the same credential error, reducing username timing disclosure. Login admits at
 most four concurrent derivations, 60 attempts per instance/minute and eight per
 username/minute (also for nonexistent usernames), returning 429 with Retry-After.
 The bounded counters do not trust caller-supplied forwarding headers. Authentication
-JSON bodies are capped at 4 KB and malformed login JSON returns 400. Password
-sessions expire after eight hours; password/profile identity changes rotate the
-current cookie and revoke that human's other sessions. Clients must adopt Set-Cookie.
+JSON bodies are capped at 4 KB and malformed login JSON returns 400. Password and
+Google sessions are stored in `human_sessions` (SHA-256 of the cookie value only), so
+they survive API restarts. A session renews while in use and ends after
+`ORGOPS_SESSION_IDLE_TIMEOUT_HOURS` without use (default 168) or
+`ORGOPS_SESSION_MAX_AGE_HOURS` after sign-in (default 720), whichever is first; the
+cookie's Max-Age is the absolute limit. Logout, temporary-password resets, role
+changes and disabling Google sign-in delete the affected rows. Password/profile
+identity changes rotate the current cookie, keep its absolute limit, and revoke that
+human's other sessions. Clients must adopt Set-Cookie.
 
 - Session-cookie login: `POST /api/auth/login`
 - Profile/password update: `PATCH /api/auth/profile`
@@ -1115,6 +1122,8 @@ Security note: wrapped `source`, `setup.command`, and `runtime.command` are host
 - `ORGOPS_SYSTEM_AGENT_MODEL` (optional provider or `provider:model`; seeds the default `system` agent when `agents` is empty)
 - `ORGOPS_MASTER_KEY`
 - `ORGOPS_COOKIE_SECURE`
+- `ORGOPS_SESSION_IDLE_TIMEOUT_HOURS` (default `168`; capped at the max age)
+- `ORGOPS_SESSION_MAX_AGE_HOURS` (default `720`)
 - `ORGOPS_EVENT_MAX_FAILURES`
 - `ORGOPS_SCHEDULE_TICK_INTERVAL_MS` (default `1000`; `0` disables materialization)
 - `ORGOPS_SCHEDULE_MISFIRE_GRACE_MS` (default `60000`)
