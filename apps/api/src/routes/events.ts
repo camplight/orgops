@@ -19,6 +19,7 @@ import {
   desc,
   eq,
   gt,
+  gte,
   inArray,
   isNull,
   like,
@@ -40,6 +41,35 @@ const MAX_EVENT_ROWS = 10_000;
 const MAX_EVENT_PAYLOAD_BYTES = 64 * 1024;
 const MAX_EVENT_PAGE_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_EVENT_PAYLOAD_JSON_CHARS = 262_144;
+
+/**
+ * Lowest string strictly greater than every string starting with `prefix` in
+ * SQLite's UTF-8 BINARY collation, or `null` when no upper bound exists
+ * (every code point in `prefix` is `U+10FFFF`).
+ */
+function nextPrefixUpperBound(prefix: string): string | null {
+  const chars = Array.from(prefix);
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const cp = chars[i].codePointAt(0)!;
+    if (cp >= 0x10ffff) continue;
+    const next = cp >= 0xd7ff && cp <= 0xdfff ? 0xe000 : cp + 1;
+    return chars.slice(0, i).join("") + String.fromCodePoint(next);
+  }
+  return null;
+}
+
+/**
+ * `events.type` starts with `prefix`, written as a range so the type column of
+ * an index can be seeked. LIKE cannot use these indexes (it is
+ * case-insensitive) and treats `_` and `%` as wildcards; event types are
+ * matched exactly, as event-shape discovery does with startsWith.
+ */
+function typeStartsWith(prefix: string) {
+  if (!prefix) return sql`1 = 1`;
+  const upper = nextPrefixUpperBound(prefix);
+  if (upper === null) return gte(schema.events.type, prefix);
+  return and(gte(schema.events.type, prefix), lt(schema.events.type, upper))!;
+}
 
 type EventsDeps = {
   orm: OrgOpsDrizzleDb;
@@ -525,10 +555,10 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
       whereClauses.push(eq(schema.events.type, type));
     }
     if (typePrefix) {
-      whereClauses.push(like(schema.events.type, `${typePrefix}%`));
+      whereClauses.push(typeStartsWith(typePrefix));
     }
     for (const excludeTypePrefix of excludeTypePrefixes) {
-      whereClauses.push(not(like(schema.events.type, `${excludeTypePrefix}%`)));
+      whereClauses.push(not(typeStartsWith(excludeTypePrefix)));
     }
     if (sourceFilter) {
       whereClauses.push(eq(schema.events.source, sourceFilter));
@@ -555,6 +585,9 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
 
     if (agentName) {
       if (isRunnerRequest) {
+        const pendingReceipts =
+          status === "PENDING" ||
+          (!status && scheduledOnly && !includeConsumedScheduled);
         const receiptClauses: any[] = [
           eq(schema.eventReceipts.agent_name, agentName),
         ];
@@ -569,7 +602,13 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
           );
         }
         if (status) {
-          receiptClauses.push(eq(schema.eventReceipts.status, status));
+          // Literal `'PENDING'` lets SQLite match the partial covering index
+          // `idx_event_receipts_agent_pending (WHERE status = 'PENDING')`.
+          receiptClauses.push(
+            status === "PENDING"
+              ? sql`${schema.eventReceipts.status} = 'PENDING'`
+              : eq(schema.eventReceipts.status, status),
+          );
           if (status === "PENDING") {
             receiptClauses.push(
               or(
@@ -579,10 +618,17 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
             );
           }
         } else if (scheduledOnly && !includeConsumedScheduled) {
-          receiptClauses.push(eq(schema.eventReceipts.status, "PENDING"));
+          receiptClauses.push(sql`${schema.eventReceipts.status} = 'PENDING'`);
         }
         if (channelId) {
-          receiptClauses.push(eq(schema.events.channel_id, channelId));
+          // A runner's PENDING receipts are a small working set; unary + keeps
+          // idx_events_channel from driving the join even before statistics
+          // exist, so a busy channel is never walked event by event.
+          receiptClauses.push(
+            pendingReceipts
+              ? sql`+${schema.events.channel_id} = ${channelId}`
+              : eq(schema.events.channel_id, channelId),
+          );
         }
         if (after) {
           receiptClauses.push(gt(schema.events.created_at, Number(after)));
@@ -594,10 +640,10 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
           receiptClauses.push(eq(schema.events.type, type));
         }
         if (typePrefix) {
-          receiptClauses.push(like(schema.events.type, `${typePrefix}%`));
+          receiptClauses.push(typeStartsWith(typePrefix));
         }
         for (const excludeTypePrefix of excludeTypePrefixes) {
-          receiptClauses.push(not(like(schema.events.type, `${excludeTypePrefix}%`)));
+          receiptClauses.push(not(typeStartsWith(excludeTypePrefix)));
         }
         if (sourceFilter) {
           receiptClauses.push(eq(schema.events.source, sourceFilter));

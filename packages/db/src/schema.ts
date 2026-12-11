@@ -429,6 +429,12 @@ export const events = sqliteTable(
   (table) => ({
     idxEventsDeliverAt: index("idx_events_deliver_at").on(table.status, table.deliver_at),
     idxEventsChannel: index("idx_events_channel").on(table.channel_id, table.created_at),
+    idxEventsChannelSourceType: index("idx_events_channel_source_type").on(
+      table.channel_id,
+      table.source,
+      table.type,
+      table.created_at,
+    ),
     idxEventsLifecycle: index("idx_events_lifecycle").on(table.type, table.source, table.created_at)
       .where(sql`${table.type} IN ('agent.lifecycle.started', 'agent.lifecycle.restarted', 'wrapper.lifecycle.started')`),
     uidxEventsIdempotency: uniqueIndex("uidx_events_idempotency")
@@ -460,13 +466,9 @@ export const eventReceipts = sqliteTable(
       table.event_id,
       table.status
     ),
-    idxEventReceiptsAgentPendingRetry: index(
-      "idx_event_receipts_agent_pending_retry"
-    ).on(
-      table.agent_name,
-      table.status,
-      table.retry_at
-    )
+    idxEventReceiptsAgentPending: index("idx_event_receipts_agent_pending")
+      .on(table.agent_name, table.retry_at, table.event_id)
+      .where(sql`${table.status} = 'PENDING'`)
   })
 );
 

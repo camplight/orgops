@@ -38,6 +38,46 @@ export function configureDb(db: OrgOpsDb) {
   db.exec("PRAGMA foreign_keys=ON;");
 }
 
+/**
+ * Keeps SQLite's query-planner statistics (sqlite_stat1) current, following
+ * https://sqlite.org/lang_analyze.html#recommended_usage_patterns: optimize
+ * every table that needs it when a long-lived connection opens (0x10000 checks
+ * all tables), then the tables this connection used every few hours. Both are
+ * no-ops while statistics are current, and a schema change makes every
+ * connection reload them.
+ *
+ * The masks name only 0x0002 (run ANALYZE where it would help). Plain
+ * `PRAGMA optimize` also sets 0x0010, which samples with a temporary
+ * analysis_limit of 400 rows per index; sampled statistics still left the
+ * planner walking whole busy channels. Exact statistics cost a few seconds
+ * once per large change.
+ */
+export function optimizeDb(db: OrgOpsDb, when: "open" | "periodic" = "periodic") {
+  db.pragma(when === "open" ? "optimize=0x10002" : "optimize=0x0002");
+}
+
+export const DB_OPTIMIZE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export function startDbOptimizer(
+  db: OrgOpsDb,
+  deps: { intervalMs?: number; warn?: (message: string, error: unknown) => void } = {},
+) {
+  const warn = deps.warn ?? ((message, error) => console.warn(message, error));
+  const timer = setInterval(() => {
+    if (!db.open) {
+      clearInterval(timer);
+      return;
+    }
+    try {
+      optimizeDb(db);
+    } catch (error) {
+      warn("[db] PRAGMA optimize failed", error);
+    }
+  }, deps.intervalMs ?? DB_OPTIMIZE_INTERVAL_MS);
+  timer.unref();
+  return { stop: () => clearInterval(timer) };
+}
+
 export function createDrizzleDb(db: OrgOpsDb) {
   return drizzle(db, { schema });
 }
