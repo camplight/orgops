@@ -17,6 +17,8 @@ export type WsServerMessage =
   | { type: "process_output"; topic: string; data: unknown }
   | { type: "agent_status"; topic: string; data: unknown }
   | { type: "dashboard_refresh"; topic: string; data: unknown }
+  // Transient live reply text from a runner; only published on `channel:<id>`, never stored.
+  | { type: "reply_draft"; topic: string; data: unknown }
   | { type: "error"; message: string };
 
 type WsDeps = {
@@ -75,6 +77,10 @@ export function registerWsRoutes(app: Hono<any>, deps: WsDeps) {
       const data=payload.data as {channelId?:unknown} | null;
       if(typeof data?.channelId==='string')return access.canViewChannel(user,data.channelId);
       return access.canManageInstance(user);
+    }
+    if(payload.type==='reply_draft'){
+      const data=payload.data as {channelId?:unknown} | null;
+      return typeof data?.channelId==='string'&&payload.topic===`channel:${data.channelId}`&&access.canViewChannel(user,data.channelId);
     }
     if(payload.type==='agent_status'){
       const data=payload.data as {agentName?:unknown} | null;

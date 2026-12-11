@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveModelCapabilities, resolveReplyContract } from "./model-capabilities";
+import { indexModelCapabilities, resolveModelCapabilities, resolveReplyContract } from "./model-capabilities";
 
 describe("replyContract capability", () => {
   it("defaults OpenAI realtime models to plain-text replies and others to JSON", () => {
@@ -46,5 +46,31 @@ describe("replyContract capability", () => {
     expect(resolveModelCapabilities("gemini", "gemini-4-neon-001").contextWindowTokens).toBe(1_000_000);
     expect(resolveModelCapabilities("google", "gemini-4-neon").realtimeAudioInput).toBeUndefined();
     expect(resolveModelCapabilities("google", "gemini-4-neon").classicTurns).toBeUndefined();
+  });
+});
+
+describe("indexModelCapabilities", () => {
+  const glm = { provider: "openai-compatible", modelName: "accounts/fireworks/models/glm-5p3" };
+
+  it("finds a record with a random id by the provider:model name agents use", () => {
+    const index = indexModelCapabilities([
+      { id: "d5115583", ...glm, enabled: true, defaults: { capabilities: { imageInput: false } } },
+    ]);
+    expect(index.get("openai-compatible:accounts/fireworks/models/glm-5p3")?.imageInput).toBe(false);
+    expect(index.get("d5115583")?.imageInput).toBe(false);
+  });
+
+  it("prefers a record whose id is the model name, then an enabled record", () => {
+    const named = indexModelCapabilities([
+      { id: "random", ...glm, enabled: true, defaults: { capabilities: { imageInput: true } } },
+      { id: "openai-compatible:accounts/fireworks/models/glm-5p3", ...glm, enabled: false, defaults: { capabilities: { imageInput: false } } },
+    ]);
+    expect(named.get("openai-compatible:accounts/fireworks/models/glm-5p3")?.imageInput).toBe(false);
+
+    const enabled = indexModelCapabilities([
+      { id: "old", ...glm, enabled: false, defaults: { capabilities: { imageInput: true } } },
+      { id: "new", ...glm, enabled: true, defaults: { capabilities: { imageInput: false } } },
+    ]);
+    expect(enabled.get("openai-compatible:accounts/fireworks/models/glm-5p3")?.imageInput).toBe(false);
   });
 });

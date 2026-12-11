@@ -169,6 +169,8 @@ const handleTurn = createTurnExecutor({
   turnCancellations,
   skillRoots: SKILL_ROOTS,
   llmCallTimeoutMs: LLM_CALL_TIMEOUT_MS,
+  // Live reply drafts (agents with streamReplies) ride the wake socket; they are dropped while it is disconnected.
+  replyDrafts: { send: (message) => runnerSocket.send(message) },
   runtimeAuth: {
     apiBaseUrl: API_URL,
     runnerToken: process.env.ORGOPS_RUNNER_TOKEN ?? "dev-runner-token",

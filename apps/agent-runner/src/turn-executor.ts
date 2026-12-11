@@ -48,6 +48,11 @@ import {
   toHistoryMessage,
 } from "./prompt-composer";
 import { recordLlmUsage } from "./billing";
+import {
+  createReplyDraftStreamer,
+  type ReplyDraftMessage,
+  type ReplyDraftStreamer,
+} from "./reply-draft";
 import { getLatestContextBoundary } from "./context-boundary";
 import { resolveTurnModel } from "./model-router";
 import { TURN_CANCEL_EVENT_TYPE, type ActiveTurnCancel, type TurnCancellations } from "./turn-cancel";
@@ -142,6 +147,8 @@ type CreateTurnExecutorInput = {
     apiBaseUrl?: string;
     runnerToken?: string;
   };
+  /** Transport for live reply drafts of CLASSIC turns; used only for agents with `streamReplies`. */
+  replyDrafts?: { send: (message: ReplyDraftMessage) => void };
   api: Pick<
     RunnerApi,
     | "apiFetch"
@@ -154,9 +161,15 @@ type CreateTurnExecutorInput = {
   >;
 };
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string) {
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  onTimeout?: () => void,
+) {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
+      onTimeout?.();
       reject(new Error(`${label} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     promise.then(
@@ -380,6 +393,27 @@ function generateUsedTools(result: GenerateResult): boolean {
   return result.finishReason === "tool-calls";
 }
 
+// Some providers serialize attempted tool calls into text. Never publish that protocol as a reply.
+function hasToolMarkup(text: string): boolean {
+  return /<\/?(?:tool_call|tool_calls|arg_key|arg_value|function_calls|invoke|parameter)\b|<\|(?:tool_call|tool_calls|function_call)[^>]*\|>/i.test(
+    text,
+  );
+}
+
+/**
+ * A finished answer written as plain prose, without the completion status. Models
+ * regularly forget the status after a long tool loop; the text itself is the reply.
+ */
+function proseWithoutStatus(result: GenerateResult): string | null {
+  const text = (result.text ?? "").trim();
+  if (!text || result.finishReason === "length") return null;
+  if (/^(\{|```)/.test(text) || hasToolMarkup(text)) return null;
+  return text;
+}
+
+/** Turn statuses that close a turn with a reply. */
+const REPLY_STATUSES = new Set(["WORK_FULLY_COMPLETE", "BLOCKED", "WAITING_USER"]);
+
 function isProcessLifecycleEvent(event: Event): boolean {
   return (
     event.type === "process.started" ||
@@ -596,7 +630,22 @@ export async function reconcileLateInjectedMessages(input: {
   return true;
 }
 
+type TurnScope = { replyDraft?: ReplyDraftStreamer };
+
+// How long a provider's rejection of image input is trusted before images are tried again.
+const IMAGE_REJECTION_TTL_MS = 6 * 60 * 60 * 1_000;
+
 export function createTurnExecutor(input: CreateTurnExecutorInput) {
+  // Models whose provider rejected image input, so later turns leave images out up front
+  // instead of paying for a rejected request first. Keyed by model id, valid for a while.
+  const imageRejectedAt = new Map<string, number>();
+  const imagesKnownUnsupported = (modelId: string) => {
+    const at = imageRejectedAt.get(modelId);
+    if (at === undefined) return false;
+    if (Date.now() - at < IMAGE_REJECTION_TTL_MS) return true;
+    imageRejectedAt.delete(modelId);
+    return false;
+  };
   // `cancel` is set for CLASSIC and WRAPPED turns a participant may stop; see executeTurn below.
   // The caller may pass the set that collects handled events, so a stopped turn still reports the ones it read.
   const runTurn = async (
@@ -604,6 +653,22 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     events: Event[],
     cancel?: ActiveTurnCancel,
     handledEventIds: Set<string> = new Set(),
+  ): Promise<{ handledEventIds: string[] }> => {
+    const scope: TurnScope = {};
+    try {
+      return await runTurnBody(agent, events, cancel, handledEventIds, scope);
+    } finally {
+      // However the turn ends (reply, fallback, error, Stop), no draft stays on screen,
+      // and a model call that outlived the turn cannot start a new one.
+      scope.replyDraft?.close("turn-ended");
+    }
+  };
+  const runTurnBody = async (
+    agent: Agent,
+    events: Event[],
+    cancel: ActiveTurnCancel | undefined,
+    handledEventIds: Set<string>,
+    scope: TurnScope,
   ): Promise<{ handledEventIds: string[] }> => {
     const abortSignal = cancel?.signal;
     for (const event of events) handledEventIds.add(event.id);
@@ -1158,7 +1223,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         : input.llmCallTimeoutMs;
     const classicMaxModelSteps = resolveAgentClassicMaxModelSteps(agent);
     // Text-only models reject image parts outright; send them a note in place of each image.
-    let imagesUnsupported = agent.modelCapabilities?.imageInput === false;
+    let imagesUnsupported =
+      agent.modelCapabilities?.imageInput === false || imagesKnownUnsupported(agent.modelId);
     let imageRetryUsed = false;
     const forModel = (messages: LlmMessage[]) =>
       imagesUnsupported ? withoutImageParts(messages) : messages;
@@ -1168,6 +1234,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     let completionContinuations = 0;
     let completionEventSequence = 0;
     let completionProtocolFailed = false;
+    // An answer the model wrote without its completion status, kept for the next attempt
+    // so the model only has to add the status instead of writing the answer again.
+    let proseAwaitingStatus: string | null = null;
     const humanRequest = events.some(
       (event) => event.type === "message.created" && event.source?.startsWith("human:"),
     );
@@ -1265,13 +1334,63 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       });
       return true;
     };
+    // Live drafts are opt-in per agent; without them the model call does not stream.
+    const replyDraft = input.replyDrafts && agent.streamReplies === true
+      ? createReplyDraftStreamer({
+          send: input.replyDrafts.send,
+          agentName: agent.name,
+          channelId,
+          triggerEventId: triggerEvent.id,
+          replyContract: plainTextReplies ? "plain-text" : "json",
+        })
+      : undefined;
+    scope.replyDraft = replyDraft;
+    // Posts the turn's final reply; a reply the draft showed keeps the draft's id so
+    // clients swap the draft for the stored message.
+    const emitFinalReply = async (draft: ModelEventDraft) => {
+      abortSignal?.throwIfAborted();
+      const draftId = replyDraft?.commit(draft);
+      await input.api.emitEvent(draftId ? { ...draft, id: draftId } : draft);
+    };
+    // Records why an attempt was rejected and retried, so a rewritten answer can be explained.
+    const noteCorrection = async (
+      reason: string,
+      attempt: number,
+      result?: GenerateResult,
+      detail?: string,
+    ) => {
+      await emitTurnEvent("agent.turn.phase", {
+        phase: "turn.correction",
+        reason,
+        attempt,
+        correctionAttempt: correctionAttempts,
+        maxCorrectionAttempts: MAX_EVENT_DISPATCH_ATTEMPTS,
+        ...(detail ? { detail: truncateOversizedText(detail, 500) } : {}),
+        ...(result
+          ? {
+              finishReason: result.finishReason ?? "unknown",
+              usedTools: generateUsedTools(result),
+              responseChars: (result.text ?? "").length,
+              responsePreview: truncateOversizedText((result.text ?? "").trim(), 500),
+            }
+          : {}),
+      });
+    };
     for (let attempt = 1; attempt <= maxModelAttempts; attempt += 1) {
       abortSignal?.throwIfAborted();
+      replyDraft?.beginAttempt(attempt);
+      const proseFromLastAttempt = proseAwaitingStatus;
+      proseAwaitingStatus = null;
       pendingMessages = [];
       postedMessageToChannel = false;
       lastResponseText = "";
       let result: GenerateResult;
       const attemptMessages = clampMessagesForProviderLimit([...invokeMessages, ...retryMessages]);
+      // A timed-out call is aborted too, so it stops using the provider and streaming.
+      const callTimeout = new AbortController();
+      const callSignal = abortSignal
+        ? AbortSignal.any([abortSignal, callTimeout.signal])
+        : callTimeout.signal;
       try {
         result = await withTimeout(
           generate(
@@ -1284,7 +1403,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             openaiCompatibleReasoningEffort:
               agent.openaiCompatibleReasoningEffort ?? undefined,
             env: injectionEnv,
-            ...(abortSignal ? { abortSignal } : {}),
+            abortSignal: callSignal,
+            ...(replyDraft ? { onStream: replyDraft.onStream } : {}),
             pullMessages: async () => {
               // A Stop aborts the model call through abortSignal; nothing more to inject.
               if (!(await honorLateStops())) return [];
@@ -1303,6 +1423,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           ),
           llmCallTimeoutMs,
           `LLM generate (attempt ${attempt})`,
+          () => callTimeout.abort(),
         );
       } catch (error) {
         // A cancelled turn is not retried.
@@ -1316,12 +1437,15 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           // Retry the same attempt once with the images replaced by a note.
           imagesUnsupported = true;
           imageRetryUsed = true;
+          imageRejectedAt.set(agent.modelId, Date.now());
+          await noteCorrection("image-input-rejected", attempt, undefined, String(error));
           attempt -= 1;
           continue;
         }
         if (!isRetryableToolArgumentValidationError(error)) throw error;
         correctionAttempts += 1;
         completionProtocolFailed = true;
+        await noteCorrection("invalid-tool-arguments", attempt, undefined, String(error));
         if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
         retryMessages.push({
           role: "system",
@@ -1343,14 +1467,16 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           purpose: "turn",
           triggerEventId: triggerEvent.id,
           usage: result.usage,
+          timing: result.timing,
           metadata: {
             attempt,
             finishReason: result.finishReason ?? "unknown",
           },
         });
         await emitContextWindowTelemetry({
+          // The final step's input is the context the model last saw; the call total is not.
           ...buildProviderUsageTelemetry(
-            result.usage,
+            result.lastStepUsage ?? result.usage,
             contextWindowTokens,
             estimatedUsedTokens,
           ),
@@ -1375,6 +1501,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         (call) => (call as { toolName?: unknown }).toolName === NOOP_TOOL_NAME,
       );
       if (explicitNoop) {
+        replyDraft?.discard("noop");
         const postedEvents = await flushMessages();
         if (await continueForLateEvents(postedEvents, attempt)) continue;
         await emitTurnEvent("agent.turn.completed", { noReply: postedEvents.length === 0 });
@@ -1388,6 +1515,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         : null;
 
       if (completion?.status === "CONTINUE") {
+        replyDraft?.discard("continue");
         completionContinuations += 1;
         if (completionContinuations > MAX_TURN_COMPLETION_CONTINUATIONS) {
           completionProtocolFailed = true;
@@ -1419,10 +1547,24 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
               payload: { text: completion.message },
               parentEventId: triggerEvent.id,
             };
+          } else if (
+            proseFromLastAttempt &&
+            REPLY_STATUSES.has(completion.status) &&
+            !generateUsedTools(result)
+          ) {
+            // The status for the answer the previous attempt wrote without one.
+            eventDraft = {
+              type: "message.created",
+              source: `agent:${agent.name}`,
+              channelId,
+              payload: { text: proseFromLastAttempt },
+              parentEventId: triggerEvent.id,
+            };
           }
         } catch (error) {
           correctionAttempts += 1;
           completionProtocolFailed = true;
+          await noteCorrection("invalid-completion-event", attempt, result, String(error));
           if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
           appendAttemptTranscript();
           retryMessages.push({
@@ -1439,6 +1581,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         if (completion.status !== "RETRY_LATER" && !eventDraft) {
           correctionAttempts += 1;
           completionProtocolFailed = true;
+          await noteCorrection("missing-reply", attempt, result);
           if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
           appendAttemptTranscript();
           retryMessages.push({
@@ -1472,6 +1615,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           if (validationError) {
             correctionAttempts += 1;
             completionProtocolFailed = true;
+            await noteCorrection("event-validation", attempt, result, validationError);
             if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
             appendAttemptTranscript();
             retryMessages.push({
@@ -1491,6 +1635,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             !channelId ||
             currentScheduledCompletionAttempt >= MAX_SCHEDULED_COMPLETION_ATTEMPTS
           ) {
+            replyDraft?.discard("retry-exhausted");
             const exhausted: ModelEventDraft = {
               type: "message.created",
               source: `agent:${agent.name}`,
@@ -1511,7 +1656,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           );
           const postedEvents = await flushMessages();
           if (eventDraft) {
-            await emitUnlessStopped(eventDraft);
+            await emitFinalReply(eventDraft);
             postedEvents.push(eventDraft);
             completionEventSequence += 1;
           }
@@ -1542,7 +1687,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
 
         const postedEvents = await flushMessages();
         if (eventDraft) {
-          await emitUnlessStopped(eventDraft);
+          await emitFinalReply(eventDraft);
           postedEvents.push(eventDraft);
           completionEventSequence += 1;
         }
@@ -1556,6 +1701,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       if (!responseText.trim() && postedMessageToChannel) {
         correctionAttempts += 1;
         completionProtocolFailed = true;
+        await noteCorrection("posted-without-status", attempt, result);
         if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
         appendAttemptTranscript();
         retryMessages.push({
@@ -1623,10 +1769,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
               });
             }
             const text = summary.text?.trim();
-            // Some providers serialize attempted tool calls into text even when
-            // tools are disabled. Never publish that protocol as a human reply.
-            const hasToolMarkup = /<\/?(?:tool_call|tool_calls|arg_key|arg_value|function_calls|invoke|parameter)\b|<\|(?:tool_call|tool_calls|function_call)[^>]*\|>/i.test(text ?? "");
-            if (text && !/^(\{|```)/.test(text) && !hasToolMarkup && !generateUsedTools(summary)) {
+            // Tool markup can appear even when tools are disabled.
+            if (text && !/^(\{|```)/.test(text) && !hasToolMarkup(text) && !generateUsedTools(summary)) {
               reply = text;
             }
           } catch {
@@ -1654,8 +1798,24 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
 
       completionProtocolFailed = true;
       correctionAttempts += 1;
+      const prose = proseWithoutStatus(result);
+      await noteCorrection(prose ? "reply-without-status" : "no-completion", attempt, result);
       appendAttemptTranscript();
       if (correctionAttempts >= MAX_EVENT_DISPATCH_ATTEMPTS) break;
+      if (prose) {
+        proseAwaitingStatus = prose;
+        retryMessages.push({
+          role: "system",
+          content: [
+            `Your previous response had no turn status (correction attempt ${correctionAttempts}/${MAX_EVENT_DISPATCH_ATTEMPTS}), so nothing was posted.`,
+            plainTextReplies
+              ? "If that text is your complete reply, do not write it again: respond with only the `ORGOPS_TURN_STATUS: <status>` line (WORK_FULLY_COMPLETE, BLOCKED or WAITING_USER) and the runner posts the text above as your reply."
+              : 'If that text is your complete reply, do not write it again: return only {"turnStatus":"WORK_FULLY_COMPLETE"} (or BLOCKED / WAITING_USER) and the runner posts the text above as your reply.',
+            "Otherwise continue the unfinished work, or return the actual terminal outcome using the documented completion contract.",
+          ].join("\n"),
+        });
+        continue;
+      }
       retryMessages.push({
         role: "system",
         content: [

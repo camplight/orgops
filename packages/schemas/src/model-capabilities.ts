@@ -166,3 +166,37 @@ export function resolveModelCapabilities(
     normalizeModelCapabilities(defaults?.capabilities),
   );
 }
+
+export type ModelCapabilityRecord = {
+  id: string;
+  provider: string;
+  modelName: string;
+  enabled: boolean;
+  defaults?: Record<string, unknown>;
+};
+
+/**
+ * Capabilities of configured model records, keyed by record id and by `provider:modelName`.
+ * Agents name their model as `provider:modelName`, while records created through the models
+ * API get a random id, so a lookup by id alone ignores their configured capabilities. An exact
+ * id wins; among records for the same model, an enabled one wins over disabled ones.
+ */
+export function indexModelCapabilities(
+  records: Iterable<ModelCapabilityRecord>,
+): Map<string, ModelCapabilities> {
+  const index = new Map<string, ModelCapabilities>();
+  const byModel = new Map<string, { capabilities: ModelCapabilities; enabled: boolean }>();
+  for (const record of records) {
+    const capabilities = resolveModelCapabilities(record.provider, record.modelName, record.defaults);
+    index.set(record.id, capabilities);
+    const key = `${record.provider}:${record.modelName}`;
+    const current = byModel.get(key);
+    if (!current || (record.enabled && !current.enabled)) {
+      byModel.set(key, { capabilities, enabled: record.enabled });
+    }
+  }
+  for (const [key, { capabilities }] of byModel) {
+    if (!index.has(key)) index.set(key, capabilities);
+  }
+  return index;
+}

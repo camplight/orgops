@@ -1,4 +1,4 @@
-import { asSchema, experimental_transcribe, generateText, stepCountIs } from "ai";
+import { asSchema, experimental_transcribe, generateText, stepCountIs, streamText } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createMistral } from "@ai-sdk/mistral";
@@ -12,6 +12,7 @@ import {
 import { generateWithBedrock } from "./bedrock";
 
 export { isOpenAIRealtimeModel } from "./openai-realtime";
+export { parsePartialJson } from "ai";
 export { signAwsV4Request, buildBedrockCanonicalUri, generateWithBedrock } from "./bedrock";
 
 export type LlmMessage = ModelMessage;
@@ -57,6 +58,41 @@ export type GenerateOptions = {
   env?: Record<string, string | undefined>;
   /** Optional hook called between model steps to append fresh messages. */
   pullMessages?: () => Promise<LlmMessage[] | undefined>;
+  /**
+   * Receives model output while it is generated. Only AI SDK providers stream; when set,
+   * generate() uses streamText and returns the same result shape plus `timing`.
+   * Bedrock and OpenAI realtime models ignore it.
+   */
+  onStream?: (part: GenerateStreamPart) => void;
+};
+
+export type GenerateStreamPart =
+  | { type: "step-start"; step: number }
+  | { type: "text-delta"; step: number; delta: string }
+  /** A tool call's JSON arguments start streaming (providers that stream tool input). */
+  | { type: "tool-input-start"; step: number; id: string; toolName: string }
+  | { type: "tool-input-delta"; step: number; id: string; delta: string }
+  | { type: "tool-call"; step: number; id?: string; toolName?: string }
+  | { type: "step-finish"; step: number; finishReason?: string };
+
+export type GenerateStepTiming = {
+  step: number;
+  /** Milliseconds from request start. */
+  startedMs: number;
+  firstChunkMs?: number;
+  firstTextMs?: number;
+  finishedMs?: number;
+};
+
+export type GenerateTiming = {
+  /** Epoch milliseconds when the request was issued. */
+  requestStartedAt: number;
+  /** First streamed chunk of any kind (text, reasoning, tool input). */
+  firstChunkMs?: number;
+  /** First visible text delta. */
+  firstTextMs?: number;
+  totalMs: number;
+  steps: GenerateStepTiming[];
 };
 
 export type LlmUsage = {
@@ -75,8 +111,16 @@ export type GenerateResult = {
   toolCalls?: unknown[];
   toolResults?: unknown[];
   finishReason?: string;
+  /** Tokens of the whole call, every tool-loop step included (what the call cost). */
   usage?: LlmUsage;
+  /**
+   * Tokens of the final step alone, when the provider reports steps separately. Its input
+   * tokens are the size of the context the model last saw.
+   */
+  lastStepUsage?: LlmUsage;
   providerMetadata?: unknown;
+  /** Present when the call streamed (GenerateOptions.onStream). */
+  timing?: GenerateTiming;
 };
 
 export type LlmTool = {
@@ -541,7 +585,7 @@ export async function generate(
       isOpenAIReasoningModel(modelName)
     );
 
-  const result = await generateText({
+  const callArgs = {
     model,
     ...buildPromptArgs(splitMessages),
     ...(shouldSendTemperature ? { temperature: options.temperature } : {}),
@@ -562,14 +606,133 @@ export async function generate(
           ? { providerOptions: { openai: { reasoningEffort: compatibleReasoningEffort } } }
           : {}),
     abortSignal: options.abortSignal,
-  });
+  } as Parameters<typeof generateText>[0];
+  if (options.onStream) {
+    return streamGenerate(callArgs, options.onStream, options.abortSignal);
+  }
+  const result = await generateText(callArgs);
+  return toGenerateResult(result, result.totalUsage);
+}
+
+type SdkStepLike = {
+  text: string;
+  response?: { messages?: unknown };
+  toolCalls?: unknown[];
+  toolResults?: unknown[];
+  finishReason?: string;
+  usage?: unknown;
+  providerMetadata?: unknown;
+};
+
+// generateText's result getters all read its final step, so the same mapping serves the
+// streamText final step: both paths report identical text, history and usage. `usage` is
+// the total over all steps; the final step's own usage is kept as `lastStepUsage`.
+function toGenerateResult(result: SdkStepLike, totalUsage: unknown): GenerateResult {
+  const lastStepUsage = normalizeUsage(result.usage);
   return {
     text: result.text,
-    responseMessages: result.response?.messages,
-    toolCalls: (result as { toolCalls?: unknown[] }).toolCalls,
-    toolResults: (result as { toolResults?: unknown[] }).toolResults,
-    finishReason: (result as { finishReason?: string }).finishReason,
-    usage: normalizeUsage((result as { usage?: unknown }).usage),
-    providerMetadata: (result as { providerMetadata?: unknown }).providerMetadata,
+    responseMessages: result.response?.messages as LlmMessage[] | undefined,
+    toolCalls: result.toolCalls,
+    toolResults: result.toolResults,
+    finishReason: result.finishReason,
+    usage: normalizeUsage(totalUsage) ?? lastStepUsage,
+    ...(lastStepUsage ? { lastStepUsage } : {}),
+    providerMetadata: result.providerMetadata,
   };
+}
+
+async function streamGenerate(
+  callArgs: Parameters<typeof generateText>[0],
+  onStream: (part: GenerateStreamPart) => void,
+  abortSignal?: AbortSignal,
+): Promise<GenerateResult> {
+  const requestStartedAt = Date.now();
+  const startedAt = performance.now();
+  const elapsed = () => Math.round(performance.now() - startedAt);
+  // generateText throws on the first provider error; streamText reports errors as
+  // stream parts instead. Keep the first one, stop the stream (no further steps or tool
+  // calls), and rethrow the original object so callers' error checks still match.
+  const stopOnError = new AbortController();
+  let streamError: { error: unknown } | null = null;
+  const recordError = (error: unknown) => {
+    if (streamError) return;
+    streamError = { error };
+    stopOnError.abort();
+  };
+  const timing: GenerateTiming = { requestStartedAt, totalMs: 0, steps: [] };
+  let currentStep: GenerateStepTiming | null = null;
+  const markChunk = (text: boolean) => {
+    const at = elapsed();
+    timing.firstChunkMs ??= at;
+    if (currentStep) currentStep.firstChunkMs ??= at;
+    if (!text) return;
+    timing.firstTextMs ??= at;
+    if (currentStep) currentStep.firstTextMs ??= at;
+  };
+  const emit = (part: GenerateStreamPart) => {
+    try {
+      onStream(part);
+    } catch (error) {
+      console.warn("llm.stream.listener_failed", error);
+    }
+  };
+
+  const result = streamText({
+    ...callArgs,
+    abortSignal: abortSignal ? AbortSignal.any([abortSignal, stopOnError.signal]) : stopOnError.signal,
+    onError: ({ error }) => recordError(error),
+  } as Parameters<typeof streamText>[0]);
+
+  let stepIndex = -1;
+  try {
+    for await (const part of result.fullStream) {
+      if (streamError) break;
+      switch (part.type) {
+        case "start-step":
+          stepIndex += 1;
+          currentStep = { step: stepIndex, startedMs: elapsed() };
+          timing.steps.push(currentStep);
+          emit({ type: "step-start", step: stepIndex });
+          break;
+        case "text-delta":
+          markChunk(true);
+          if (part.text) emit({ type: "text-delta", step: stepIndex, delta: part.text });
+          break;
+        case "reasoning-delta":
+          markChunk(false);
+          break;
+        case "tool-input-start":
+          markChunk(false);
+          emit({ type: "tool-input-start", step: stepIndex, id: part.id, toolName: part.toolName });
+          break;
+        case "tool-input-delta":
+          markChunk(false);
+          if (part.delta) emit({ type: "tool-input-delta", step: stepIndex, id: part.id, delta: part.delta });
+          break;
+        case "tool-call":
+          markChunk(false);
+          emit({ type: "tool-call", step: stepIndex, id: part.toolCallId, toolName: part.toolName });
+          break;
+        case "finish-step":
+          if (currentStep) currentStep.finishedMs = elapsed();
+          emit({ type: "step-finish", step: stepIndex, finishReason: part.finishReason });
+          break;
+        case "error":
+          recordError(part.error);
+          break;
+        default:
+          break;
+      }
+    }
+  } catch (error) {
+    recordError(error);
+  }
+  if (abortSignal?.aborted) throw abortSignal.reason;
+  if (streamError) throw (streamError as { error: unknown }).error;
+  const steps = await result.steps;
+  const finalStep = steps[steps.length - 1];
+  if (!finalStep) throw new Error("LLM stream finished without a step.");
+  const totalUsage = await result.totalUsage;
+  timing.totalMs = elapsed();
+  return { ...toGenerateResult(finalStep as unknown as SdkStepLike, totalUsage), timing };
 }

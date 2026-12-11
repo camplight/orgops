@@ -31,6 +31,7 @@ export const agents = sqliteTable("agents", {
   classic_max_model_steps: integer("classic_max_model_steps"),
   context_session_gap_ms: integer("context_session_gap_ms"),
   emit_audit_events: integer("emit_audit_events").notNull().default(1),
+  stream_replies: integer("stream_replies").notNull().default(0),
   llm_style: text("llm_style").notNull().default("DO"),
   openai_compatible_reasoning_effort: text("openai_compatible_reasoning_effort"),
   memory_context_mode: text("memory_context_mode")

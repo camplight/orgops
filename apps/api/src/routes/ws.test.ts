@@ -115,3 +115,56 @@ it("revalidates sessions before forwarding events on an existing socket", () => 
   expect(socket.send).toHaveBeenCalledTimes(1);
   handlers.onClose();
 });
+
+it("forwards reply drafts only to viewers of the draft's channel", () => {
+  const viewers = new Set(["viewer"]);
+  const makeSocket = (username: string) => {
+    let factory: any;
+    const deliveries = new Map<string, (payload: WsServerMessage) => void>();
+    const socket = { send: vi.fn(), close: vi.fn() };
+    registerWsRoutes({ get: vi.fn() } as any, {
+      upgradeWebSocket: (fn: any) => {
+        factory = fn;
+      },
+      resolveRequestUser: () => ({ id: username, username, mustChangePassword: false }),
+      access: {
+        // Subscribing is allowed for both; delivery rechecks the draft's own channel.
+        canViewChannel: (user: RequestUser, channelId: string) =>
+          channelId === "open" || (channelId === "chat" && viewers.has(String(user.username))),
+      } as any,
+      bus: {
+        subscribe: (topic: string, handler: (payload: WsServerMessage) => void) => {
+          deliveries.set(topic, handler);
+          return () => {};
+        },
+      } as any,
+    });
+    const handlers = factory({});
+    return { handlers, socket, deliveries };
+  };
+  const draft = (topic: string, channelId: string): WsServerMessage => ({
+    type: "reply_draft",
+    topic,
+    data: { draftId: "d1", agentName: "a", channelId, triggerEventId: "t", attempt: 1, seq: 1, text: "hi", state: "streaming" },
+  });
+
+  const viewer = makeSocket("viewer");
+  viewer.handlers.onMessage({ data: JSON.stringify({ type: "subscribe", topic: "channel:chat" }) }, viewer.socket);
+  viewer.handlers.onMessage({ data: JSON.stringify({ type: "subscribe", topic: "channel:open" }) }, viewer.socket);
+  viewer.socket.send.mockClear();
+  viewer.deliveries.get("channel:chat")!(draft("channel:chat", "chat"));
+  expect(viewer.socket.send).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(viewer.socket.send.mock.calls[0]![0])).toMatchObject({ type: "reply_draft", data: { text: "hi" } });
+  // A draft is only valid on its own channel topic.
+  viewer.deliveries.get("channel:open")!(draft("channel:open", "chat"));
+  expect(viewer.socket.send).toHaveBeenCalledTimes(1);
+
+  const outsider = makeSocket("outsider");
+  outsider.handlers.onMessage({ data: JSON.stringify({ type: "subscribe", topic: "channel:open" }) }, outsider.socket);
+  outsider.socket.send.mockClear();
+  outsider.deliveries.get("channel:open")!(draft("channel:open", "chat"));
+  expect(outsider.socket.send).not.toHaveBeenCalled();
+  // Subscribing to the draft's channel is refused, so nothing is delivered there either.
+  outsider.handlers.onMessage({ data: JSON.stringify({ type: "subscribe", topic: "channel:chat" }) }, outsider.socket);
+  expect(outsider.deliveries.has("channel:chat")).toBe(false);
+});

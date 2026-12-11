@@ -23,6 +23,7 @@ type AgentForm = {
   openaiCompatibleReasoningEffort: "" | "minimal" | "low" | "medium" | "high";
   memoryContextMode: "PER_CHANNEL_CROSS_CHANNEL" | "FULL_CHANNEL_EVENTS" | "OFF";
   emitAuditEvents: boolean;
+  streamReplies: boolean;
   llmCallTimeoutMs: string;
   contextSessionGapMs: string;
   workspacePath: string;
@@ -84,6 +85,7 @@ const DEFAULT_AGENT_FORM: AgentForm = {
   openaiCompatibleReasoningEffort: "",
   memoryContextMode: "PER_CHANNEL_CROSS_CHANNEL",
   emitAuditEvents: true,
+  streamReplies: false,
   llmCallTimeoutMs: "",
   contextSessionGapMs: "",
   workspacePath: ".orgops-data/workspaces/default",
@@ -521,6 +523,7 @@ export function AgentsScreen({
           ? selectedAgent.memoryContextMode
           : "PER_CHANNEL_CROSS_CHANNEL",
       emitAuditEvents: selectedAgent.emitAuditEvents !== false,
+      streamReplies: selectedAgent.streamReplies === true,
       llmCallTimeoutMs:
         selectedAgent.llmCallTimeoutMs && selectedAgent.llmCallTimeoutMs > 0
           ? String(selectedAgent.llmCallTimeoutMs)
@@ -1004,6 +1007,7 @@ export function AgentsScreen({
       const modelId = isWrappedMode ? "wrapped:none" : form.modelId.trim();
       const memoryContextMode = isWrappedMode ? "OFF" : form.memoryContextMode;
       const emitAuditEvents = isWrappedMode ? true : form.emitAuditEvents;
+      const streamReplies = form.mode === "CLASSIC" ? form.streamReplies : false;
       const soulContents = isWrappedMode ? "" : form.soulContents;
       const enabledSkills = form.enabledSkills;
       const alwaysPreloadedSkills = isWrappedMode ? [] : form.alwaysPreloadedSkills;
@@ -1021,6 +1025,7 @@ export function AgentsScreen({
           mode: form.mode,
           memoryContextMode,
           emitAuditEvents,
+          streamReplies,
           llmCallTimeoutMs: llmCallTimeoutMs === null ? "" : String(llmCallTimeoutMs),
           contextSessionGapMs:
             contextSessionGapMs === null ? "" : String(contextSessionGapMs),
@@ -1057,6 +1062,7 @@ export function AgentsScreen({
           form.openaiCompatibleReasoningEffort,
         memoryContextMode,
         emitAuditEvents,
+        streamReplies,
         llmCallTimeoutMs: llmCallTimeoutMs === null ? "" : String(llmCallTimeoutMs),
         contextSessionGapMs:
           contextSessionGapMs === null ? "" : String(contextSessionGapMs),
@@ -1905,6 +1911,29 @@ export function AgentsScreen({
                         }}
                       />
                       <span>Emit observability/debug audit events for this agent</span>
+                    </label>
+                    ) : null}
+                    {form.mode === "CLASSIC" ? (
+                    <label className="flex items-start gap-2 rounded border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-300">
+                      <input
+                        type="checkbox"
+                        className="mt-1"
+                        checked={form.streamReplies}
+                        onChange={(e) => {
+                          setIsFormDirty(true);
+                          setSaveStatus(null);
+                          setForm((prev) => ({
+                            ...prev,
+                            streamReplies: e.target.checked
+                          }));
+                        }}
+                      />
+                      <span>
+                        Stream replies
+                        <span className="block text-xs text-slate-500">
+                          Show replies while the agent writes them (supported providers only)
+                        </span>
+                      </span>
                     </label>
                     ) : null}
                     <div className="space-y-1">

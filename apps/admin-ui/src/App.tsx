@@ -28,6 +28,13 @@ import {
   ProfileScreen
 } from "./screens";
 import { useAuth, useOrgOpsData, useWebSocket } from "./hooks";
+import {
+  applyReplyDraft,
+  clearReplyDraftsForEvent,
+  pruneStaleReplyDrafts,
+  visibleReplyDrafts,
+  type ReplyDrafts
+} from "./utils/replyDrafts";
 import type {
   AgentWorkspaceFileResponse,
   AgentWorkspaceListResponse,
@@ -156,6 +163,7 @@ export default function App() {
   const [activeChatTarget, setActiveChatTarget] = useState<ChatTarget | null>(null);
   const [activeChatSelectionId, setActiveChatSelectionId] = useState<string | null>(null);
   const [chatEvents, setChatEvents] = useState<EventRow[]>([]);
+  const [replyDrafts, setReplyDrafts] = useState<ReplyDrafts>({});
   const [messageText, setMessageText] = useState("");
   const [eventFilters, setEventFilters] = useState(DEFAULT_EVENT_FILTERS);
   const [appliedEventFilters, setAppliedEventFilters] = useState(DEFAULT_EVENT_FILTERS);
@@ -270,6 +278,7 @@ export default function App() {
   );
 
   const handleWsEvent = useCallback((event: EventRow) => {
+    setReplyDrafts((current) => clearReplyDraftsForEvent(current, event));
     const now = Date.now();
     const matchesFilters = matchesAppliedEventFilters(
       event,
@@ -337,6 +346,22 @@ export default function App() {
     [data.setProcessOutput]
   );
 
+  const handleReplyDraft = useCallback((draft: unknown) => {
+    setReplyDrafts((current) => applyReplyDraft(current, draft, Date.now()));
+  }, []);
+  const handleWsDisconnect = useCallback(() => {
+    setReplyDrafts({});
+  }, []);
+  const hasReplyDrafts = Object.keys(replyDrafts).length > 0;
+  useEffect(() => {
+    if (!hasReplyDrafts) return;
+    // Drafts whose turn never reported back fade out.
+    const timer = window.setInterval(() => {
+      setReplyDrafts((current) => pruneStaleReplyDrafts(current, Date.now()));
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasReplyDrafts]);
+
   useWebSocket({
     authenticated,
     onAgentStatus: handleAgentStatus,
@@ -344,6 +369,8 @@ export default function App() {
     onProcessOutput: (processId, d) =>
       handleProcessOutput(processId, [d as ProcessOutputRow]),
     onDashboardChanged: scheduleDashboardDataRealtimeRefresh,
+    onReplyDraft: handleReplyDraft,
+    onDisconnect: handleWsDisconnect,
     activeChannelId,
     activeProcessId
   });
@@ -1367,6 +1394,7 @@ export default function App() {
               }))
           ]}
           events={chatEvents}
+          replyDrafts={visibleReplyDrafts(replyDrafts, activeChatTarget?.id ?? null)}
           activeChannelId={activeChatTarget?.id ?? null}
           activeTargetId={activeChatSelectionId}
           messageText={messageText}

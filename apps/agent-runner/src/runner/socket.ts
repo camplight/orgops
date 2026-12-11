@@ -153,9 +153,25 @@ export function createRunnerSocketClient(deps: RunnerSocketClientDeps) {
     current?.close();
   }
 
+  /**
+   * Fire-and-forget message to the API (e.g. transient reply drafts). Dropped, not
+   * queued, while the socket is closed: callers must not depend on delivery.
+   */
+  function send(message: { type: string } & Record<string, unknown>): boolean {
+    const current = socket;
+    if (!current || current.readyState !== WebSocket.OPEN) return false;
+    try {
+      current.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     start,
     stop,
+    send,
     isConnected: () => socket?.readyState === WebSocket.OPEN,
   };
 }

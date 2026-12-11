@@ -19,6 +19,8 @@ export type Agent = {
   classicMaxModelSteps?: number | null;
   contextSessionGapMs?: number | null;
   emitAuditEvents?: boolean;
+  /** Send live reply drafts while the model writes (CLASSIC turns on streaming providers). Off unless true. */
+  streamReplies?: boolean;
   llmStyle?: "DO" | "THINK";
   openaiCompatibleReasoningEffort?: "minimal" | "low" | "medium" | "high" | null;
   memoryContextMode?:
