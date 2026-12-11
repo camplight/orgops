@@ -32,7 +32,13 @@ it('expires password sessions and rotates credentials after a password change',a
   expect((await f.request('/api/auth/me',undefined,f.member)).status).toBe(401);
   expect((await f.request('/api/auth/me',undefined,other)).status).toBe(401);
   expect((await f.request('/api/auth/me',undefined,fresh)).status).toBe(200);
-  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+8*60*60*1000+1);
-  try{expect((await f.request('/api/auth/me',undefined,fresh)).status).toBe(401);}finally{clock.mockRestore();}
+  // Sessions renew while in use and end after 7 idle days (or 30 days after sign-in).
+  const start=Date.now(),hour=60*60*1000;
+  const clock=vi.spyOn(Date,'now').mockReturnValue(start+8*hour+1);
+  try{
+   expect((await f.request('/api/auth/me',undefined,fresh)).status).toBe(200);
+   clock.mockReturnValue(start+8*hour+7*24*hour+2);
+   expect((await f.request('/api/auth/me',undefined,fresh)).status).toBe(401);
+  }finally{clock.mockRestore();}
  }finally{f.close();}
 });
