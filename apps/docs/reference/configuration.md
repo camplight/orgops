@@ -13,6 +13,8 @@ lists them with comments.
 | `ORGOPS_MASTER_KEY` | — | **Required.** 32-byte base64 key for secret encryption |
 | `ORGOPS_RUNNER_TOKEN` | `dev-runner-token` | Global runner token shared by API and runners |
 | `ORGOPS_COOKIE_SECURE` | `auto` | `auto`, `always` or `never` |
+| `ORGOPS_SESSION_IDLE_TIMEOUT_HOURS` | `168` | Sign-in ends after this many hours without use |
+| `ORGOPS_SESSION_MAX_AGE_HOURS` | `720` | Sign-in ends this many hours after login, even when in use |
 | `ORGOPS_SYSTEM_AGENT_MODEL` | — | Seeds a public `system` agent on an empty database (`openai`, `anthropic`, `openrouter`, `mistral`, `liquid` or `provider:model`) |
 | `ORGOPS_PROJECT_ROOT` | auto | Monorepo root override |
 | `ORGOPS_WORKSPACE_ROOT` | `.orgops-data/workspaces` | Root for managed agent workspaces |
