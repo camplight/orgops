@@ -149,8 +149,6 @@ type CreateTurnExecutorInput = {
   };
   /** Transport for live reply drafts of CLASSIC turns; used only for agents with `streamReplies`. */
   replyDrafts?: { send: (message: ReplyDraftMessage) => void };
-  /** Opens the provider connection while the turn composes its prompt. */
-  warmProvider?: (modelId: string, env: Record<string, string>) => void;
   api: Pick<
     RunnerApi,
     | "apiFetch"
@@ -754,12 +752,6 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         fallbackUsed: routingDecision.fallbackUsed,
       });
     }
-    // Open the provider connection while the prompt is composed.
-    try {
-      input.warmProvider?.(agent.modelId, injectionEnv);
-    } catch {
-      // Warm-up is best effort.
-    }
     const channelRecord = await input.api.getChannelRecord(channelId);
     const soul = typeof agent.soulContents === "string" ? agent.soulContents : "";
     const resolvedSkillRoots = (() => {
@@ -1128,8 +1120,6 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             deferMessage: (draft: ModelEventDraft) => {
               pendingMessages.push(draft);
             },
-            claimReplyDraft: (draft: { type: string; channelId?: string; payload?: unknown }) =>
-              scope.replyDraft?.commitToolReply(draft),
           }
         : {}),
       extraAllowedRoots: selectedSkills.map((skill: any) => skill.path),

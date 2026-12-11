@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { getRegisteredOrgOpsPlugins, loadOrgOpsPlugins } from "@orgops/schemas";
-import { warmProviderConnection } from "@orgops/llm";
 import { resolveSkillRoots } from "@orgops/skills";
 import { stopAllRunningProcesses } from "./tools/shell";
 import { createChannelLoopManager } from "./channel-loop";
@@ -130,18 +129,8 @@ function wakeRunnerLoop() {
   resolve?.();
 }
 
-// A new chat message usually starts a turn: open the provider connection now, while the
-// runner fetches the batch and composes the prompt. Debounced per provider origin.
-function warmProviderForWakeup(event: RunnerSocketWakeup) {
-  if (event.eventType !== "message.created") return;
-  const agent = cachedAgents.get(event.agentName);
-  if (!agent || (agent.mode ?? "CLASSIC") !== "CLASSIC") return;
-  void warmProviderConnection(agent.modelId);
-}
-
 function enqueueSocketWakeups(events: RunnerSocketWakeup[]) {
   for (const event of events) {
-    warmProviderForWakeup(event);
     if (!event.channelId) {
       fullPollRequested = true;
       continue;
@@ -182,7 +171,6 @@ const handleTurn = createTurnExecutor({
   llmCallTimeoutMs: LLM_CALL_TIMEOUT_MS,
   // Live reply drafts (agents with streamReplies) ride the wake socket; they are dropped while it is disconnected.
   replyDrafts: { send: (message) => runnerSocket.send(message) },
-  warmProvider: (modelId, env) => void warmProviderConnection(modelId, { env }),
   runtimeAuth: {
     apiBaseUrl: API_URL,
     runnerToken: process.env.ORGOPS_RUNNER_TOKEN ?? "dev-runner-token",

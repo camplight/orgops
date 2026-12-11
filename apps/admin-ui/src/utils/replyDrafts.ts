@@ -11,6 +11,7 @@ export type ReplyDraft = {
   seq: number;
   text: string;
   state: "streaming" | "discarded";
+  startedAt: number;
   receivedAt: number;
 };
 
@@ -47,6 +48,7 @@ export function applyReplyDraft(drafts: ReplyDrafts, data: unknown, now: number)
       seq: record.seq,
       text: record.text,
       state: record.state,
+      startedAt: existing?.startedAt ?? now,
       receivedAt: now
     }
   };
@@ -91,7 +93,7 @@ export function visibleReplyDrafts(drafts: ReplyDrafts, channelId: string | null
   if (!channelId) return [];
   return Object.values(drafts)
     .filter((draft) => draft.channelId === channelId && draft.state === "streaming" && draft.text.trim())
-    .sort((left, right) => left.receivedAt - right.receivedAt);
+    .sort((left, right) => left.startedAt - right.startedAt || left.draftId.localeCompare(right.draftId));
 }
 
 /** Plain draft text; secret-input forms only render from the stored message. */

@@ -80,6 +80,15 @@ describe("reply draft state", () => {
     expect(pruneStaleReplyDrafts(drafts, 1_000 + REPLY_DRAFT_STALE_MS - 1)).toBe(drafts);
     expect(pruneStaleReplyDrafts(drafts, 1_000 + REPLY_DRAFT_STALE_MS)).toEqual({});
   });
+
+  it("keeps stable draft ordering by startedAt while snapshots interleave", () => {
+    let drafts: ReplyDrafts = {};
+    drafts = applyReplyDraft(drafts, draft({ draftId: "draft-a", agentName: "alpha", seq: 1, text: "A1" }), 100);
+    drafts = applyReplyDraft(drafts, draft({ draftId: "draft-b", agentName: "beta", seq: 1, text: "B1" }), 200);
+    drafts = applyReplyDraft(drafts, draft({ draftId: "draft-a", agentName: "alpha", seq: 2, text: "A2" }), 300);
+    expect(visibleReplyDrafts(drafts, "chat").map((entry) => entry.draftId)).toEqual(["draft-a", "draft-b"]);
+    expect(drafts["draft-a"]).toMatchObject({ startedAt: 100, receivedAt: 300 });
+  });
 });
 
 describe("replyDraftDisplayText", () => {

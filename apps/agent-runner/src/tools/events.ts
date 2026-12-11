@@ -36,18 +36,15 @@ function parseStringifiedObject(value: unknown): unknown {
   }
 }
 
-// Keys that decide where and when a message goes come before `payload`, so models that
-// follow the schema's order write them first (live reply drafts rely on that order).
 const emitSchema = z.object({
   type: z.string().min(1),
+  payload: z.preprocess(parseStringifiedObject, z.unknown()).optional(),
   channelId: z.string().min(1).optional(),
   parentEventId: z.string().min(1).optional(),
   idempotencyKey: z.string().min(1).optional(),
   stageUntilTurnSettled: z.boolean().optional(),
   awaitDeliveryMs: z.number().int().min(1).max(120_000).optional(),
-}).merge(scheduleOptionsSchema).extend({
-  payload: z.preprocess(parseStringifiedObject, z.unknown()).optional(),
-});
+}).merge(scheduleOptionsSchema);
 
 const channelMessagesSchema = z.object({
   channelId: z.string().min(1),
@@ -1376,14 +1373,10 @@ export async function execute(
         note: "Message staged for this attempt; retries discard it. No event is persisted yet, so awaitDeliveryMs cannot resolve until the turn settles.",
       };
     }
-    const draftId =
-      eventDraft.type === "message.created" && deliverAt === undefined
-        ? ctx.claimReplyDraft?.(eventDraft)
-        : undefined;
     const response = await ctx.apiFetch("/api/events", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(draftId ? { ...eventDraft, id: draftId } : eventDraft),
+      body: JSON.stringify(eventDraft),
     });
     const event = (await response.json()) as Record<string, unknown>;
     let delivery:

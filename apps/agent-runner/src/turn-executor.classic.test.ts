@@ -39,7 +39,6 @@ function setup(
     trigger?: Partial<Event>;
     events?: Event[];
     replyDrafts?: boolean;
-    warmProvider?: (modelId: string, env: Record<string, string>) => void;
   } = {},
 ) {
   const emitted: Array<{
@@ -85,7 +84,6 @@ function setup(
     llmCallTimeoutMs: 10_000,
     turnCancellations,
     ...(options.replyDrafts ? { replyDrafts: { send: (message: ReplyDraftMessage) => drafts.push(message) } } : {}),
-    ...(options.warmProvider ? { warmProvider: options.warmProvider } : {}),
     api: {
       apiFetch,
       emitEvent: async (event) => {
@@ -1342,7 +1340,7 @@ describe("CLASSIC live reply drafts", () => {
     expect(reply?.payload).toEqual({ text: "The answer is 42." });
   });
 
-  it("streams a reply posted with events_emit and posts it under the draft id", async () => {
+  it("does not stream events_emit tool arguments as drafts", async () => {
     const posted: Array<Record<string, unknown>> = [];
     const ctx = setup({
       replyDrafts: true,
@@ -1351,59 +1349,16 @@ describe("CLASSIC live reply drafts", () => {
         if (path !== "/api/events" || init?.method !== "POST") return undefined;
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         posted.push(body);
-        return Response.json({ id: body.id ?? "evt-posted", status: "DELIVERED", ...body });
+        return Response.json({ id: "evt-posted", status: "DELIVERED", ...body });
       },
     });
     const args = { type: "message.created", payload: { text: "Posted from the tool." } };
-    vi.mocked(generate)
-      .mockImplementationOnce(async (_model, _messages, options) => {
-        const onStream = options?.onStream;
-        onStream?.({ type: "step-start", step: 0 });
-        onStream?.({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
-        for (const chunk of JSON.stringify(args).match(/.{1,10}/gs) ?? []) {
-          onStream?.({ type: "tool-input-delta", step: 0, id: "call-1", delta: chunk });
-        }
-        onStream?.({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        await options?.tools?.events_emit?.execute?.(args);
-        onStream?.({ type: "step-finish", step: 0, finishReason: "tool-calls" });
-        onStream?.({ type: "step-start", step: 1 });
-        return {
-          text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
-          toolCalls: [{ toolName: "events_emit" }],
-          toolResults: [{ toolName: "events_emit" }],
-          finishReason: "stop",
-        } as Awaited<ReturnType<typeof generate>>;
-      });
-    await ctx.run();
-    expect(ctx.drafts.at(-1)).toMatchObject({ state: "streaming", text: "Posted from the tool." });
-    expect(ctx.drafts.some((draft) => draft.state === "discarded")).toBe(false);
-    const message = posted.find((body) => body.type === "message.created");
-    expect(message?.id).toBe(ctx.drafts.at(-1)?.draftId);
-    expect(message?.payload).toEqual({ text: "Posted from the tool." });
-  });
-
-  it("never shows a draft after events_emit posted the message, even while a snapshot is still parsing", async () => {
-    const state: { drafts?: ReplyDraftMessage[]; draftsAtPost?: number } = {};
-    const ctx = setup({
-      replyDrafts: true,
-      agentOverrides: streamingAgent,
-      fetch: (path, init) => {
-        if (path !== "/api/events" || init?.method !== "POST") return undefined;
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        if (body.type === "message.created") state.draftsAtPost = state.drafts?.length ?? 0;
-        return Response.json({ id: body.id ?? "evt-posted", status: "DELIVERED", ...body });
-      },
-    });
-    state.drafts = ctx.drafts;
-    const args = { type: "message.created", payload: { text: "Posted right away." } };
     vi.mocked(generate).mockImplementationOnce(async (_model, _messages, options) => {
       const onStream = options?.onStream;
       onStream?.({ type: "step-start", step: 0 });
       onStream?.({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
       onStream?.({ type: "tool-input-delta", step: 0, id: "call-1", delta: JSON.stringify(args) });
       onStream?.({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
-      // The tool runs at once, before the snapshot of its arguments has been parsed.
       await options?.tools?.events_emit?.execute?.(args);
       onStream?.({ type: "step-finish", step: 0, finishReason: "tool-calls" });
       return {
@@ -1414,9 +1369,10 @@ describe("CLASSIC live reply drafts", () => {
       } as Awaited<ReturnType<typeof generate>>;
     });
     await ctx.run();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(state.draftsAtPost).toBeDefined();
-    expect(ctx.drafts.slice(state.draftsAtPost).filter((draft) => draft.state === "streaming")).toEqual([]);
+    expect(ctx.drafts).toEqual([]);
+    const message = posted.find((body) => body.type === "message.created");
+    expect(message?.payload).toEqual({ text: "Posted from the tool." });
+    expect(message).not.toHaveProperty("id");
   });
 
   it("aborts a timed-out model call and ignores what it streams after the turn ended", async () => {
@@ -1567,14 +1523,10 @@ describe("CLASSIC live reply drafts", () => {
   });
 });
 
-describe("CLASSIC provider warm-up and latency", () => {
-  it("warms the provider before the model call and records time to first token", async () => {
-    const order: string[] = [];
+describe("CLASSIC latency and billing", () => {
+  it("records time to first token on usage metadata", async () => {
     const usageBodies: Array<Record<string, unknown>> = [];
     const ctx = setup({
-      warmProvider: (modelId, env) => {
-        order.push(`warm:${modelId}:${JSON.stringify(env)}`);
-      },
       fetch: (path, init) => {
         if (path !== "/api/billing/usage") return undefined;
         usageBodies.push(JSON.parse(String(init?.body)));
@@ -1582,19 +1534,15 @@ describe("CLASSIC provider warm-up and latency", () => {
       },
     });
     const timing = { requestStartedAt: 1, firstChunkMs: 300, firstTextMs: 450, totalMs: 900, steps: [] };
-    vi.mocked(generate).mockImplementation(async () => {
-      order.push("generate");
-      return {
-        text: finalReply("hi"),
-        toolCalls: [],
-        toolResults: [],
-        finishReason: "stop",
-        usage: { inputTokens: 10, outputTokens: 2 },
-        timing,
-      };
+    vi.mocked(generate).mockResolvedValue({
+      text: finalReply("hi"),
+      toolCalls: [],
+      toolResults: [],
+      finishReason: "stop",
+      usage: { inputTokens: 10, outputTokens: 2 },
+      timing,
     });
     await ctx.run();
-    expect(order).toEqual(["warm:openai:gpt-4o-mini:{}", "generate"]);
     expect(usageBodies[0]?.metadata).toEqual({ attempt: 1, finishReason: "stop", timing });
   });
 

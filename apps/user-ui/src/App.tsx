@@ -25,6 +25,7 @@ import { hasJsonRenderBlock, splitJsonRenderMarkdown } from "./jsonRenderMarkdow
 import {
   applyReplyDraft,
   clearReplyDraftsForEvent,
+  clearReplyDraftsForEvents,
   pruneStaleReplyDrafts,
   replyDraftDisplayText,
   visibleReplyDrafts,
@@ -1862,6 +1863,7 @@ export default function App() {
       setEvents((current) =>
         options?.showLoading ? chronologicalEvents : mergeEventsChronologically(current, chronologicalEvents)
       );
+      setReplyDrafts((current) => clearReplyDraftsForEvents(current, chronologicalEvents));
       for (const loadedEvent of chronologicalEvents) {
         if (loadedEvent.type !== "message.created") continue;
         const chunkEventId = messageVoiceMeta(loadedEvent.payload)?.chunkEventId;
@@ -2485,6 +2487,7 @@ export default function App() {
       ws.onerror = () => ws.close();
       ws.onclose = () => {
         setWsConnected(false);
+        setReplyDrafts({});
         if (!wsShouldReconnectRef.current) return;
         const delay = Math.min(5000, 400 * 2 ** wsReconnectAttemptRef.current);
         wsReconnectAttemptRef.current += 1;
@@ -5111,7 +5114,7 @@ export default function App() {
             )}
             {activeReplyDrafts.map((draft) => (
               <article
-                aria-live="polite"
+                aria-busy="true"
                 className="message message-agent message-draft"
                 data-draft-id={draft.draftId}
                 key={`draft-${draft.draftId}`}

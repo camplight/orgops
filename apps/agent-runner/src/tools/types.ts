@@ -30,9 +30,6 @@ export type ExecuteContext = {
   apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   emitEvent: (event: unknown) => Promise<void>;
   emitAudit: (type: string, payload: unknown, source?: string) => Promise<void>;
-  // A live reply draft that followed this events_emit call: returns the draft's id for the
-  // message being posted now, so clients swap the draft for it in place.
-  claimReplyDraft?: (event: { type: string; channelId?: string; payload?: unknown }) => string | undefined;
   // CLASSIC turns can stage unscheduled chat output until final response validation succeeds.
   deferMessage?: (event: {
     type: string;

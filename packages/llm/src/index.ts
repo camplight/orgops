@@ -13,15 +13,6 @@ import { generateWithBedrock } from "./bedrock";
 
 export { isOpenAIRealtimeModel } from "./openai-realtime";
 export { parsePartialJson } from "ai";
-export {
-  DEFAULT_LLM_KEEPALIVE_MS,
-  createProviderDispatcher,
-  createProviderWarmer,
-  installProviderDispatcher,
-  resolveLlmKeepAliveMs,
-  resolveProviderBaseUrl,
-  warmProviderConnection,
-} from "./http";
 export { signAwsV4Request, buildBedrockCanonicalUri, generateWithBedrock } from "./bedrock";
 
 export type LlmMessage = ModelMessage;

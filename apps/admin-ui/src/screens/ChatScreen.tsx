@@ -55,7 +55,7 @@ const CHAT_WINDOW_SIZE = 250;
 function ReplyDraftText({ text }: { text: string }) {
   return (
     <div
-      aria-live="polite"
+      aria-busy="true"
       className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words border-l border-sky-800/70 pl-3 text-sm text-slate-200"
     >
       {replyDraftPlainText(text)}

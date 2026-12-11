@@ -15,6 +15,7 @@ export type ReplyDraft = {
   seq: number;
   text: string;
   state: "streaming" | "discarded";
+  startedAt: number;
   receivedAt: number;
 };
 
@@ -31,7 +32,7 @@ type EventLike = {
   payload?: unknown;
 };
 
-export function parseReplyDraft(data: unknown): Omit<ReplyDraft, "receivedAt"> | null {
+export function parseReplyDraft(data: unknown): Omit<ReplyDraft, "startedAt" | "receivedAt"> | null {
   if (!data || typeof data !== "object") return null;
   const record = data as Record<string, unknown>;
   const text = typeof record.text === "string" ? record.text : null;
@@ -65,7 +66,10 @@ export function applyReplyDraft(drafts: ReplyDrafts, data: unknown, now: number)
   if (!draft) return drafts;
   const existing = drafts[draft.draftId];
   if (existing && (existing.seq >= draft.seq || existing.state === "discarded")) return drafts;
-  return { ...drafts, [draft.draftId]: { ...draft, receivedAt: now } };
+  return {
+    ...drafts,
+    [draft.draftId]: { ...draft, startedAt: existing?.startedAt ?? now, receivedAt: now },
+  };
 }
 
 function agentNameFromSource(source: string | undefined) {
@@ -100,6 +104,14 @@ export function clearReplyDraftsForEvent(drafts: ReplyDrafts, event: EventLike):
   return next;
 }
 
+export function clearReplyDraftsForEvents(drafts: ReplyDrafts, events: EventLike[]): ReplyDrafts {
+  let next = drafts;
+  for (const event of events) {
+    next = clearReplyDraftsForEvent(next, event);
+  }
+  return next;
+}
+
 export function pruneStaleReplyDrafts(drafts: ReplyDrafts, now: number): ReplyDrafts {
   let next = drafts;
   for (const draft of Object.values(drafts)) {
@@ -114,7 +126,7 @@ export function visibleReplyDrafts(drafts: ReplyDrafts, channelId: string | null
   if (!channelId) return [];
   return Object.values(drafts)
     .filter((draft) => draft.channelId === channelId && draft.state === "streaming" && draft.text.trim())
-    .sort((left, right) => left.receivedAt - right.receivedAt);
+    .sort((left, right) => left.startedAt - right.startedAt || left.draftId.localeCompare(right.draftId));
 }
 
 const FENCE_LINE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\n`]*)$/;

@@ -349,6 +349,9 @@ export default function App() {
   const handleReplyDraft = useCallback((draft: unknown) => {
     setReplyDrafts((current) => applyReplyDraft(current, draft, Date.now()));
   }, []);
+  const handleWsDisconnect = useCallback(() => {
+    setReplyDrafts({});
+  }, []);
   const hasReplyDrafts = Object.keys(replyDrafts).length > 0;
   useEffect(() => {
     if (!hasReplyDrafts) return;
@@ -367,6 +370,7 @@ export default function App() {
       handleProcessOutput(processId, [d as ProcessOutputRow]),
     onDashboardChanged: scheduleDashboardDataRealtimeRefresh,
     onReplyDraft: handleReplyDraft,
+    onDisconnect: handleWsDisconnect,
     activeChannelId,
     activeProcessId
   });

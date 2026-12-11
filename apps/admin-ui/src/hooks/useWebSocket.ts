@@ -15,6 +15,7 @@ type UseWebSocketOptions = {
   onDashboardChanged: () => void;
   /** Transient live reply text (`reply_draft`) on the active channel topic. */
   onReplyDraft?: (data: unknown) => void;
+  onDisconnect?: () => void;
   activeChannelId: string | null;
   activeProcessId: string | null;
 };
@@ -26,6 +27,7 @@ export function useWebSocket({
   onProcessOutput,
   onDashboardChanged,
   onReplyDraft,
+  onDisconnect,
   activeChannelId,
   activeProcessId
 }: UseWebSocketOptions) {
@@ -41,6 +43,7 @@ export function useWebSocket({
   const onProcessOutputRef = useRef(onProcessOutput);
   const onDashboardChangedRef = useRef(onDashboardChanged);
   const onReplyDraftRef = useRef(onReplyDraft);
+  const onDisconnectRef = useRef(onDisconnect);
 
   useEffect(() => {
     onAgentStatusRef.current = onAgentStatus;
@@ -61,6 +64,10 @@ export function useWebSocket({
   useEffect(() => {
     onReplyDraftRef.current = onReplyDraft;
   }, [onReplyDraft]);
+
+  useEffect(() => {
+    onDisconnectRef.current = onDisconnect;
+  }, [onDisconnect]);
 
   const subscribeTopic = (topic: string) => {
     const ws = wsRef.current;
@@ -142,6 +149,7 @@ export function useWebSocket({
       };
 
       ws.onclose = () => {
+        onDisconnectRef.current?.();
         if (!shouldReconnectRef.current) return;
         const delay = Math.min(5000, 400 * 2 ** reconnectAttemptRef.current);
         reconnectAttemptRef.current += 1;
