@@ -163,9 +163,15 @@ type CreateTurnExecutorInput = {
   >;
 };
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string) {
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  onTimeout?: () => void,
+) {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
+      onTimeout?.();
       reject(new Error(`${label} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     promise.then(
@@ -654,8 +660,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     try {
       return await runTurnBody(agent, events, cancel, handledEventIds, scope);
     } finally {
-      // However the turn ends (reply, fallback, error, Stop), no draft stays on screen.
-      scope.replyDraft?.discard("turn-ended");
+      // However the turn ends (reply, fallback, error, Stop), no draft stays on screen,
+      // and a model call that outlived the turn cannot start a new one.
+      scope.replyDraft?.close("turn-ended");
     }
   };
   const runTurnBody = async (
@@ -1389,6 +1396,11 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       lastResponseText = "";
       let result: GenerateResult;
       const attemptMessages = clampMessagesForProviderLimit([...invokeMessages, ...retryMessages]);
+      // A timed-out call is aborted too, so it stops using the provider and streaming.
+      const callTimeout = new AbortController();
+      const callSignal = abortSignal
+        ? AbortSignal.any([abortSignal, callTimeout.signal])
+        : callTimeout.signal;
       try {
         result = await withTimeout(
           generate(
@@ -1401,7 +1413,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             openaiCompatibleReasoningEffort:
               agent.openaiCompatibleReasoningEffort ?? undefined,
             env: injectionEnv,
-            ...(abortSignal ? { abortSignal } : {}),
+            abortSignal: callSignal,
             ...(replyDraft ? { onStream: replyDraft.onStream } : {}),
             pullMessages: async () => {
               // A Stop aborts the model call through abortSignal; nothing more to inject.
@@ -1421,6 +1433,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
           ),
           llmCallTimeoutMs,
           `LLM generate (attempt ${attempt})`,
+          () => callTimeout.abort(),
         );
       } catch (error) {
         // A cancelled turn is not retried.

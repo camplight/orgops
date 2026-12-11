@@ -41,7 +41,7 @@ afterEach(() => {
 describe("visibleJsonReply", () => {
   it("shows payload.text of a message.created completion as it is written", async () => {
     await expect(visibleJsonReply('{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "show", text: "Hel" });
-    await expect(visibleJsonReply('```json\n{"type":"message.created","payload":{"text":"Hi"}}\n```', "chat")).resolves.toEqual({ kind: "show", text: "Hi" });
+    await expect(visibleJsonReply('```json\n{"turnStatus":"WAITING_USER","type":"message.created","payload":{"text":"Hi"}}\n```', "chat")).resolves.toEqual({ kind: "show", text: "Hi" });
     await expect(visibleJsonReply('{"turnStatus":"BLOCKED","message":"Need access', "chat")).resolves.toEqual({ kind: "show", text: "Need access" });
   });
 
@@ -51,6 +51,19 @@ describe("visibleJsonReply", () => {
     await expect(visibleJsonReply('{"type":"message.created","channelId":"other","payload":{"text":"x"}}', "chat")).resolves.toEqual({ kind: "block" });
     await expect(visibleJsonReply('{"type":"message.created","payload":{"sensitive":{"plaintext":"secret', "chat")).resolves.toEqual({ kind: "hold" });
     await expect(visibleJsonReply("Sure! Here is", "chat")).resolves.toEqual({ kind: "block" });
+  });
+
+  it("shows nothing until the status and the message.created type are known", async () => {
+    // The status could still turn out to be CONTINUE, and the type something other than a message.
+    await expect(visibleJsonReply('{"type":"message.created","payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "hold" });
+    await expect(visibleJsonReply('{"turnStatus":"WORK_FULLY_COMPLETE","payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "hold" });
+    await expect(visibleJsonReply('{"message":"Need access', "chat")).resolves.toEqual({ kind: "hold" });
+    await expect(visibleJsonReply('{"turnStatus":"WORK_FULLY_COMPLETE","message":"Need access', "chat")).resolves.toEqual({ kind: "show", text: "Need access" });
+  });
+
+  it("never shows a completion that schedules its message", async () => {
+    await expect(visibleJsonReply('{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","deliverAt":1,"payload":{"text":"Later', "chat")).resolves.toEqual({ kind: "block" });
+    await expect(visibleJsonReply('{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"Later"},"deliverAt":1}', "chat")).resolves.toEqual({ kind: "block" });
   });
 
   it("holds while a field is still ambiguous", async () => {
@@ -168,12 +181,12 @@ describe("createReplyDraftStreamer", () => {
       maxChars: 5,
     });
     streamer.onStream({ type: "step-start", step: 0 });
-    streamer.onStream({ type: "text-delta", step: 0, delta: '{"payload":{"text":"Hello world' });
+    streamer.onStream({ type: "text-delta", step: 0, delta: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"Hello world' });
     streamer.discard("cancelled");
     await settle(500);
     expect(sent).toEqual([]);
     streamer.onStream({ type: "step-start", step: 0 });
-    streamer.onStream({ type: "text-delta", step: 0, delta: '{"payload":{"text":"Hello world' });
+    streamer.onStream({ type: "text-delta", step: 0, delta: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"Hello world' });
     await settle();
     expect(sent.at(-1)?.text).toBe("Hello");
   });
@@ -182,14 +195,14 @@ describe("createReplyDraftStreamer", () => {
     const { sent, streamer, write } = setup();
     streamer.beginAttempt(1);
     streamer.onStream({ type: "step-start", step: 0 });
-    write(0, '{"type":"message.created","payload":{"text":"Old');
+    write(0, '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"Old');
     await settle();
     write(0, " answer");
     streamer.onStream({ type: "step-finish", step: 0, finishReason: "stop" });
     // While that snapshot is parsing, the attempt is retried and fully re-streamed.
     streamer.beginAttempt(2);
     streamer.onStream({ type: "step-start", step: 0 });
-    write(0, '{"type":"message.created","payload":{"text":"New answer"}}');
+    write(0, '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"New answer"}}');
     streamer.onStream({ type: "step-finish", step: 0, finishReason: "stop" });
     await settle(500);
     expect(sent.map((message) => [message.attempt, message.state, message.text])).toEqual([
@@ -216,11 +229,38 @@ describe("createReplyDraftStreamer", () => {
   });
 });
 
+describe("closing the streamer", () => {
+  it("withdraws the draft and ignores anything streamed after the turn ended", async () => {
+    const { sent, streamer, write } = setup("plain-text");
+    streamer.onStream({ type: "step-start", step: 0 });
+    write(0, "Hello");
+    await settle();
+    streamer.close("turn-ended");
+    expect(sent.map((message) => message.state)).toEqual(["streaming", "discarded"]);
+    // A model call that outlived its turn keeps streaming into the closed streamer.
+    streamer.onStream({ type: "step-start", step: 1 });
+    write(1, "Ghost reply");
+    streamer.onStream({ type: "step-finish", step: 1, finishReason: "stop" });
+    streamer.discard("turn-ended");
+    await settle(500);
+    expect(sent).toHaveLength(2);
+  });
+});
+
 describe("visibleToolReply", () => {
   it("shows the text of a message.created posted now to the turn's channel", async () => {
-    await expect(visibleToolReply('{"type":"message.created","payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "show", text: "Hel" });
+    await expect(visibleToolReply('{"type":"message.created","channelId":"chat","payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "show", text: "Hel" });
+    // Complete arguments without a channelId post to the turn's channel.
+    await expect(visibleToolReply('{"type":"message.created","payload":{"text":"Hello"}}', "chat")).resolves.toEqual({ kind: "show", text: "Hello" });
     await expect(visibleToolReply('{"type":"message.cr', "chat")).resolves.toEqual({ kind: "hold" });
     await expect(visibleToolReply('{"payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "hold" });
+  });
+
+  it("holds text until the call's channel is known", async () => {
+    // A channelId written after the text could still send the message elsewhere.
+    await expect(visibleToolReply('{"type":"message.created","payload":{"text":"Hel', "chat")).resolves.toEqual({ kind: "hold" });
+    await expect(visibleToolReply('{"type":"message.created","payload":{"text":"Hello"},"channelId":"ch', "chat")).resolves.toEqual({ kind: "hold" });
+    await expect(visibleToolReply('{"type":"message.created","payload":{"text":"Hello"},"channelId":"other"}', "chat")).resolves.toEqual({ kind: "block" });
   });
 
   it("never shows scheduled, staged, other-channel or other events", async () => {
@@ -241,7 +281,7 @@ describe("replies posted with events_emit", () => {
     streamer.onStream({ type: "step-start", step: 0 });
     write(0, "I will post it.");
     streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
-    input(streamer, "call-1", '{"type":"message.created","payload":{"text":"Hel');
+    input(streamer, "call-1", '{"type":"message.created","channelId":"chat","payload":{"text":"Hel');
     await settle();
     input(streamer, "call-1", 'lo there"}}');
     streamer.onStream({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
@@ -300,13 +340,35 @@ describe("replies posted with events_emit", () => {
     const { sent, streamer } = setup("json");
     streamer.onStream({ type: "step-start", step: 0 });
     streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
-    input(streamer, "call-1", '{"type":"message.created","payload":{"text":"Reminder"}');
+    input(streamer, "call-1", '{"type":"message.created","channelId":"chat","payload":{"text":"Reminder"}');
     await settle();
     input(streamer, "call-1", ',"delaySeconds":3600}');
     streamer.onStream({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
     await settle();
     expect(sent.map((message) => message.state)).toEqual(["streaming", "discarded"]);
     expect(streamer.commitToolReply({ type: "message.created", payload: { text: "Reminder" } })).toBeUndefined();
+  });
+
+  it("drops a snapshot still being parsed when events_emit posts the message, and blocks the rest of the step", async () => {
+    const { sent, streamer } = setup("json");
+    streamer.onStream({ type: "step-start", step: 0 });
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+    input(streamer, "call-1", '{"type":"message.created","channelId":"chat","payload":{"text":"Hi there"}}');
+    streamer.onStream({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
+    // The tool runs before the first snapshot finished parsing, so nothing was shown yet.
+    expect(streamer.commitToolReply({ type: "message.created", channelId: "chat", payload: { text: "Hi there" } })).toBeUndefined();
+    await settle(500);
+    expect(sent).toEqual([]);
+    streamer.onStream({ type: "tool-input-start", step: 0, id: "call-2", toolName: "events_emit" });
+    input(streamer, "call-2", '{"type":"message.created","channelId":"chat","payload":{"text":"Again"}}');
+    streamer.onStream({ type: "tool-call", step: 0, id: "call-2", toolName: "events_emit" });
+    await settle(500);
+    expect(sent).toEqual([]);
+    // The next step streams again.
+    streamer.onStream({ type: "step-start", step: 1 });
+    streamer.onStream({ type: "text-delta", step: 1, delta: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"Next' });
+    await settle();
+    expect(sent.map((message) => message.text)).toEqual(["Next"]);
   });
 
   it("keeps blocking a step's tool calls when the provider does not stream tool input", async () => {

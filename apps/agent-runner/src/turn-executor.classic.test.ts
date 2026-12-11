@@ -1383,6 +1383,62 @@ describe("CLASSIC live reply drafts", () => {
     expect(message?.payload).toEqual({ text: "Posted from the tool." });
   });
 
+  it("never shows a draft after events_emit posted the message, even while a snapshot is still parsing", async () => {
+    const state: { drafts?: ReplyDraftMessage[]; draftsAtPost?: number } = {};
+    const ctx = setup({
+      replyDrafts: true,
+      agentOverrides: streamingAgent,
+      fetch: (path, init) => {
+        if (path !== "/api/events" || init?.method !== "POST") return undefined;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        if (body.type === "message.created") state.draftsAtPost = state.drafts?.length ?? 0;
+        return Response.json({ id: body.id ?? "evt-posted", status: "DELIVERED", ...body });
+      },
+    });
+    state.drafts = ctx.drafts;
+    const args = { type: "message.created", payload: { text: "Posted right away." } };
+    vi.mocked(generate).mockImplementationOnce(async (_model, _messages, options) => {
+      const onStream = options?.onStream;
+      onStream?.({ type: "step-start", step: 0 });
+      onStream?.({ type: "tool-input-start", step: 0, id: "call-1", toolName: "events_emit" });
+      onStream?.({ type: "tool-input-delta", step: 0, id: "call-1", delta: JSON.stringify(args) });
+      onStream?.({ type: "tool-call", step: 0, id: "call-1", toolName: "events_emit" });
+      // The tool runs at once, before the snapshot of its arguments has been parsed.
+      await options?.tools?.events_emit?.execute?.(args);
+      onStream?.({ type: "step-finish", step: 0, finishReason: "tool-calls" });
+      return {
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
+        toolCalls: [{ toolName: "events_emit" }],
+        toolResults: [{ toolName: "events_emit" }],
+        finishReason: "stop",
+      } as Awaited<ReturnType<typeof generate>>;
+    });
+    await ctx.run();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(state.draftsAtPost).toBeDefined();
+    expect(ctx.drafts.slice(state.draftsAtPost).filter((draft) => draft.state === "streaming")).toEqual([]);
+  });
+
+  it("aborts a timed-out model call and ignores what it streams after the turn ended", async () => {
+    const ctx = setup({ replyDrafts: true, agentOverrides: { ...streamingAgent, llmCallTimeoutMs: 30 } });
+    const calls: Array<{ onStream?: (part: any) => void; abortSignal?: AbortSignal }> = [];
+    vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
+      calls.push({ onStream: options?.onStream, abortSignal: options?.abortSignal });
+      await streamReply(options, finalReply("Partial"), { finish: false });
+      return new Promise<never>(() => {});
+    });
+    await ctx.run().catch(() => undefined);
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.every((call) => call.abortSignal?.aborted)).toBe(true);
+    const before = ctx.drafts.length;
+    const late = calls.at(-1)?.onStream;
+    late?.({ type: "step-start", step: 1 });
+    late?.({ type: "text-delta", step: 1, delta: finalReply("Ghost reply") });
+    late?.({ type: "step-finish", step: 1, finishReason: "stop" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(ctx.drafts.slice(before)).toEqual([]);
+  });
+
   it("does not stream when no draft transport is configured", async () => {
     const ctx = setup();
     vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
@@ -1442,13 +1498,13 @@ describe("CLASSIC live reply drafts", () => {
     expect(message).not.toHaveProperty("id");
   });
 
-  it("withdraws a CONTINUE draft and posts the next attempt under a new draft id", async () => {
+  it("never shows the text of a CONTINUE whose status comes last, and posts the next attempt as a draft", async () => {
     const ctx = setup({ replyDrafts: true, agentOverrides: streamingAgent });
     const continueText =
       '{"type":"message.created","payload":{"text":"Still working on it"},"turnStatus":"CONTINUE"}';
     vi.mocked(generate)
       .mockImplementationOnce(async (_model, _messages, options) => {
-        // The status comes last, so the progress text is shown before CONTINUE is known.
+        // The status comes last, so the text waits until CONTINUE is known and is never shown.
         const statusAt = continueText.indexOf(',"turnStatus"');
         await streamReply(options, continueText.slice(0, statusAt), { finish: false });
         options?.onStream?.({ type: "text-delta", step: 0, delta: continueText.slice(statusAt) });
@@ -1460,13 +1516,10 @@ describe("CLASSIC live reply drafts", () => {
         return { text: finalReply("Done."), toolCalls: [], toolResults: [], finishReason: "stop" };
       });
     await ctx.run();
-    const first = ctx.drafts[0]!;
-    expect(first.text).toContain("Still working");
-    expect(ctx.drafts).toContainEqual(expect.objectContaining({ draftId: first.draftId, state: "discarded" }));
+    expect(ctx.drafts.some((draft) => draft.text.includes("Still working"))).toBe(false);
     const replies = ctx.emitted.filter((event) => event.type === "message.created");
     expect(replies).toHaveLength(1);
     expect(replies[0]?.id).toBe(ctx.drafts.at(-1)?.draftId);
-    expect(replies[0]?.id).not.toBe(first.draftId);
     expect(ctx.drafts.at(-1)).toMatchObject({ attempt: 2, text: "Done.", state: "streaming" });
   });
 

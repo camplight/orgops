@@ -36,15 +36,18 @@ function parseStringifiedObject(value: unknown): unknown {
   }
 }
 
+// Keys that decide where and when a message goes come before `payload`, so models that
+// follow the schema's order write them first (live reply drafts rely on that order).
 const emitSchema = z.object({
   type: z.string().min(1),
-  payload: z.preprocess(parseStringifiedObject, z.unknown()).optional(),
   channelId: z.string().min(1).optional(),
   parentEventId: z.string().min(1).optional(),
   idempotencyKey: z.string().min(1).optional(),
   stageUntilTurnSettled: z.boolean().optional(),
   awaitDeliveryMs: z.number().int().min(1).max(120_000).optional(),
-}).merge(scheduleOptionsSchema);
+}).merge(scheduleOptionsSchema).extend({
+  payload: z.preprocess(parseStringifiedObject, z.unknown()).optional(),
+});
 
 const channelMessagesSchema = z.object({
   channelId: z.string().min(1),
