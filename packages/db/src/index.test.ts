@@ -43,7 +43,7 @@ describe("db", () => {
   it("adds stream_replies off for agents that existed before the migration", () => {
     const migrationsDir = join(fileURLToPath(new URL(".", import.meta.url)), "..", "migrations");
     const dir = mkdtempSync(join(tmpdir(), "orgops-db-stream-replies-"));
-    const migration = "063_agent_stream_replies.sql";
+    const migration = "064_agent_stream_replies.sql";
     for (const file of readdirSync(migrationsDir)) {
       if (file.endsWith(".sql") && file < migration) {
         copyFileSync(join(migrationsDir, file), join(dir, file));
