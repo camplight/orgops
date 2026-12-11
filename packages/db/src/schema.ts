@@ -465,13 +465,9 @@ export const eventReceipts = sqliteTable(
       table.event_id,
       table.status
     ),
-    idxEventReceiptsAgentPendingRetry: index(
-      "idx_event_receipts_agent_pending_retry"
-    ).on(
-      table.agent_name,
-      table.status,
-      table.retry_at
-    )
+    idxEventReceiptsAgentPending: index("idx_event_receipts_agent_pending")
+      .on(table.agent_name, table.retry_at, table.event_id)
+      .where(sql`${table.status} = 'PENDING'`)
   })
 );
 

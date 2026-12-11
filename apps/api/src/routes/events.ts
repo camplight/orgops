@@ -43,6 +43,22 @@ const MAX_EVENT_PAGE_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_EVENT_PAYLOAD_JSON_CHARS = 262_144;
 
 /**
+ * Lowest string strictly greater than every string starting with `prefix` in
+ * SQLite's UTF-8 BINARY collation, or `null` when no upper bound exists
+ * (every code point in `prefix` is `U+10FFFF`).
+ */
+function nextPrefixUpperBound(prefix: string): string | null {
+  const chars = Array.from(prefix);
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const cp = chars[i].codePointAt(0)!;
+    if (cp >= 0x10ffff) continue;
+    const next = cp >= 0xd7ff && cp <= 0xdfff ? 0xe000 : cp + 1;
+    return chars.slice(0, i).join("") + String.fromCodePoint(next);
+  }
+  return null;
+}
+
+/**
  * `events.type` starts with `prefix`, written as a range so the type column of
  * an index can be seeked. LIKE cannot use these indexes (it is
  * case-insensitive) and treats `_` and `%` as wildcards; event types are
@@ -50,8 +66,8 @@ const MAX_EVENT_PAYLOAD_JSON_CHARS = 262_144;
  */
 function typeStartsWith(prefix: string) {
   if (!prefix) return sql`1 = 1`;
-  const last = prefix.length - 1;
-  const upper = prefix.slice(0, last) + String.fromCharCode(prefix.charCodeAt(last) + 1);
+  const upper = nextPrefixUpperBound(prefix);
+  if (upper === null) return gte(schema.events.type, prefix);
   return and(gte(schema.events.type, prefix), lt(schema.events.type, upper))!;
 }
 
@@ -586,7 +602,13 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
           );
         }
         if (status) {
-          receiptClauses.push(eq(schema.eventReceipts.status, status));
+          // Literal `'PENDING'` lets SQLite match the partial covering index
+          // `idx_event_receipts_agent_pending (WHERE status = 'PENDING')`.
+          receiptClauses.push(
+            status === "PENDING"
+              ? sql`${schema.eventReceipts.status} = 'PENDING'`
+              : eq(schema.eventReceipts.status, status),
+          );
           if (status === "PENDING") {
             receiptClauses.push(
               or(
@@ -596,13 +618,12 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
             );
           }
         } else if (scheduledOnly && !includeConsumedScheduled) {
-          receiptClauses.push(eq(schema.eventReceipts.status, "PENDING"));
+          receiptClauses.push(sql`${schema.eventReceipts.status} = 'PENDING'`);
         }
         if (channelId) {
-          // A runner's PENDING receipts are a small working set, but planner
-          // statistics only see the average receipts per (agent, status), which
-          // DELIVERED rows dominate. Unary + keeps idx_events_channel from
-          // driving the join, so a busy channel is never walked event by event.
+          // A runner's PENDING receipts are a small working set; unary + keeps
+          // idx_events_channel from driving the join even before statistics
+          // exist, so a busy channel is never walked event by event.
           receiptClauses.push(
             pendingReceipts
               ? sql`+${schema.events.channel_id} = ${channelId}`

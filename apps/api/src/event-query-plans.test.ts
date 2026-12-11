@@ -55,11 +55,18 @@ function recordingDb(db: OrgOpsDb, captured: Captured[]): OrgOpsDb {
 }
 
 const AGENTS = ["agent-a", "agent-b", "agent-c"];
-const BUSY_EVENT_TYPES = ["message.created", "tool.started", "tool.executed", "agent.turn.started"];
+const BUSY_EVENT_TYPES = [
+  "message.created",
+  "tool.started",
+  "tool.executed",
+  "agent.turn.started",
+  "voice.transcript",
+];
 
 /**
  * A busy channel with a long history: mostly agent-a's own events, every
- * receipt delivered except agent-a's two newest, and no context boundary.
+ * receipt delivered except agent-a's three newest plus one future scheduled
+ * event, and no context boundary.
  */
 function seed(db: OrgOpsDb) {
   const now = Date.now();
@@ -69,7 +76,7 @@ function seed(db: OrgOpsDb) {
   for (const name of AGENTS) insertAgent.run(`id-${name}`, name, `/tmp/${name}`, now, now);
   const insertChannel = db.prepare("INSERT INTO channels (id, name, created_at) VALUES (?, ?, ?)");
   const insertEvent = db.prepare(
-    "INSERT INTO events (id, type, payload_json, source, channel_id, status, created_at) VALUES (?, ?, ?, ?, ?, 'DELIVERED', ?)",
+    "INSERT INTO events (id, type, payload_json, source, channel_id, deliver_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'DELIVERED', ?)",
   );
   const insertReceipt = db.prepare(
     "INSERT INTO event_receipts (event_id, agent_name, status, delivered_at) VALUES (?, ?, ?, ?)",
@@ -84,12 +91,22 @@ function seed(db: OrgOpsDb) {
       const channelId = index % 10 === 0 ? `quiet-${1 + (index % 3)}` : "busy";
       const source = index % 5 === 0 ? "human:admin" : `agent:${AGENTS[index % 7 === 0 ? 1 : 0]}`;
       const id = `event-${index}`;
-      insertEvent.run(id, BUSY_EVENT_TYPES[index % BUSY_EVENT_TYPES.length], payload, source, channelId, now - total + index);
+      insertEvent.run(
+        id,
+        BUSY_EVENT_TYPES[index % BUSY_EVENT_TYPES.length],
+        payload,
+        source,
+        channelId,
+        null,
+        now - total + index,
+      );
       for (const agent of AGENTS) {
         const pending = agent === "agent-a" && channelId === "busy" && index >= total - 3;
         insertReceipt.run(id, agent, pending ? "PENDING" : "DELIVERED", pending ? null : now);
       }
     }
+    insertEvent.run("scheduled-1", "agent.scheduled.trigger", payload, "human:admin", "busy", now + 60_000, now + 1);
+    insertReceipt.run("scheduled-1", "agent-a", "PENDING", null);
   })();
 }
 
@@ -121,7 +138,7 @@ async function explainRouteQueryPlan(
       expect.arrayContaining([
         "idx_events_channel",
         "idx_events_channel_source_type",
-        "idx_event_receipts_agent_pending_retry",
+        "idx_event_receipts_agent_pending",
       ]),
     );
   }
@@ -152,9 +169,33 @@ describe.each([
       (sql) => sql.includes('"event_receipts"') && sql.includes("inner join"),
       statistics,
     );
-    expect(plan).toMatch(/^SEARCH event_receipts USING INDEX idx_event_receipts_agent_pending_retry/);
+    expect(plan).toMatch(/^SEARCH event_receipts USING COVERING INDEX idx_event_receipts_agent_pending/);
     expect(plan).not.toContain("idx_events_channel ");
     expect(body.map((row) => row.id)).toEqual(["event-2997", "event-2998", "event-2999"]);
+  });
+
+  it("drives busy-channel typePrefix pending polls from the partial pending index", async () => {
+    for (const typePrefix of ["voice.", "agent.turn.cancel_requested"]) {
+      const { plan } = await explainRouteQueryPlan(
+        `/api/events?agentName=agent-a&status=PENDING&channelId=busy&typePrefix=${encodeURIComponent(typePrefix)}&limit=50`,
+        (sql) => sql.includes('"event_receipts"') && sql.includes("inner join"),
+        statistics,
+      );
+      expect(plan).toMatch(/^SEARCH event_receipts USING COVERING INDEX idx_event_receipts_agent_pending/);
+      expect(plan).not.toContain("idx_events_type_created_at");
+      expect(plan).not.toContain("idx_events_channel ");
+    }
+  });
+
+  it("drives scheduled-only receipt polls from the partial pending index", async () => {
+    const { plan, body } = await explainRouteQueryPlan(
+      "/api/events?agentName=agent-a&scheduled=1&channelId=busy&limit=50",
+      (sql) => sql.includes('"event_receipts"') && sql.includes("inner join"),
+      statistics,
+    );
+    expect(plan).toMatch(/^SEARCH event_receipts USING COVERING INDEX idx_event_receipts_agent_pending/);
+    expect(plan).not.toContain("idx_events_channel ");
+    expect(body.map((row) => row.id)).toEqual(["scheduled-1"]);
   });
 
   it("finds an agent's context boundary with one seek, even when the channel has none", async () => {
@@ -189,6 +230,10 @@ describe("type prefix filters", () => {
       "agent.turn.cancel_requested",
       "agent.turn.cancelXrequested",
       "Agent.context.compacted",
+      "edge.\uFFFF.match",
+      "edge.\uD7FF.match",
+      "edge.\u{10000}.other",
+      "\u{10FFFF}.max",
     ];
     types.forEach((type, index) => insert.run(`e${index}`, type, now + index));
     const list = async (query: string) => {
@@ -199,7 +244,16 @@ describe("type prefix filters", () => {
     };
     expect(await list("typePrefix=agent.context.")).toEqual(["agent.context.compacted", "agent.context.cleared"]);
     expect(await list("typePrefix=agent.turn.cancel_")).toEqual(["agent.turn.cancel_requested"]);
-    expect(await list("excludeTypePrefix=agent.")).toEqual(["Agent.context.compacted"]);
+    expect(await list("excludeTypePrefix=agent.")).toEqual([
+      "Agent.context.compacted",
+      "edge.\uFFFF.match",
+      "edge.\uD7FF.match",
+      "edge.\u{10000}.other",
+      "\u{10FFFF}.max",
+    ]);
+    expect(await list(`typePrefix=${encodeURIComponent("edge.\uFFFF")}`)).toEqual(["edge.\uFFFF.match"]);
+    expect(await list(`typePrefix=${encodeURIComponent("edge.\uD7FF")}`)).toEqual(["edge.\uD7FF.match"]);
+    expect(await list(`typePrefix=${encodeURIComponent("\u{10FFFF}")}`)).toEqual(["\u{10FFFF}.max"]);
     db.close();
   });
 });
