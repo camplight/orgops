@@ -97,6 +97,26 @@ type ProviderWarmerDeps = {
   timeoutMs?: number;
 };
 
+/** Reads at most `maxBytes` of a body, with or without a Content-Length, then cancels the rest. */
+async function drainBounded(response: Response, maxBytes: number) {
+  const reader = response.body?.getReader();
+  if (!reader) return;
+  let read = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      read += value?.byteLength ?? 0;
+      if (read > maxBytes) {
+        await reader.cancel();
+        return;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /**
  * Opens (or refreshes) a pooled connection to a model's provider without sending
  * credentials. Uses GET rather than HEAD: undici closes the socket after every HEAD
@@ -135,13 +155,8 @@ export function createProviderWarmer(deps: ProviderWarmerDeps = {}) {
           method: "GET",
           signal: AbortSignal.timeout(timeoutMs),
         });
-        // Drain the (small) body so the socket returns to the pool.
-        const length = Number(response.headers.get("content-length") ?? "0");
-        if (Number.isFinite(length) && length > MAX_WARMUP_BODY_BYTES) {
-          await response.body?.cancel();
-        } else {
-          await response.arrayBuffer();
-        }
+        // Drain a small body so the socket returns to the pool; give up on a large one.
+        await drainBounded(response, MAX_WARMUP_BODY_BYTES);
       } catch {
         // Warm-up is best effort.
       }

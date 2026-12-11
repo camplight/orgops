@@ -104,6 +104,28 @@ describe("provider warmer", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("reads at most 64 KiB of a warm-up answer, even without a Content-Length", async () => {
+    let pulledBytes = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(16 * 1024);
+    // An endless chunked body: no Content-Length, so only the reader can bound it.
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulledBytes += chunk.byteLength;
+        controller.enqueue(chunk);
+        if (pulledBytes > 10 * 1024 * 1024) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetchMock = vi.fn(async () => new Response(body));
+    const warm = createProviderWarmer({ fetch: fetchMock as unknown as typeof fetch });
+    await warm("openai:gpt-4o-mini", { env: {} });
+    expect(pulledBytes).toBeLessThanOrEqual(128 * 1024);
+    expect(cancelled).toBe(true);
+  });
+
   it("skips stubbed and non-HTTP providers", async () => {
     const fetchMock = vi.fn(async () => new Response(""));
     const warm = createProviderWarmer({ fetch: fetchMock as unknown as typeof fetch });
