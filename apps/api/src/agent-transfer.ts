@@ -172,6 +172,7 @@ export function createAgentTransfer(deps: {
         classic_max_model_steps: numberOrNull(sourceAgent.classicMaxModelSteps),
         context_session_gap_ms: numberOrNull(sourceAgent.contextSessionGapMs),
         emit_audit_events: sourceAgent.emitAuditEvents === false ? 0 : 1,
+        stream_replies: sourceAgent.streamReplies === true ? 1 : 0,
         llm_style: sourceAgent.llmStyle === "THINK" ? "THINK" : "DO",
         openai_compatible_reasoning_effort:
           normalizeReasoningEffort(sourceAgent.openaiCompatibleReasoningEffort),
@@ -551,6 +552,7 @@ function agentRowToBundle(
     classicMaxModelSteps: source.classic_max_model_steps ?? null,
     contextSessionGapMs: source.context_session_gap_ms ?? null,
     emitAuditEvents: source.emit_audit_events !== 0,
+    streamReplies: source.stream_replies === 1,
     llmStyle: source.llm_style === "THINK" ? "THINK" : "DO",
     openaiCompatibleReasoningEffort:
       normalizeReasoningEffort(source.openai_compatible_reasoning_effort),

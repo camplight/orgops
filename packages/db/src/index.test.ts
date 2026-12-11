@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,6 +38,41 @@ describe("db", () => {
     expect(embedRow).toBeTruthy();
     db.close();
     rmSync(dbPath);
+  });
+
+  it("adds stream_replies off for agents that existed before the migration", () => {
+    const migrationsDir = join(fileURLToPath(new URL(".", import.meta.url)), "..", "migrations");
+    const dir = mkdtempSync(join(tmpdir(), "orgops-db-stream-replies-"));
+    const migration = "063_agent_stream_replies.sql";
+    for (const file of readdirSync(migrationsDir)) {
+      if (file.endsWith(".sql") && file < migration) {
+        copyFileSync(join(migrationsDir, file), join(dir, file));
+      }
+    }
+    const db = openDb(":memory:");
+    migrate(db, dir);
+    const now = Date.now();
+    db.prepare(
+      "INSERT INTO agents (id, name, model_id, workspace_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("agent-1", "existing-agent", "openai:gpt-4o-mini", "/tmp/existing-agent", now, now);
+
+    copyFileSync(join(migrationsDir, migration), join(dir, migration));
+    migrate(db, dir);
+
+    const existing = db
+      .prepare("SELECT stream_replies FROM agents WHERE name = ?")
+      .get("existing-agent") as { stream_replies: number };
+    expect(existing.stream_replies).toBe(0);
+    db.prepare(
+      "INSERT INTO agents (id, name, model_id, workspace_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("agent-2", "new-agent", "openai:gpt-4o-mini", "/tmp/new-agent", now, now);
+    const created = db
+      .prepare("SELECT stream_replies FROM agents WHERE name = ?")
+      .get("new-agent") as { stream_replies: number };
+    expect(created.stream_replies).toBe(0);
+
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it("repairs partially migrated federation schema", () => {

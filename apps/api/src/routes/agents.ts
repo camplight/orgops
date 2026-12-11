@@ -509,6 +509,7 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         classicMaxModelSteps: row.classic_max_model_steps ?? null,
         contextSessionGapMs: row.context_session_gap_ms ?? null,
         emitAuditEvents: Boolean(row.emit_audit_events ?? 1),
+        streamReplies: Boolean(row.stream_replies ?? 0),
         llmStyle: getAgentLlmStyle(row),
         openaiCompatibleReasoningEffort:
           row.openai_compatible_reasoning_effort ?? null,
@@ -637,6 +638,7 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
     }
     const emitAuditEvents =
       body.emitAuditEvents === undefined ? true : Boolean(body.emitAuditEvents);
+    const streamReplies = body.streamReplies === true;
     const visibilityRaw =
       typeof body.visibility === "string" ? body.visibility.trim().toUpperCase() : "";
     const visibility = isAgentVisibility(visibilityRaw)
@@ -697,6 +699,7 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         classic_max_model_steps: classicMaxModelStepsParsed.value,
         context_session_gap_ms: contextSessionGapParsed.value,
         emit_audit_events: emitAuditEvents ? 1 : 0,
+        stream_replies: streamReplies ? 1 : 0,
         llm_style: llmStyleParsed.value,
         openai_compatible_reasoning_effort: reasoningEffortParsed.value,
         memory_context_mode: mode === "WRAPPED" ? "OFF" : memoryContextModeParsed.value,
@@ -751,6 +754,7 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
       classicMaxModelSteps: row.classic_max_model_steps ?? null,
       contextSessionGapMs: row.context_session_gap_ms ?? null,
       emitAuditEvents: Boolean(row.emit_audit_events ?? 1),
+      streamReplies: Boolean(row.stream_replies ?? 0),
       llmStyle: getAgentLlmStyle(row),
       openaiCompatibleReasoningEffort:
         row.openai_compatible_reasoning_effort ?? null,
@@ -933,6 +937,8 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         : (existing.agent_role ?? "STANDARD");
     const emitAuditEvents =
       body.emitAuditEvents !== undefined ? (body.emitAuditEvents ? 1 : 0) : null;
+    const streamReplies =
+      body.streamReplies !== undefined ? (body.streamReplies === true ? 1 : 0) : null;
     const assignedRunnerId =
       body.assignedRunnerId !== undefined
         ? typeof body.assignedRunnerId === "string" && body.assignedRunnerId.trim()
@@ -1012,6 +1018,7 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
             ? contextSessionGapParsed.value
             : existing.context_session_gap_ms,
         emit_audit_events: emitAuditEvents ?? existing.emit_audit_events,
+        stream_replies: streamReplies ?? existing.stream_replies ?? 0,
         llm_style: llmStyleParsed ? llmStyleParsed.value : getAgentLlmStyle(existing),
         openai_compatible_reasoning_effort: reasoningEffortParsed
           ? reasoningEffortParsed.value
@@ -1308,6 +1315,7 @@ export function registerAgentsRoutes(app: Hono<any>, deps: AgentsDeps) {
         classic_max_model_steps: source.classic_max_model_steps ?? null,
         context_session_gap_ms: source.context_session_gap_ms ?? null,
         emit_audit_events: source.emit_audit_events ?? 1,
+        stream_replies: source.stream_replies ?? 0,
         llm_style: source.llm_style === "THINK" ? "THINK" : "DO",
         openai_compatible_reasoning_effort:
           source.openai_compatible_reasoning_effort ?? null,

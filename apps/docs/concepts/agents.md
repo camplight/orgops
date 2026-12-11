@@ -79,6 +79,8 @@ Besides model and mode, each agent can tune:
   OpenAI models this disables tools for the turn);
 - LLM call timeout, maximum model steps and context session gap;
 - memory context mode and audit events;
+- **Stream replies** (off by default): show a CLASSIC agent's reply in the chat while
+  the model writes it, on providers that support streaming;
 - enabled and always-preloaded skills, plus extra skill roots;
 - visibility (`PUBLIC` or `PRIVATE`) and owner;
 - role (`STANDARD` or `SYSTEM`; system agents may change privileged agent fields).

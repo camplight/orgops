@@ -147,7 +147,7 @@ type CreateTurnExecutorInput = {
     apiBaseUrl?: string;
     runnerToken?: string;
   };
-  /** Transport for live reply drafts of CLASSIC turns; drafts are off when absent. */
+  /** Transport for live reply drafts of CLASSIC turns; used only for agents with `streamReplies`. */
   replyDrafts?: { send: (message: ReplyDraftMessage) => void };
   /** Opens the provider connection while the turn composes its prompt. */
   warmProvider?: (modelId: string, env: Record<string, string>) => void;
@@ -1337,7 +1337,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       });
       return true;
     };
-    const replyDraft = input.replyDrafts
+    // Live drafts are opt-in per agent; without them the model call does not stream.
+    const replyDraft = input.replyDrafts && agent.streamReplies === true
       ? createReplyDraftStreamer({
           send: input.replyDrafts.send,
           agentName: agent.name,

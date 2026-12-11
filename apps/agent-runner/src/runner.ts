@@ -180,7 +180,7 @@ const handleTurn = createTurnExecutor({
   turnCancellations,
   skillRoots: SKILL_ROOTS,
   llmCallTimeoutMs: LLM_CALL_TIMEOUT_MS,
-  // Live reply drafts ride the wake socket; they are dropped while it is disconnected.
+  // Live reply drafts (agents with streamReplies) ride the wake socket; they are dropped while it is disconnected.
   replyDrafts: { send: (message) => runnerSocket.send(message) },
   warmProvider: (modelId, env) => void warmProviderConnection(modelId, { env }),
   runtimeAuth: {

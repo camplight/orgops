@@ -1316,9 +1316,12 @@ async function streamReply(
 const finalReply = (text: string) =>
   `{"turnStatus":"WORK_FULLY_COMPLETE","type":"message.created","payload":{"text":"${text}"}}`;
 
+// Live reply drafts are an opt-in agent setting.
+const streamingAgent: Partial<Agent> = { streamReplies: true };
+
 describe("CLASSIC live reply drafts", () => {
   it("streams the reply text and gives the final message the draft id", async () => {
-    const ctx = setup({ replyDrafts: true });
+    const ctx = setup({ replyDrafts: true, agentOverrides: streamingAgent });
     vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
       await streamReply(options, finalReply("The answer is 42."));
       return { text: finalReply("The answer is 42."), toolCalls: [], toolResults: [], finishReason: "stop" };
@@ -1343,6 +1346,7 @@ describe("CLASSIC live reply drafts", () => {
     const posted: Array<Record<string, unknown>> = [];
     const ctx = setup({
       replyDrafts: true,
+      agentOverrides: streamingAgent,
       fetch: (path, init) => {
         if (path !== "/api/events" || init?.method !== "POST") return undefined;
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
@@ -1389,8 +1393,57 @@ describe("CLASSIC live reply drafts", () => {
     expect(ctx.emitted.find((event) => event.type === "message.created")?.id).toBeUndefined();
   });
 
+  it.each([
+    ["unset", {}],
+    ["off", { streamReplies: false }],
+  ] as const)("calls the model without streaming when the agent's streamReplies is %s", async (_label, overrides) => {
+    const ctx = setup({ replyDrafts: true, agentOverrides: overrides });
+    vi.mocked(generate).mockResolvedValue({
+      text: finalReply("plain"),
+      toolCalls: [],
+      toolResults: [],
+      finishReason: "stop",
+    });
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(generate).mock.calls[0]?.[2]).not.toHaveProperty("onStream");
+    expect(ctx.drafts).toEqual([]);
+    const reply = ctx.emitted.find((event) => event.type === "message.created");
+    expect(reply?.payload).toEqual({ text: "plain" });
+    expect(reply?.id).toBeUndefined();
+  });
+
+  it("sends no drafts for an events_emit reply when the agent does not stream replies", async () => {
+    const posted: Array<Record<string, unknown>> = [];
+    const ctx = setup({
+      replyDrafts: true,
+      fetch: (path, init) => {
+        if (path !== "/api/events" || init?.method !== "POST") return undefined;
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        posted.push(body);
+        return Response.json({ id: "evt-posted", status: "DELIVERED", ...body });
+      },
+    });
+    const args = { type: "message.created", payload: { text: "Posted from the tool." } };
+    vi.mocked(generate).mockImplementationOnce(async (_model, _messages, options) => {
+      await options?.tools?.events_emit?.execute?.(args);
+      return {
+        text: '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}',
+        toolCalls: [{ toolName: "events_emit" }],
+        toolResults: [{ toolName: "events_emit" }],
+        finishReason: "stop",
+      } as Awaited<ReturnType<typeof generate>>;
+    });
+    await ctx.run();
+    expect(vi.mocked(generate).mock.calls[0]?.[2]).not.toHaveProperty("onStream");
+    expect(ctx.drafts).toEqual([]);
+    const message = posted.find((body) => body.type === "message.created");
+    expect(message?.payload).toEqual({ text: "Posted from the tool." });
+    expect(message).not.toHaveProperty("id");
+  });
+
   it("withdraws a CONTINUE draft and posts the next attempt under a new draft id", async () => {
-    const ctx = setup({ replyDrafts: true });
+    const ctx = setup({ replyDrafts: true, agentOverrides: streamingAgent });
     const continueText =
       '{"type":"message.created","payload":{"text":"Still working on it"},"turnStatus":"CONTINUE"}';
     vi.mocked(generate)
@@ -1418,7 +1471,7 @@ describe("CLASSIC live reply drafts", () => {
   });
 
   it("withdraws the draft when the attempt is retried after an error", async () => {
-    const ctx = setup({ replyDrafts: true });
+    const ctx = setup({ replyDrafts: true, agentOverrides: streamingAgent });
     vi.mocked(generate)
       .mockImplementationOnce(async (_model, _messages, options) => {
         await streamReply(options, finalReply("Half an ans"), { finish: false });
@@ -1437,7 +1490,7 @@ describe("CLASSIC live reply drafts", () => {
   });
 
   it("withdraws the draft when the turn is stopped", async () => {
-    const ctx = setup({ replyDrafts: true });
+    const ctx = setup({ replyDrafts: true, agentOverrides: streamingAgent });
     vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
       await streamReply(options, finalReply("Partial ans"), { finish: false });
       ctx.turnCancellations.request(stopEvent());
@@ -1449,7 +1502,7 @@ describe("CLASSIC live reply drafts", () => {
   });
 
   it("withdraws the draft when the model ends the turn with noop", async () => {
-    const ctx = setup({ replyDrafts: true });
+    const ctx = setup({ replyDrafts: true, agentOverrides: streamingAgent });
     const noop = '{"turnStatus":"WORK_FULLY_COMPLETE","type":"noop","payload":{}}';
     vi.mocked(generate).mockImplementation(async (_model, _messages, options) => {
       await streamReply(options, noop);
