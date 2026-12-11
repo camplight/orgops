@@ -129,11 +129,14 @@ export function parseReplyDraftMessage(message: unknown): ReplyDraftData | null 
 }
 
 /**
- * Drafts may only come from the runner the agent is assigned to, for a channel the
+ * Drafts may only come from the runner the agent is assigned to (or, for an agent no
+ * runner is assigned to, from any runner, since any runner may run it), for a channel the
  * agent participates in and the runner token may post to. Scoped runner tokens are
  * further limited to their allowed agent. Decisions are cached briefly because a
  * draft stream sends several messages per second.
  */
+const RUNNER_TOKEN_RECHECK_MS = 1_000;
+
 export function createReplyDraftAuthorizer(deps: {
   orm: OrgOpsDrizzleDb;
   canPostToChannel: (user: RequestUser | null, channelId: string) => boolean;
@@ -157,7 +160,8 @@ export function createReplyDraftAuthorizer(deps: {
       .from(schema.agents)
       .where(eq(schema.agents.name, input.agentName))
       .get() as { assignedRunnerId: string | null } | undefined;
-    if (!agent || agent.assignedRunnerId?.trim() !== input.runnerId) return false;
+    const assignedRunnerId = agent?.assignedRunnerId?.trim();
+    if (!agent || (assignedRunnerId && assignedRunnerId !== input.runnerId)) return false;
     const subscription = deps.orm
       .select({ channelId: schema.channelSubscriptions.channel_id })
       .from(schema.channelSubscriptions)
@@ -254,6 +258,20 @@ export function createRunnerSocketHub(deps: RunnerSocketDeps) {
       deps.upgradeWebSocket((c: any) => {
         const runnerId = c.req.param("id");
         const user = deps.resolveRequestUser(c);
+        // A token revoked while its socket is open stops being honoured for drafts: the
+        // token is checked again before a draft when the last check is a second old.
+        let checkedAt = Date.now();
+        const stillAuthorized = (ws: Socket) => {
+          const at = Date.now();
+          if (at - checkedAt < RUNNER_TOKEN_RECHECK_MS) return true;
+          checkedAt = at;
+          const current = deps.resolveRequestUser(c);
+          const same =
+            current?.username === "runner" &&
+            (current.runnerScope?.tokenId ?? "") === (user?.runnerScope?.tokenId ?? "");
+          if (!same) ws.close?.(1008, "Runner token no longer valid");
+          return same;
+        };
         const scopedRunnerId = scopedRunnerIdFor(user);
         const authorized =
           user?.username === "runner" &&
@@ -296,6 +314,7 @@ export function createRunnerSocketHub(deps: RunnerSocketDeps) {
               // Fire-and-forget from the runner: invalid or unauthorized drafts are dropped.
               const draft = parseReplyDraftMessage(message);
               if (!draft || !deps.publishReplyDraft || !deps.authorizeReplyDraft) return;
+              if (!stillAuthorized(ws)) return;
               if (
                 !deps.authorizeReplyDraft({
                   runnerId,

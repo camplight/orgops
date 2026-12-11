@@ -461,10 +461,12 @@ with `streamReplies` enabled (dropped, not queued, while it is disconnected):
 ```
 
 The API relays a draft as a `reply_draft` websocket message on `channel:<channelId>`
-only when the agent is assigned to the socket's runner, is an `AGENT` participant of
-the channel, and the runner token may post to the channel; scoped runner tokens are
-further limited to their `allowedAgentName` and `allowedRunnerId`. Decisions are
-cached for 5 s. Invalid or unauthorized drafts are dropped silently.
+only when the agent is assigned to the socket's runner (or to no runner, since any
+runner may run an unassigned agent), is an `AGENT` participant of the channel, and the
+runner token may post to the channel; scoped runner tokens are further limited to their
+`allowedAgentName` and `allowedRunnerId`. Decisions are cached for 5 s. The socket's
+token is checked again before a draft once the last check is 1 s old; a revoked token
+closes the socket (`1008`). Invalid or unauthorized drafts are dropped silently.
 
 ## HTTP API Surface
 
