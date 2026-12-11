@@ -34,16 +34,19 @@ describe("admin reply drafts", () => {
 
   it("clears on the stored reply or the turn ending, and expires stale drafts", () => {
     const drafts = applyReplyDraft({}, draft(), 1_000);
-    expect(clearReplyDraftsForEvent(drafts, { id: "draft-1", type: "message.created", source: "agent:helper", channelId: "chat" })).toEqual({});
-    expect(
-      clearReplyDraftsForEvent(drafts, {
-        id: "x",
-        type: "agent.turn.failed",
-        source: "agent:helper",
-        channelId: "chat",
-        payload: { triggerEventId: "trigger-1" }
-      })
-    ).toEqual({});
+    const settled = clearReplyDraftsForEvent(drafts, { id: "draft-1", type: "message.created", source: "agent:helper", channelId: "chat" });
+    expect(visibleReplyDrafts(settled, "chat")).toEqual([]);
+    const failed = clearReplyDraftsForEvent(drafts, {
+      id: "x",
+      type: "agent.turn.failed",
+      source: "agent:helper",
+      channelId: "chat",
+      payload: { triggerEventId: "trigger-1" }
+    });
+    expect(visibleReplyDrafts(failed, "chat")).toEqual([]);
+    // A late snapshot of a settled draft stays hidden until the tombstone expires.
+    expect(visibleReplyDrafts(applyReplyDraft(failed, draft({ seq: 2, text: "Hello again" }), 1_500), "chat")).toEqual([]);
+    expect(pruneStaleReplyDrafts(failed, 1_000 + REPLY_DRAFT_STALE_MS)).toEqual({});
     expect(clearReplyDraftsForEvent(drafts, { id: "y", type: "message.created", source: "human:ana", channelId: "chat" })).toBe(drafts);
     expect(pruneStaleReplyDrafts(drafts, 1_000 + REPLY_DRAFT_STALE_MS)).toEqual({});
   });

@@ -72,7 +72,7 @@ function agentNameFromSource(source: string | undefined) {
   return source?.startsWith("agent:") ? source.slice("agent:".length) : "";
 }
 
-/** Drops drafts the event settles: the stored reply, any reply from that agent, or the turn ending. */
+/** Settles drafts the event ends (the stored reply, any reply from that agent, or the turn ending) as hidden tombstones. */
 export function clearReplyDraftsForEvent(drafts: ReplyDrafts, event: EventLike): ReplyDrafts {
   const agentName = agentNameFromSource(event.source);
   const payload =
@@ -92,8 +92,10 @@ export function clearReplyDraftsForEvent(drafts: ReplyDrafts, event: EventLike):
         (!triggerEventId || draft.triggerEventId === triggerEventId);
     }
     if (!settled) continue;
+    if (draft.state === "discarded") continue;
     if (next === drafts) next = { ...drafts };
-    delete next[draft.draftId];
+    // A tombstone, not a delete: a snapshot still in flight must not bring the draft back.
+    next[draft.draftId] = { ...draft, state: "discarded", text: "" };
   }
   return next;
 }

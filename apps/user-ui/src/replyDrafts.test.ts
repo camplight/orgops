@@ -45,8 +45,9 @@ describe("reply draft state", () => {
     let drafts: ReplyDrafts = {};
     drafts = applyReplyDraft(drafts, draft(), 1);
     drafts = applyReplyDraft(drafts, draft({ draftId: "draft-2", agentName: "other", triggerEventId: "trigger-2" }), 1);
-    expect(clearReplyDraftsForEvent(drafts, { id: "draft-1", type: "message.created", source: "agent:helper", channelId: "chat" })).not.toHaveProperty("draft-1");
-    expect(clearReplyDraftsForEvent(drafts, { id: "evt-9", type: "message.created", source: "agent:helper", channelId: "chat" })).not.toHaveProperty("draft-1");
+    const visibleIds = (next: ReplyDrafts) => visibleReplyDrafts(next, "chat").map((entry) => entry.draftId);
+    expect(visibleIds(clearReplyDraftsForEvent(drafts, { id: "draft-1", type: "message.created", source: "agent:helper", channelId: "chat" }))).toEqual(["draft-2"]);
+    expect(visibleIds(clearReplyDraftsForEvent(drafts, { id: "evt-9", type: "message.created", source: "agent:helper", channelId: "chat" }))).toEqual(["draft-2"]);
     // A human message does not settle the agent's draft.
     expect(clearReplyDraftsForEvent(drafts, { id: "evt-9", type: "message.created", source: "human:ana", channelId: "chat" })).toBe(drafts);
     const afterTurn = clearReplyDraftsForEvent(drafts, {
@@ -56,7 +57,22 @@ describe("reply draft state", () => {
       channelId: "chat",
       payload: { triggerEventId: "trigger-2" },
     });
-    expect(Object.keys(afterTurn)).toEqual(["draft-1"]);
+    expect(visibleIds(afterTurn)).toEqual(["draft-1"]);
+  });
+
+  it("keeps a settled draft hidden when a late snapshot of it arrives", () => {
+    let drafts: ReplyDrafts = applyReplyDraft({}, draft(), 1);
+    drafts = clearReplyDraftsForEvent(drafts, {
+      id: "evt-10",
+      type: "agent.turn.failed",
+      source: "agent:helper",
+      channelId: "chat",
+      payload: { triggerEventId: "trigger-1" },
+    });
+    drafts = applyReplyDraft(drafts, draft({ seq: 2, text: "Hello again" }), 2);
+    expect(visibleReplyDrafts(drafts, "chat")).toEqual([]);
+    // The tombstone expires like any other draft.
+    expect(pruneStaleReplyDrafts(drafts, 1 + REPLY_DRAFT_STALE_MS)).toEqual({});
   });
 
   it("expires drafts without updates", () => {
