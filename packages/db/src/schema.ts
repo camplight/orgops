@@ -249,6 +249,21 @@ export const humanIdentities = sqliteTable("human_identities", {
   email: text("email").notNull(), hosted_domain: text("hosted_domain").notNull(),
   created_at: integer("created_at").notNull(), last_login_at: integer("last_login_at").notNull(),
 }, table => ({pk: primaryKey({columns: [table.provider, table.subject]}), identityHuman: uniqueIndex("identity_human").on(table.provider, table.human_id)}));
+export const humanSessions = sqliteTable("human_sessions", {
+  token_hash: text("token_hash").primaryKey(),
+  human_id: text("human_id").notNull().references(() => humans.id, {onDelete: "cascade"}),
+  username: text("username").notNull(),
+  human_role: text("human_role").notNull().default("MEMBER"),
+  must_change_password: integer("must_change_password").notNull().default(0),
+  google: integer("google").notNull().default(0),
+  created_at: integer("created_at").notNull(),
+  last_seen_at: integer("last_seen_at").notNull(),
+  expires_at: integer("expires_at").notNull(),
+}, table => ({
+  human: index("idx_human_sessions_human").on(table.human_id),
+  expiresAt: index("idx_human_sessions_expires_at").on(table.expires_at),
+  lastSeenAt: index("idx_human_sessions_last_seen_at").on(table.last_seen_at),
+}));
 export const googleAuthSettings = sqliteTable("google_auth_settings", {
   id: integer("id").primaryKey(), enabled: integer("enabled").notNull().default(0),
   allowed_domain: text("allowed_domain").notNull(), team_name: text("team_name").notNull(), updated_at: integer("updated_at").notNull(),
@@ -909,6 +924,7 @@ export const schema = {
   teams,
   humans,
   humanIdentities,
+  humanSessions,
   googleAuthSettings,
   integrationKeys,
   agentInvites,

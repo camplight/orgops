@@ -71,7 +71,7 @@ export const defaultLiveKitRoomFactory: LiveKitRoomFactory = (input) => {
   let room: any;
   let source: any;
   let connected = false;
-  let leftover = new Int16Array(0);
+  let leftover: Int16Array = new Int16Array(0);
   let publishGeneration = 0;
   let publishing = Promise.resolve();
   let emptyHumanTimer: ReturnType<typeof setTimeout> | undefined;

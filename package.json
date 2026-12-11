@@ -43,11 +43,7 @@
     "tsx": "^4.20.5"
   },
   "overrides": {
-    "@tootallnate/once": "^3.0.1",
-    "esbuild": "^0.28.1",
-    "sqlite3": "^6.0.1",
-    "tar": "^8.0.0",
-    "undici": "^6.29.1"
+    "esbuild": "^0.28.2"
   },
   "allowScripts": {
     "esbuild": true,

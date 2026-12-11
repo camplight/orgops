@@ -207,6 +207,7 @@ of truth for ordering and policy.
 ### Collaboration
 
 - `humans`: login users, password hash, `must_change_password`, inviter metadata
+- `human_sessions`: signed-in sessions keyed by a SHA-256 of the cookie value, with a snapshot of username/role, `last_seen_at` and the absolute `expires_at`
 - `teams`, `team_memberships`
 - `channels`: includes `kind`, optional `metadata_json`, optional `direct_participant_key`
 - `channel_subscriptions`: channel participants/subscribers (`AGENT`, `HUMAN`, `TEAM`)
@@ -318,9 +319,15 @@ the same credential error, reducing username timing disclosure. Login admits at
 most four concurrent derivations, 60 attempts per instance/minute and eight per
 username/minute (also for nonexistent usernames), returning 429 with Retry-After.
 The bounded counters do not trust caller-supplied forwarding headers. Authentication
-JSON bodies are capped at 4 KB and malformed login JSON returns 400. Password
-sessions expire after eight hours; password/profile identity changes rotate the
-current cookie and revoke that human's other sessions. Clients must adopt Set-Cookie.
+JSON bodies are capped at 4 KB and malformed login JSON returns 400. Password and
+Google sessions are stored in `human_sessions` (SHA-256 of the cookie value only), so
+they survive API restarts. A session renews while in use and ends after
+`ORGOPS_SESSION_IDLE_TIMEOUT_HOURS` without use (default 168) or
+`ORGOPS_SESSION_MAX_AGE_HOURS` after sign-in (default 720), whichever is first; the
+cookie's Max-Age is the absolute limit. Logout, temporary-password resets, role
+changes and disabling Google sign-in delete the affected rows. Password/profile
+identity changes rotate the current cookie, keep its absolute limit, and revoke that
+human's other sessions. Clients must adopt Set-Cookie.
 
 - Session-cookie login: `POST /api/auth/login`
 - Profile/password update: `PATCH /api/auth/profile`
@@ -696,7 +703,7 @@ Presence events (bookkeeping only):
   - humans call these routes from the admin UI; agents call `agents_copy` and `agents_move`
 - turn cancellation:
   - `POST /api/agents/:name/turns/cancel` with `{ channelId }` asks the agent to stop its running
-    CLASSIC turn in that channel. The caller must be able to post in the channel and the agent
+    CLASSIC or WRAPPED turn in that channel. The caller must be able to post in the channel and the agent
     must be subscribed to it (404 otherwise). The running turn is the agent's latest
     `agent.turn.started` there with no later `agent.turn.completed` or `agent.turn.failed`
     (409 when there is none). It records `agent.turn.cancel_requested` from the caller with
@@ -948,15 +955,17 @@ Runner loop:
     the runner socket wakeup like any channel event; the runner does not poll for it. While a
     channel's turn is running, the runner fetches only `voice.*` and `agent.turn.cancel_requested`
     events there, and the turn's own late-event pulls also honor a Stop. A Stop ends the running
-    CLASSIC turn whose trigger matches its `triggerEventId`; a Stop for an earlier turn is ignored.
-    The runner aborts the model call, posts no reply it was still holding back, and stops the
+    CLASSIC or WRAPPED turn whose trigger matches its `triggerEventId`; a Stop for an earlier turn is ignored.
+    For CLASSIC turns, the runner aborts the model call, posts no reply it was still holding back, and stops the
     process group of the running `shell_run` (which reports exit code 130) and of every
     `shell_start` process started during this turn: SIGTERM, then SIGKILL after 2 s (on Windows,
     where groups are not used, only the shell process). Background
-    processes from earlier turns keep running. Once those processes exit (at most 5 s) it emits
+    processes from earlier turns keep running. For WRAPPED turns, the runner aborts the wrapped harness
+    (`session/cancel` for ACP, or SIGTERM then SIGKILL to the runtime process tree including detached descendant
+    sessions for the command harness) and suppresses any held-back reply. Once those processes exit (at most 5 s) it emits
     `agent.turn.completed` with `cancelled: true` and `noReply: true`, so their exits fall inside
     the turn and do not wake the agent. Events and tool results already posted stay. The batch
-    and any late events the turn read are acknowledged, so none is retried or starts a new turn. RLM and WRAPPED turns are not cancellable yet.
+    and any late events the turn read are acknowledged, so none is retried or starts a new turn. RLM turns are not cancellable yet.
 12. After a successful handler batch, acknowledge every triggering receipt. On
     handler failure, call `/api/events/:id/fail` for each event in the failed
     channel batch. Failure increments the receipt attempt count and requeues it
@@ -1037,7 +1046,7 @@ Audit events are emitted around tool/process operations and RLM execution.
 
 - deterministic commands:
   - `install` (source checkout/archive + managed toolchain + `npm ci` + component-scoped build/config)
-  - `upgrade` (safety backup + component-scoped stop/update + optional restart)
+  - `upgrade` (auto-detects existing install directory from `--dir`, saved state, current directory, `~/orgops`, or registered OS services across Windows/macOS/Linux; stops running components/services and waits for handles to release before backing up `.orgops-data`, `files`, `.env`, and `.agent-runner-id`; updates source + toolchain + dependencies/builds; refreshes registered services without premature restart and refreshes existing desktop stack shortcuts; supports `--register-service` and `--create-shortcut`; and optionally restarts only components that were running)
   - `uninstall` (stop components + unregister services + remove install, preserving data by default)
   - `component add` / `component remove` for post-install component changes
   - `doctor` (host prerequisite report; git is optional)
@@ -1047,7 +1056,7 @@ Audit events are emitted around tool/process operations and RLM execution.
   - `service register` to register/start OS-specific auto-start per component (`api`, `runner`, `user-ui`, `admin-ui`) without install/upgrade
   - `service unregister` to remove OS-specific auto-start per component without install/upgrade
   - `service start` / `service stop` / `service restart` / `service status` for registered OS services
-  - `shortcut create` to create a cross-OS desktop shortcut for `user-ui` or `admin-ui` without install/upgrade
+  - `shortcut create` to create a cross-OS desktop shortcut for `stack` (starts OrgOps and opens both `user-ui` and `admin-ui`), `user-ui`, or `admin-ui` without install/upgrade
   - install/upgrade support runner bootstrap via:
     - explicit `--runner-api-url` + `--runner-token` (+ optional `--runner-name`)
     - invite bootstrap URL from `GET /api/runners/invites/:token`
@@ -1059,13 +1068,15 @@ Audit events are emitted around tool/process operations and RLM execution.
 - install writes `.opscli-toolchain.json` plus a generated working `.env` (random `ORGOPS_MASTER_KEY`, runner token, and admin password, plus local API URL/port). It does not copy `.env.example`. Existing `.env` keys are left unchanged; generated admin credentials are printed once when created
 - install also writes `.env` path hints for the Node/npm runtime used by services; by default OpsCLI downloads a private Node toolchain under `~/.orgops/toolchains`, with `ORGOPS_OPSCLI_USE_SYSTEM_TOOLCHAIN=1` as an explicit system-toolchain override
 - git is the default source mode so installed OrgOps is a local repository for agent workflows; if git is missing, OpsCLI tries to install it, and `--no-git` opts into a GitHub source archive path instead
-- git upgrades checkpoint dirty trees with a local autosave commit, then rebase local changes onto the requested upstream ref
-- uninstall preserves `.env`, `.orgops-data`, `files`, and `.opscli-backups` unless `--purge-data` is passed
+- git upgrades write OpsCLI runtime/backup patterns to `.git/info/exclude` before checkpointing dirty trees with a local autosave commit, then rebase local changes onto the requested upstream ref (or check out tags/commits directly)
+- archive (`--no-git`) upgrades stage mutable state (`.env`, `.orgops-data`, `files`, `.agent-runner-id`, `.opscli-toolchain.json`, `.opscli-backups`, `.orgops-runtime`) outside `installDir` and replace directory contents in place without removing `installDir` itself (avoiding Windows CWD/Explorer `EBUSY` failures)
+- uninstall preserves `.env`, `.orgops-data`, `files`, `.agent-runner-id`, and `.opscli-backups` unless `--purge-data` is passed
 - auto-start registration is OS-specific per-user login services that run from source with a managed Node PATH and no visible windows:
   - macOS LaunchAgent (`ProcessType=Background`)
   - Linux systemd user service
-  - Windows Scheduled Task (`WindowStyle Hidden`)
-- `start` / `stop` / `restart` / `status` prefer registered OS services when a component is in `serviceComponents`, otherwise they use detached PID-file processes
+  - Windows Scheduled Task (`WindowStyle Hidden`, single-quoted PowerShell launcher script with log redirection to `.orgops-<component>.log`/`.err.log` and PID tracking in `.orgops-runtime/<component>.service.json`)
+- `start` / `stop` / `restart` / `status` prefer registered OS services for the target `installDir`, otherwise they use detached PID-file processes; across Windows, macOS, and Linux, live OrgOps `node` processes for `installDir` (including legacy/manual runs without PID files) are also detected and stopped cleanly before upgrades
+- browser launches (`start`, `restart`, `install --register-service`, `admin open`, and the desktop stack shortcut) open all started UIs (`user-ui` and `admin-ui`) preferring `Brave > Chrome > Edge`, falling back to the OS default browser; `--create-shortcut` / `shortcut create --target stack` creates a cross-platform desktop launcher (`OrgOps Start.vbs` + `.orgops-launch-stack.ps1` on Windows, `OrgOps Start.command` on macOS, `orgops-start.desktop` + `.orgops-launch-stack.sh` on Linux) pinned to the install's managed Node toolchain
 
 Security note: wrapped `source`, `setup.command`, and `runtime.command` are host code execution. Native orgops agents and opscli should treat GitHub-derived wrapper recipes as privileged changes and should prefer explicit user approval or trusted repo allowlists before enabling them on shared hosts.
 
@@ -1111,6 +1122,8 @@ Security note: wrapped `source`, `setup.command`, and `runtime.command` are host
 - `ORGOPS_SYSTEM_AGENT_MODEL` (optional provider or `provider:model`; seeds the default `system` agent when `agents` is empty)
 - `ORGOPS_MASTER_KEY`
 - `ORGOPS_COOKIE_SECURE`
+- `ORGOPS_SESSION_IDLE_TIMEOUT_HOURS` (default `168`; capped at the max age)
+- `ORGOPS_SESSION_MAX_AGE_HOURS` (default `720`)
 - `ORGOPS_EVENT_MAX_FAILURES`
 - `ORGOPS_SCHEDULE_TICK_INTERVAL_MS` (default `1000`; `0` disables materialization)
 - `ORGOPS_SCHEDULE_MISFIRE_GRACE_MS` (default `60000`)

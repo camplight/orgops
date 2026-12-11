@@ -70,6 +70,34 @@ export async function ensureWrappedAgentReady(
   return pending;
 }
 
+async function waitForReadyOrAbort(
+  readyPromise: Promise<void>,
+  abortSignal?: AbortSignal,
+): Promise<void> {
+  if (!abortSignal) return readyPromise;
+  abortSignal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        abortSignal.reason instanceof Error
+          ? abortSignal.reason
+          : new Error("Wrapped turn cancelled"),
+      );
+    };
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+    readyPromise.then(
+      () => {
+        abortSignal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (error) => {
+        abortSignal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function runWrappedAgentTurn(
   ctx: WrapperRuntimeContext,
   agent: Agent,
@@ -79,15 +107,19 @@ export async function runWrappedAgentTurn(
   const triggerEvent = events[events.length - 1];
   const channelId = triggerEvent?.channelId;
   if (!triggerEvent || !channelId) return;
+  const abortSignal = options?.abortSignal;
+  abortSignal?.throwIfAborted();
   const config = normalizeWrappedConfig(agent);
   const harness = getWrapperHarness(config);
-  await ensureWrappedAgentReady(ctx, agent);
+  await waitForReadyOrAbort(ensureWrappedAgentReady(ctx, agent), abortSignal);
+  abortSignal?.throwIfAborted();
   const eventsWithAttachmentPaths = await hydrateAttachmentPaths(
     ctx,
     agent,
     channelId,
     events,
   );
+  abortSignal?.throwIfAborted();
   const message = buildWrapperMessage(eventsWithAttachmentPaths);
   const sessionId = buildWrapperSessionId(agent, channelId, config.sessionScope);
   await emitWrapperEvent(ctx, agent, "wrapper.turn.started", {
@@ -107,9 +139,20 @@ export async function runWrappedAgentTurn(
       channelId,
       message,
       sessionId,
-      abortSignal: options?.abortSignal,
+      abortSignal,
     });
   } catch (error) {
+    if (abortSignal?.aborted) {
+      await emitWrapperEvent(ctx, agent, "wrapper.turn.completed", {
+        kind: config.kind,
+        harness: harness.name,
+        sessionId,
+        triggerEventId: triggerEvent.id,
+        emittedMessage: false,
+        cancelled: true,
+      }, channelId);
+      throw error;
+    }
     const detail = error as {
       exitCode?: unknown;
       signal?: unknown;
@@ -135,6 +178,17 @@ export async function runWrappedAgentTurn(
       triggerEventId: triggerEvent.id,
     }, channelId);
     throw error;
+  }
+  if (abortSignal?.aborted) {
+    await emitWrapperEvent(ctx, agent, "wrapper.turn.completed", {
+      kind: config.kind,
+      harness: harness.name,
+      sessionId,
+      triggerEventId: triggerEvent.id,
+      emittedMessage: false,
+      cancelled: true,
+    }, channelId);
+    abortSignal.throwIfAborted();
   }
   const text = result.text?.trim() ?? "";
   if (text) {

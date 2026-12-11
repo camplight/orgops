@@ -19,7 +19,7 @@
     "@orgops/skills": "file:../../packages/skills",
     "cron-parser": "^5.10.6",
     "drizzle-orm": "^0.45.2",
-    "google-auth-library": "11.2.0",
+    "google-auth-library": "11.3.4",
     "hono": "^4.13.8",
     "tsx": "^4.20.5"
   },

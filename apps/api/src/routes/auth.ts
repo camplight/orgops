@@ -1,16 +1,15 @@
 import type { Hono } from "hono";
-import { randomUUID } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import {bodyLimit} from 'hono/body-limit';
 import {DUMMY_PASSWORD_HASH} from '../passwords';
-import type {HumanSession} from './google-auth';
+import type {SessionStore} from '../session-store';
 
 type AuthDeps = {
   orm: any;
   humanSchema: any;
   RUNNER_TOKEN: string;
   isGoogleHuman: (id: string) => boolean;
-  sessions: Map<string, HumanSession>;
+  sessions: SessionStore;
   AuthLoginSchema: { safeParse: (data: unknown) => { success: boolean; data?: any } };
   jsonResponse: (c: any, data: unknown, status?: number) => Response;
   requireAuth: (c: any, next: any) => Response | Promise<Response | void> | void;
@@ -77,7 +76,6 @@ export function registerAuthRoutes(app: Hono<any>, deps: AuthDeps) {
     verifyPassword
   } = deps;
 
-  const sessionAge=8*60*60;
   let activeLogins=0, windowStart=Date.now(), attempts=0;
   const accountAttempts=new Map<string,number>();
   app.use('/api/auth/*',bodyLimit({maxSize:4096,onError:c=>c.json({error:'Request too large'},413)}));
@@ -112,20 +110,18 @@ export function registerAuthRoutes(app: Hono<any>, deps: AuthDeps) {
     if (!human || deps.isGoogleHuman(human.id) || !verified) {
       return jsonResponse(c, { error: "Invalid credentials" }, 401);
     }
-    const sessionId = randomUUID();
     const mustChangePassword = Boolean(human.must_change_password);
-    sessions.set(sessionId, {
+    const session = sessions.create({
       id: human.id,
       username: human.username,
       mustChangePassword,
       humanRole: human.human_role === "OWNER" || human.human_role === "ADMIN" ? human.human_role : "MEMBER",
-      expiresAt:Date.now()+sessionAge*1000,
     });
     return new Response(JSON.stringify({ ok: true, mustChangePassword }), {
       status: 200,
       headers: {
         "content-type": "application/json",
-        "set-cookie": buildSessionCookie(c, sessionId,sessionAge),
+        "set-cookie": buildSessionCookie(c, session.token, session.maxAgeSeconds),
         "cache-control":"no-store",
       }
     });
@@ -233,18 +229,23 @@ export function registerAuthRoutes(app: Hono<any>, deps: AuthDeps) {
     const cookie = c.req.header("cookie") ?? "";
     const sessionMatch = cookie.match(/orgops_session=([^;]+)/);
     if (sessionMatch?.[1]) {
-      const expiresAt=sessions.get(sessionMatch[1])?.expiresAt??Date.now()+sessionAge*1000;
       const rotate=wantsPasswordChange||nextUsername!==existing.username;
-      const nextSession=rotate?randomUUID():sessionMatch[1];
-      if(rotate)for(const [id,session] of sessions)if(session.id===user.id)sessions.delete(id);
-      sessions.set(nextSession, {
-        id: user.id,
-        username: nextUsername,
-        mustChangePassword: wantsPasswordChange ? false : Boolean(user.mustChangePassword),
-        humanRole: user.humanRole ?? "MEMBER",
-        expiresAt,
-      });
-      if(rotate)c.header('Set-Cookie',buildSessionCookie(c,nextSession,Math.max(0,Math.floor((expiresAt-Date.now())/1000))));
+      const mustChangePassword=wantsPasswordChange ? false : Boolean(user.mustChangePassword);
+      if(rotate){
+        // Keep the original absolute limit; rotation must not extend a session.
+        const current=sessions.get(sessionMatch[1]);
+        sessions.revokeHuman(user.id);
+        const next=sessions.create({
+          id: user.id,
+          username: nextUsername,
+          mustChangePassword,
+          humanRole: user.humanRole ?? "MEMBER",
+          google: current?.google,
+        },{expiresAt:current?.expiresAt});
+        c.header('Set-Cookie',buildSessionCookie(c,next.token,next.maxAgeSeconds));
+      } else {
+        sessions.update(sessionMatch[1],{username:nextUsername,mustChangePassword});
+      }
     }
     return jsonResponse(c, {
       ok: true,
