@@ -63,7 +63,7 @@ export function buildRunnerGuidance(
       : [
           "- Turn completion contract: keep using normal tools while work can continue now; never stop after merely promising future work.",
           "- Your final response MUST be JSON with `turnStatus` plus one event object the runner can dispatch. Use WORK_FULLY_COMPLETE only when the requested work is actually finished, BLOCKED for a concrete blocker, WAITING_USER when user input is required, or RETRY_LATER when the runner should resume later.",
-          "- Expected terminal fallback shape: { turnStatus, type, payload, source?, channelId?, parentEventId?, deliverAt?, idempotencyKey?, retryAfterSeconds? }.",
+          "- Expected terminal fallback shape: { turnStatus, type, channelId?, deliverAt?, parentEventId?, source?, idempotencyKey?, retryAfterSeconds?, payload }.",
           "- In fallback JSON, `{ \"turnStatus\": \"CONTINUE\" }` may omit an event and asks the runner to keep the same turn going; RETRY_LATER schedules a bounded internal continuation.",
           "- Use event types that validate against available schemas (core + enabled skills).",
           "- Do not guess payload shapes.",

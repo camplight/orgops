@@ -77,7 +77,7 @@ import { registerFederationRoutes } from "./routes/federation";
 import { registerWorkspacePublicationRoutes } from "./routes/workspace-publications";
 import { registerSchedulesRoutes } from "./routes/schedules";
 import { createRecurringScheduler } from "./recurring-scheduler";
-import { createRunnerSocketHub } from "./runner-socket";
+import { createReplyDraftAuthorizer, createRunnerSocketHub } from "./runner-socket";
 import {
   findActiveRunnerTokenByToken,
   parseStringArraySafe as parseRunnerScopeChannels,
@@ -548,6 +548,16 @@ export function createApp(config: AppConfig = {}) {
   const runnerSocketHub = createRunnerSocketHub({
     orm,
     upgradeWebSocket,
+    authorizeReplyDraft: createReplyDraftAuthorizer({
+      orm,
+      canPostToChannel: (user, channelId) =>
+        access.canPostToChannel((user ?? undefined) as RequestUser | undefined, channelId),
+    }),
+    // Drafts bypass insertEvent: no row, receipts, wake-ups or federation.
+    publishReplyDraft: (draft) => {
+      const topic = `channel:${draft.channelId}`;
+      bus.publish(topic, { type: "reply_draft", topic, data: draft });
+    },
     resolveRequestUser: (c: any) => {
       const runnerHeader = c.req.header("x-orgops-runner-token");
       const runnerUser = resolveRunnerUserFromToken(runnerHeader);

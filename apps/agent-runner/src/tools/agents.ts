@@ -99,6 +99,7 @@ const agentsCreateSchema = z.object({
   classicMaxModelSteps: z.number().int().positive().nullable().optional(),
   contextSessionGapMs: z.number().int().positive().nullable().optional(),
   emitAuditEvents: z.boolean().optional(),
+  streamReplies: z.boolean().optional(),
   llmStyle: z.enum(["DO", "THINK"]).optional(),
   memoryContextMode: memoryContextModeSchema.optional(),
   mode: agentModeSchema.optional(),
@@ -130,6 +131,7 @@ const agentsUpdateSchema = z
     classicMaxModelSteps: z.number().int().positive().nullable().optional(),
     contextSessionGapMs: z.number().int().positive().nullable().optional(),
     emitAuditEvents: z.boolean().optional(),
+    streamReplies: z.boolean().optional(),
     llmStyle: z.enum(["DO", "THINK"]).optional(),
     memoryContextMode: memoryContextModeSchema.optional(),
     mode: agentModeSchema.optional(),
@@ -555,6 +557,7 @@ export async function execute(
         ? { contextSessionGapMs: parsed.contextSessionGapMs }
         : {}),
       ...(parsed.emitAuditEvents !== undefined ? { emitAuditEvents: parsed.emitAuditEvents } : {}),
+      ...(parsed.streamReplies !== undefined ? { streamReplies: parsed.streamReplies } : {}),
       ...(parsed.llmStyle !== undefined ? { llmStyle: parsed.llmStyle } : {}),
       ...(parsed.memoryContextMode !== undefined
         ? { memoryContextMode: parsed.memoryContextMode }
@@ -663,6 +666,7 @@ export async function execute(
       ...(parsed.emitAuditEvents !== undefined
         ? { emitAuditEvents: parsed.emitAuditEvents }
         : {}),
+      ...(parsed.streamReplies !== undefined ? { streamReplies: parsed.streamReplies } : {}),
       ...(parsed.llmStyle !== undefined ? { llmStyle: parsed.llmStyle } : {}),
       ...(memoryContextMode !== undefined ? { memoryContextMode } : {}),
       ...(parsed.wrappedConfig !== undefined ? { wrappedConfig: parsed.wrappedConfig } : {}),

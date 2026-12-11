@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
+  AgentSchema,
   EventSchema,
   getCoreEventShapes,
   validateEventAgainstShapes,
 } from "./index";
 
 describe("schemas", () => {
+  it("keeps agent reply streaming off unless it is enabled", () => {
+    const base = { name: "agent", modelId: "openai:gpt-4o-mini", workspacePath: "/tmp/agent" };
+    expect(AgentSchema.parse(base).streamReplies).toBe(false);
+    expect(AgentSchema.parse({ ...base, streamReplies: true }).streamReplies).toBe(true);
+    expect(AgentSchema.safeParse({ ...base, streamReplies: "yes" }).success).toBe(false);
+  });
+
   it("validates event payload", () => {
     const parsed = EventSchema.safeParse({
       type: "message.created",

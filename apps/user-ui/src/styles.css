@@ -1834,6 +1834,15 @@ button {
   background: #f0fdfa;
 }
 
+.message-draft {
+  border-style: dashed;
+  box-shadow: none;
+}
+
+.message-draft .message-meta span {
+  color: #0f766e;
+}
+
 .message-system {
   border-color: #fde68a;
   background: #fffbeb;

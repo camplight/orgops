@@ -14,6 +14,7 @@ export type Agent = {
   classicMaxModelSteps?: number | null;
   contextSessionGapMs?: number | null;
   emitAuditEvents?: boolean;
+  streamReplies?: boolean;
   /** DO = tools / low reasoning; THINK = reasoning (may disable tools on some OpenAI chat models). */
   llmStyle?: "DO" | "THINK";
   openaiCompatibleReasoningEffort?: "minimal" | "low" | "medium" | "high" | null;

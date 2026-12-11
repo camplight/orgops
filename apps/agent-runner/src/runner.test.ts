@@ -2732,6 +2732,45 @@ describe("agent runner", () => {
     });
   });
 
+  it("passes the streamReplies setting through agents_create and agents_update", async () => {
+    const bodies: Array<{ path: string; body?: Record<string, unknown> }> = [];
+    const ctx = {
+      agent: {
+        name: "tester",
+        workspacePath: "/tmp",
+        modelId: "openai:gpt-4o-mini",
+        desiredState: "RUNNING",
+        runtimeState: "RUNNING",
+        assignedRunnerId: "runner-1",
+      },
+      triggerEvent: {
+        id: "evt-trigger",
+        type: "message.created",
+        payload: { text: "hello" },
+        source: "human:alice",
+        channelId: "chan-1",
+      },
+      channelId: "chan-1",
+      injectionEnv: {},
+      apiFetch: async (path: string, init?: RequestInit) => {
+        bodies.push({ path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        return Response.json(path === "/api/agents" ? { id: "agent-id" } : { ok: true }, {
+          status: path === "/api/agents" ? 201 : 200,
+        });
+      },
+      emitEvent: async () => {},
+      emitAudit: async () => {},
+    };
+
+    await executeTool(ctx, "agents_create", { name: "worker-s", streamReplies: true });
+    await executeTool(ctx, "agents_update", { agentName: "worker-s", streamReplies: false });
+
+    expect(bodies.find((entry) => entry.path === "/api/agents")?.body?.streamReplies).toBe(true);
+    expect(bodies.find((entry) => entry.path === "/api/agents/worker-s")?.body).toEqual({
+      streamReplies: false,
+    });
+  });
+
   it("lists channels via events_channels_list", async () => {
     const requests: Array<{ path: string; body: any }> = [];
     const ctx = {

@@ -1,4 +1,4 @@
-import type { LlmUsage } from "@orgops/llm";
+import type { GenerateTiming, LlmUsage } from "@orgops/llm";
 
 export function readUsageTokenCount(usage: LlmUsage | undefined, keys: string[]) {
   if (!usage) return undefined;
@@ -63,10 +63,13 @@ export async function recordLlmUsage(
     triggerEventId?: string;
     usage: LlmUsage | undefined;
     metadata?: Record<string, unknown>;
+    /** Streaming latency (time to first token etc.); stored as `metadata.timing`. */
+    timing?: GenerateTiming;
   },
 ) {
   const normalized = normalizeLlmUsage(input.usage);
   if (!normalized) return;
+  const metadata = input.timing ? { ...input.metadata, timing: input.timing } : input.metadata;
   try {
     await apiFetch("/api/billing/usage", {
       method: "POST",
@@ -80,7 +83,7 @@ export async function recordLlmUsage(
         triggerEventId: input.triggerEventId,
         usageSource: "provider",
         ...normalized,
-        metadata: input.metadata,
+        metadata,
       }),
     });
   } catch (error) {

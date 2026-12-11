@@ -38,6 +38,7 @@ export const AgentSchema = z.object({
   classicMaxModelSteps: z.number().int().positive().optional().nullable(),
   contextSessionGapMs: z.number().int().positive().optional().nullable(),
   llmStyle: z.enum(["DO", "THINK"]).optional(),
+  streamReplies: z.boolean().optional().default(false),
   openaiCompatibleReasoningEffort: z
     .enum(["minimal", "low", "medium", "high"])
     .optional()
