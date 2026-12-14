@@ -5,7 +5,7 @@ import { matchesWildcardPattern, type AgentShellEnvPolicy } from "@orgops/schema
 import type { ExecuteContext, ToolDef } from "./types";
 import { resolveAgentPath } from "./path-access";
 import { getShellLaunch } from "./shell-launch";
-import { killWindowsProcessTree } from "../process-tree";
+import { killWindowsProcessTree, trackProcessTree } from "../process-tree";
 
 const envSchema = z.record(z.string(), z.string()).optional();
 const MIN_TIMEOUT_MS = 1_000;
@@ -246,7 +246,7 @@ function signalTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): bo
     // Recorded before the result is known: taskkill can report a failure after ending the tree,
     // for example when one of its processes was already exiting.
     treeKilled.add(child);
-    if (killWindowsProcessTree(child.pid)) return true;
+    if (killWindowsProcessTree(child)) return true;
   }
   return child.kill(signal);
 }
@@ -389,6 +389,7 @@ function spawnTrackedProcess(
     stdio: ["ignore", "pipe", "pipe"],
     detached: USE_PROCESS_GROUPS,
   });
+  trackProcessTree(child);
 
   let finalize = () => {};
   const finalized = new Promise<void>((resolve) => {

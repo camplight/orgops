@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { asRecord, readPositiveInt, readString, readStringEnv } from "./config";
-import { killWindowsProcessTree } from "../process-tree";
+import { killWindowsProcessTree, trackProcessTree } from "../process-tree";
 import { emitWrapperEvent } from "./events";
 import type {
   NormalizedWrappedConfig,
@@ -272,6 +272,7 @@ async function runCommand(
       windowsHide: true,
       detached: useProcessGroup,
     });
+    trackProcessTree(child);
     const cleanupTimers = () => {
       if (timeout) clearTimeout(timeout);
       if (forceKillTimeout) clearTimeout(forceKillTimeout);
@@ -328,7 +329,7 @@ async function runCommand(
           }
         }
       }
-      if (child.pid && killWindowsProcessTree(child.pid)) return;
+      if (killWindowsProcessTree(child)) return;
       try {
         child.kill(signal);
       } catch {
@@ -465,6 +466,7 @@ async function ensureSidecarStarted(
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+  trackProcessTree(child);
   const entry: SidecarEntry = {
     proc: child,
     stopping: false,
@@ -593,7 +595,7 @@ async function ensureSidecarStarted(
 
 // A sidecar runs through a shell, so on Windows the shell's children must be ended with it.
 function stopSidecarProcess(proc: ChildProcess) {
-  if (proc.pid && killWindowsProcessTree(proc.pid)) return;
+  if (killWindowsProcessTree(proc)) return;
   proc.kill("SIGTERM");
 }
 
