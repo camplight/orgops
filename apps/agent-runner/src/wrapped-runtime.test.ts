@@ -554,7 +554,7 @@ describe("wrapped runtime", () => {
         },
         runtime: {
           command:
-            'node -e "process.stdout.write(JSON.stringify({payloads:[{text:[process.env.OPENAI_API_KEY||\\"\\",process.env.ANTHROPIC_API_KEY||\\"\\",process.env.TAVILY_API_KEY||\\"\\"].join(\\"|\\")}]}))"',
+            `node -e "process.stdout.write(JSON.stringify({payloads:[{text:[process.env.OPENAI_API_KEY||'',process.env.ANTHROPIC_API_KEY||'',process.env.TAVILY_API_KEY||''].join('|')}]}))"`,
           parse: "json-payloads",
         },
       },
@@ -613,7 +613,7 @@ describe("wrapped runtime", () => {
         kind: "test",
         runtime: {
           command:
-            'node -e "process.stdout.write(JSON.stringify({payloads:[{text:[process.env.ORGOPS_API_URL||\\"\\",process.env.ORGOPS_RUNNER_TOKEN||\\"\\"] .join(\\"|\\")}]}))"',
+            `node -e "process.stdout.write(JSON.stringify({payloads:[{text:[process.env.ORGOPS_API_URL||'',process.env.ORGOPS_RUNNER_TOKEN||''].join('|')}]}))"`,
           parse: "json-payloads",
         },
       },
@@ -657,7 +657,8 @@ describe("wrapped runtime", () => {
     expect(wrappedReply?.payload?.text).toBe("http://localhost:8787|scoped-runner-token");
   });
 
-  it("includes signal termination details when wrapped runtime is killed by signal", async () => {
+  // Windows has no signals for a command to end itself with.
+  it.skipIf(process.platform === "win32")("includes signal termination details when wrapped runtime is killed by signal", async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), "orgops-wrapped-signal-fail-"));
     const emitted: unknown[] = [];
     const agent: Agent = {

@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { asRecord, readPositiveInt, readString, readStringEnv } from "./config";
+import { killWindowsProcessTree } from "../process-tree";
 import { emitWrapperEvent } from "./events";
 import type {
   NormalizedWrappedConfig,
@@ -327,6 +328,7 @@ async function runCommand(
           }
         }
       }
+      if (child.pid && killWindowsProcessTree(child.pid)) return;
       try {
         child.kill(signal);
       } catch {
@@ -589,6 +591,12 @@ async function ensureSidecarStarted(
   });
 }
 
+// A sidecar runs through a shell, so on Windows the shell's children must be ended with it.
+function stopSidecarProcess(proc: ChildProcess) {
+  if (proc.pid && killWindowsProcessTree(proc.pid)) return;
+  proc.kill("SIGTERM");
+}
+
 export async function stopWrappedAgentSidecars(agentName: string) {
   let stopped = 0;
   for (const [key, entry] of sidecars) {
@@ -597,7 +605,7 @@ export async function stopWrappedAgentSidecars(agentName: string) {
     if (entry.restartTimer) clearTimeout(entry.restartTimer);
     sidecars.delete(key);
     if (entry.proc.exitCode === null && !entry.proc.killed) {
-      entry.proc.kill("SIGTERM");
+      stopSidecarProcess(entry.proc);
       stopped += 1;
     }
   }
@@ -610,7 +618,7 @@ export async function stopAllWrappedSidecars() {
     entry.stopping = true;
     if (entry.restartTimer) clearTimeout(entry.restartTimer);
     if (entry.proc.exitCode === null && !entry.proc.killed) {
-      entry.proc.kill("SIGTERM");
+      stopSidecarProcess(entry.proc);
       stopped += 1;
     }
   }
