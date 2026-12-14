@@ -25,6 +25,8 @@ const scheduleInput = z.object({
 });
 
 const schedulePatch = scheduleInput.partial().extend({
+  // partial() keeps the create default, which would reset an omitted timezone to UTC.
+  timezone: scheduleInput.shape.timezone.unwrap().optional(),
   version: z.number().int().positive().optional(),
 });
 
