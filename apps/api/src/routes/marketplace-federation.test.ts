@@ -23,6 +23,7 @@ async function loginAsAdmin(app: ReturnType<typeof createApp>["app"]): Promise<s
 
 describe("Federated Paid Marketplace (remote catalogs + Stripe micropayments)", () => {
   const dirs: string[] = [];
+  const databases: Array<{ close(): unknown }> = [];
   const prevMasterKey = process.env.ORGOPS_MASTER_KEY;
   const realFetch = globalThis.fetch;
 
@@ -35,6 +36,8 @@ describe("Federated Paid Marketplace (remote catalogs + Stripe micropayments)", 
     vi.restoreAllMocks();
     if (prevMasterKey === undefined) delete process.env.ORGOPS_MASTER_KEY;
     else process.env.ORGOPS_MASTER_KEY = prevMasterKey;
+    // Windows cannot delete a database file that is still open.
+    for (const db of databases.splice(0)) db.close();
     for (const dir of dirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -55,6 +58,8 @@ describe("Federated Paid Marketplace (remote catalogs + Stripe micropayments)", 
       dataDir: buyerDir,
       runnerToken: "buyer-runner-tok",
     });
+
+    databases.push(seller.db, buyer.db);
 
     const sellerCookie = await loginAsAdmin(seller.app);
     const buyerCookie = await loginAsAdmin(buyer.app);

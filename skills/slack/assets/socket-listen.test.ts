@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { canCreateSymlinks } from "../../../test-support/symlinks";
 
 import {
   createActiveThreadTracker,
@@ -569,7 +570,7 @@ describe("Slack socket-listen inbound filtering, deduplication & symlink entrypo
     expect(emitEvent).not.toHaveBeenCalled();
   });
 
-  it("detects entrypoint through symlinked release directories", () => {
+  it.skipIf(!canCreateSymlinks)("detects entrypoint through symlinked release directories", () => {
     const dir = makeTempDir();
     const realFile = path.join(dir, "real-script.ts");
     const symlinkFile = path.join(dir, "current-script.ts");

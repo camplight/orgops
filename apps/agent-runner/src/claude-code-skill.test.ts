@@ -132,7 +132,8 @@ function calls(): Call[] {
 const valueOf = (argv: string[] | undefined, name: string) => argv?.[argv.indexOf(name) + 1];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-describe("claude-code skill recipe", () => {
+// The documented recipe is a POSIX sh command line that runs a shebang script.
+describe.skipIf(process.platform === "win32")("claude-code skill recipe", () => {
   it("starts one Claude Code session per channel and resumes it on later turns", async () => {
     const agent = agentFrom(documentedConfig());
 
