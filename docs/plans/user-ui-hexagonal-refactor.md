@@ -137,16 +137,16 @@ Rules: a context may import another context's `domain` types only through that c
 
 The work is cut **by bounded context**. Each phase delivers one context end to end, as a vertical slice through all its layers, while the rest of `App.tsx` keeps working. After each phase `App.tsx` is smaller and one more context lives in its own folder. A phase is a sequence of small steps; **each step is one commit** with the tests, `npm run --workspace @orgops/user-ui lint` (tsc) and `npm run user-ui:build` green. Never start a step with a red suite.
 
-| Phase | Bounded context | Why this order |
-|---|---|---|
-| 0 | Foundation (no context) | Test tooling, whole-app smoke tests and the shared kernel, so phase 1 has a safety net |
-| 1 | `identity` | Smallest context. Proves the pattern (ports provider, composition root, architecture test) at low risk |
-| 2 | `directory` | Every other context needs channels, the viewer's visibility rules and the active channel |
-| 3 | `channel-admin` | Depends only on `directory`; mostly forms and dialogs |
-| 4 | `composer` | Small, self-contained: draft, attachments, send |
-| 5 | `realtime` | Infrastructure that `conversation` consumes; isolate it before touching the timeline |
-| 6 | `conversation` | Largest and riskiest; done last, when the pattern is proven and everything around it is extracted |
-| 7 | App shell and clean-up | Thin `App.tsx`, remove temporary bridges, final checks |
+| Phase | Bounded context | Why this order | Status |
+|---|---|---|---|
+| 0 | Foundation (no context) | Test tooling, whole-app smoke tests and the shared kernel, so phase 1 has a safety net | **Done** (2026-12-15) |
+| 1 | `identity` | Smallest context. Proves the pattern (ports provider, composition root, architecture test) at low risk | Not started |
+| 2 | `directory` | Every other context needs channels, the viewer's visibility rules and the active channel | Not started |
+| 3 | `channel-admin` | Depends only on `directory`; mostly forms and dialogs | Not started |
+| 4 | `composer` | Small, self-contained: draft, attachments, send | Not started |
+| 5 | `realtime` | Infrastructure that `conversation` consumes; isolate it before touching the timeline | Not started |
+| 6 | `conversation` | Largest and riskiest; done last, when the pattern is proven and everything around it is extracted | Not started |
+| 7 | App shell and clean-up | Thin `App.tsx`, remove temporary bridges, final checks | Not started |
 
 ### 3.1 Step template for phases 1 to 6
 
@@ -163,6 +163,13 @@ Every bounded-context phase uses the same seven steps. Skip a step only if the c
 While a phase is in progress, the untouched contexts stay in `App.tsx`. They read values from the new hooks through plain props or variables. That is expected; phase 7 removes the bridges.
 
 ### 3.2 Phase 0: foundation
+
+**Status: done (2026-12-15).** Commits `f30adfd` (tooling), `1cf1688` (test support), `7c0a0ec` (whole-app smoke tests), `c3a30fd` (shared kernel and ports provider). User-ui tests, `lint` and `build` pass. Notes for later phases:
+
+- jsdom is pinned to 27, because jsdom 28 and later need undici 7 and the root `overrides` force undici 6.
+- `npm install` on macOS drops other platforms' optional binaries (rolldown, lightningcss) from `package-lock.json` and can raise TypeScript to 5.9.3. Restore those entries from the previous lockfile before you commit, and check with `npm ci --dry-run`.
+- The root `npm test` also collects `.claude/worktrees/**`, and `packages/db` and `packages/skills` fail in the sandbox. These failures existed before phase 0.
+- Test support is in `src/test-support/`: `startFakeBackend()` (MSW), `fakeWebSockets`, the factories, and `renderApp()` (StrictMode plus `PortsProvider`).
 
 Small steps, one commit each:
 
