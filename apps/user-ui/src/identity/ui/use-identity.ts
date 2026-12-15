@@ -75,3 +75,5 @@ export const useIdentity = ({ reportError }: UseIdentityOptions) => {
     signOut: async () => dispatch(await signOut({ ports })),
   };
 };
+
+export type Identity = ReturnType<typeof useIdentity>;

@@ -9,7 +9,7 @@ import {
 } from "react";
 import { apiFetch, apiJson, getApiHeaders } from "./api";
 import { wsUrl } from "./config";
-import { canSubmitLogin, checkNewPassword, useIdentity } from "./identity";
+import { IdentityScreens, useIdentity } from "./identity";
 import type { Agent, Channel, ChannelParticipant, ChannelShare, EventRow, Team } from "./types";
 import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
@@ -646,10 +646,9 @@ export default function App() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const identity = useIdentity({ reportError: setError });
-  const { authenticated, mustChangePassword, sessionReady } = identity;
+  const { authenticated, sessionReady } = identity;
   const username = identity.viewer?.username ?? "";
   const userId = identity.viewer?.id ?? null;
-  const authLoading = identity.busy;
   const [participantKind, setParticipantKind] = useState<"HUMAN" | "AGENT">("AGENT");
   const [participantValue, setParticipantValue] = useState("");
   const [participantSubmitting, setParticipantSubmitting] = useState(false);
@@ -1933,102 +1932,8 @@ export default function App() {
     return () => window.removeEventListener("resize", handleWindowResize);
   }, []);
 
-  if (authLoading && !authenticated) {
-    return <main className="loading-screen">Loading OrgOps...</main>;
-  }
-
-  if (!authenticated) {
-    return (
-      <main className="login-screen">
-        <section className="login-copy">
-          <div className="brand-mark large">OO</div>
-          <p>OrgOps User Workspace</p>
-          <h1>Welcome back</h1>
-          <span>Sign in to talk to your team and agents.</span>
-        </section>
-
-        <form className="login-card" onSubmit={(event) => void identity.submitLogin(event)}>
-          <div>
-            <span>Sign in</span>
-            <strong>OrgOps</strong>
-          </div>
-          {error ? <div className="notice error">{error}</div> : null}
-          <label>
-            Username
-            <input
-              value={identity.loginForm.username}
-              onChange={(event) => identity.editLoginForm({ username: event.target.value })}
-              autoComplete="username"
-            />
-          </label>
-          <label>
-            Password
-            <input
-              value={identity.loginForm.password}
-              onChange={(event) => identity.editLoginForm({ password: event.target.value })}
-              type="password"
-              autoComplete="current-password"
-            />
-          </label>
-          <button disabled={!canSubmitLogin(identity.loginForm) || authLoading}>
-            {authLoading ? "Signing in..." : "Continue"}
-          </button>
-        </form>
-      </main>
-    );
-  }
-
-  if (mustChangePassword) {
-    return (
-      <main className="login-screen">
-        <section className="login-copy">
-          <div className="brand-mark large">OO</div>
-          <p>OrgOps User Workspace</p>
-          <h1>Set a new password</h1>
-          <span>Finish first-time setup before opening your workspace.</span>
-        </section>
-
-        <form className="login-card" onSubmit={(event) => void identity.submitPasswordChange(event)}>
-          <div>
-            <span>First login</span>
-            <strong>{username || "OrgOps"}</strong>
-          </div>
-          <p className="login-hint">
-            Your temporary password worked. Choose a new password with at least 8 characters.
-          </p>
-          {error ? <div className="notice error">{error}</div> : null}
-          <label>
-            New password
-            <input
-              value={identity.passwordForm.password}
-              onChange={(event) => identity.editPasswordForm({ password: event.target.value })}
-              type="password"
-              autoComplete="new-password"
-            />
-          </label>
-          <label>
-            Confirm new password
-            <input
-              value={identity.passwordForm.confirmation}
-              onChange={(event) => identity.editPasswordForm({ confirmation: event.target.value })}
-              type="password"
-              autoComplete="new-password"
-            />
-          </label>
-          <button
-            disabled={
-              !checkNewPassword(identity.passwordForm).success ||
-              authLoading
-            }
-          >
-            {authLoading ? "Updating..." : "Update password"}
-          </button>
-          <button className="secondary-button" type="button" onClick={() => void handleLogout()}>
-            Sign out
-          </button>
-        </form>
-      </main>
-    );
+  if (!sessionReady) {
+    return <IdentityScreens identity={identity} error={error} onSignOut={() => void handleLogout()} />;
   }
 
   return (
