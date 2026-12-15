@@ -9,6 +9,18 @@ import {
 } from "react";
 import { apiFetch, apiJson, getApiHeaders } from "./api";
 import { wsUrl } from "./config";
+import {
+  DEFAULT_LOGIN_USERNAME,
+  canSubmitLogin,
+  checkNewPassword,
+  createSession,
+  isAuthenticated,
+  loginCredentials,
+  loginUsernameFor,
+  requiresPasswordChange,
+  passwordProblemMessage,
+  viewerOf
+} from "./identity";
 import type { Agent, AuthMe, Channel, ChannelParticipant, ChannelShare, EventRow, Team } from "./types";
 import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
@@ -640,7 +652,7 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [username, setUsername] = useState("");
   const [userId, setUserId] = useState<string | null>(null);
-  const [loginUsername, setLoginUsername] = useState("admin");
+  const [loginUsername, setLoginUsername] = useState(DEFAULT_LOGIN_USERNAME);
   const [loginPassword, setLoginPassword] = useState("");
   const [mustChangePassword, setMustChangePassword] = useState(false);
   const [newPassword, setNewPassword] = useState("");
@@ -903,12 +915,17 @@ export default function App() {
     setError(null);
     try {
       const me = await apiJson<AuthMe>("/api/auth/me");
-      const nextUsername = me.username ?? "";
-      setUsername(nextUsername);
-      setUserId(me.id ?? null);
-      setLoginUsername(nextUsername || "admin");
-      setAuthenticated(Boolean(nextUsername));
-      setMustChangePassword(Boolean(me.mustChangePassword));
+      const session = createSession({
+        id: me.id ?? null,
+        username: me.username ?? "",
+        mustChangePassword: Boolean(me.mustChangePassword)
+      });
+      const viewer = viewerOf(session);
+      setUsername(viewer?.username ?? "");
+      setUserId(viewer?.id ?? null);
+      setLoginUsername(loginUsernameFor(session));
+      setAuthenticated(isAuthenticated(session));
+      setMustChangePassword(requiresPasswordChange(session));
     } catch {
       setAuthenticated(false);
       setUsername("");
@@ -1526,10 +1543,7 @@ export default function App() {
       await apiFetch("/api/auth/login", {
         method: "POST",
         headers: getApiHeaders(),
-        body: JSON.stringify({
-          username: loginUsername.trim(),
-          password: loginPassword
-        })
+        body: JSON.stringify(loginCredentials({ username: loginUsername, password: loginPassword }))
       });
       setLoginPassword("");
       await loadSession();
@@ -1573,15 +1587,12 @@ export default function App() {
   async function handlePasswordUpdate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
-    const nextPassword = newPassword.trim();
-    if (nextPassword.length < 8) {
-      setError("New password must be at least 8 characters.");
+    const checkedPassword = checkNewPassword({ password: newPassword, confirmation: confirmPassword });
+    if (!checkedPassword.success) {
+      setError(passwordProblemMessage(checkedPassword.error));
       return;
     }
-    if (nextPassword !== confirmPassword.trim()) {
-      setError("New password and confirmation do not match.");
-      return;
-    }
+    const nextPassword = checkedPassword.data;
 
     setAuthLoading(true);
     try {
@@ -2060,7 +2071,7 @@ export default function App() {
               autoComplete="current-password"
             />
           </label>
-          <button disabled={!loginUsername.trim() || !loginPassword || authLoading}>
+          <button disabled={!canSubmitLogin({ username: loginUsername, password: loginPassword }) || authLoading}>
             {authLoading ? "Signing in..." : "Continue"}
           </button>
         </form>
@@ -2107,8 +2118,7 @@ export default function App() {
           </label>
           <button
             disabled={
-              newPassword.trim().length < 8 ||
-              newPassword.trim() !== confirmPassword.trim() ||
+              !checkNewPassword({ password: newPassword, confirmation: confirmPassword }).success ||
               authLoading
             }
           >
