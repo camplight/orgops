@@ -25,3 +25,5 @@ export {
   visibleChannelAgentNamesOf,
   visibleChannelsOf
 } from "./domain/visibility";
+export type { ClaimedShareLink, Directory, DirectoryGateway } from "./ports/directory-gateway";
+export type { LocationPort } from "./ports/location-port";

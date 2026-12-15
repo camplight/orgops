@@ -8,6 +8,7 @@ import {
   useState
 } from "react";
 import { apiFetch, apiJson, getApiHeaders } from "./api";
+import { usePorts } from "./app/ports-context";
 import { wsUrl } from "./config";
 import { IdentityScreens, useIdentity } from "./identity";
 import {
@@ -363,35 +364,6 @@ function traceChipTone(event: EventRow) {
   return "neutral";
 }
 
-function readLinkedChannelId() {
-  return new URL(window.location.href).searchParams.get("channel");
-}
-
-function readPendingShareToken() {
-  const token = new URL(window.location.href).searchParams.get("share");
-  return token?.trim() || null;
-}
-
-function updateChannelDeepLink(channelId: string | null, replace = false) {
-  const url = new URL(window.location.href);
-  if (channelId) {
-    url.searchParams.set("channel", channelId);
-  } else {
-    url.searchParams.delete("channel");
-  }
-  const method = replace ? "replaceState" : "pushState";
-  window.history[method](null, "", url);
-}
-
-function consumeShareToken(channelId?: string | null) {
-  const url = new URL(window.location.href);
-  url.searchParams.delete("share");
-  if (channelId) {
-    url.searchParams.set("channel", channelId);
-  }
-  window.history.replaceState(null, "", url);
-}
-
 function adaptiveMessageBatchSize() {
   const connection = (
     navigator as Navigator & {
@@ -459,6 +431,7 @@ function formatAttachmentSize(size?: number) {
 }
 
 export default function App() {
+  const { directory: directoryGateway, location } = usePorts();
   const messagesPanelRef = useRef<HTMLElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -466,7 +439,7 @@ export default function App() {
   const lastSeenByChannelRef = useRef<Record<string, number>>({});
   const lastLoadedMessageAtByChannelRef = useRef<Record<string, number>>({});
   const lastLoadedTimelineAtByChannelRef = useRef<Record<string, number>>({});
-  const channelsRef = useRef<Channel[]>([]);
+  const channelsRef = useRef<ReadonlyArray<Channel>>([]);
   const usernameRef = useRef("");
   const userIdRef = useRef<string | null>(null);
   const viewerTeamIdsRef = useRef<Set<string>>(new Set());
@@ -479,10 +452,10 @@ export default function App() {
   const messageFetchSeqRef = useRef(0);
   const loadingChannelIdRef = useRef<string | null>(null);
   const forceScrollToBottomOnLoadRef = useRef(false);
-  const [channels, setChannels] = useState<Channel[]>([]);
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [teams, setTeams] = useState<Team[]>([]);
-  const [humans, setHumans] = useState<Human[]>([]);
+  const [channels, setChannels] = useState<ReadonlyArray<Channel>>([]);
+  const [agents, setAgents] = useState<ReadonlyArray<Agent>>([]);
+  const [teams, setTeams] = useState<ReadonlyArray<Team>>([]);
+  const [humans, setHumans] = useState<ReadonlyArray<Human>>([]);
   const [events, setEvents] = useState<EventRow[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
@@ -726,7 +699,7 @@ export default function App() {
   function selectChannel(channelId: string | null, options?: { replace?: boolean }) {
     setActiveChannelId(channelId);
     setMobileSidebarOpen(false);
-    updateChannelDeepLink(channelId, options?.replace);
+    location.showChannel({ channelId, replace: Boolean(options?.replace) });
   }
 
   async function loadShell() {
@@ -734,34 +707,21 @@ export default function App() {
     setError(null);
     setLoading(true);
     try {
-      const pendingShareToken = readPendingShareToken();
+      const pendingShareToken = location.pendingShareToken();
       let claimedShareChannelId: string | null = null;
       if (pendingShareToken) {
-        try {
-          const claimed = await apiJson<{ ok?: boolean; channelId: string }>(
-            `/api/channel-share-links/${encodeURIComponent(pendingShareToken)}/claim`,
-            {
-              method: "POST",
-              headers: getApiHeaders()
-            }
-          );
-          claimedShareChannelId = claimed.channelId;
-          consumeShareToken(claimed.channelId);
-        } catch (claimError) {
-          consumeShareToken(readLinkedChannelId());
-          setError(
-            claimError instanceof Error
-              ? claimError.message
-              : "Unable to claim shared channel link"
-          );
+        const claim = await directoryGateway.claimShareLink(pendingShareToken);
+        if (claim.success) {
+          claimedShareChannelId = claim.data.channelId;
+          location.consumeShareToken(claim.data.channelId);
+        } else {
+          location.consumeShareToken(location.linkedChannelId());
+          setError(claim.error.message ?? "Unable to claim shared channel link");
         }
       }
-      const [nextChannels, nextAgents, nextHumans, nextTeams] = await Promise.all([
-        apiJson<Channel[]>("/api/channels?includeArchived=1"),
-        apiJson<Agent[]>("/api/agents"),
-        apiJson<Human[]>("/api/humans").catch(() => []),
-        apiJson<Team[]>("/api/teams/me").catch(() => [])
-      ]);
+      const loaded = await directoryGateway.loadDirectory();
+      if (!loaded.success) throw new Error(loaded.error.message ?? "Unable to load OrgOps");
+      const { channels: nextChannels, agents: nextAgents, humans: nextHumans, teams: nextTeams } = loaded.data;
       setChannels(nextChannels);
       setAgents(nextAgents);
       setHumans(nextHumans);
@@ -782,7 +742,7 @@ export default function App() {
       );
       const linkedChannel = findVisibleChannel({
         visibleChannels: nextVisibleChannels,
-        channelId: claimedShareChannelId ?? readLinkedChannelId()
+        channelId: claimedShareChannelId ?? location.linkedChannelId()
       });
       const nextActiveChannelId = initialChannelId({
         visibleChannels: nextVisibleChannels,
@@ -1303,12 +1263,11 @@ export default function App() {
   useEffect(() => {
     if (!sessionReady) return;
     function handlePopState() {
-      const linkedChannel = findVisibleChannel({ visibleChannels, channelId: readLinkedChannelId() });
+      const linkedChannel = findVisibleChannel({ visibleChannels, channelId: location.linkedChannelId() });
       if (linkedChannel?.archivedAt) setShowArchivedChannels(true);
       setActiveChannelId(linkedChannel?.id ?? null);
     }
-    window.addEventListener("popstate", handlePopState);
-    return () => window.removeEventListener("popstate", handlePopState);
+    return location.onNavigation(handlePopState);
   }, [visibleChannels, sessionReady]);
 
   async function handleLogout() {
@@ -1318,7 +1277,7 @@ export default function App() {
     setTeams([]);
     setEvents([]);
     setActiveChannelId(null);
-    updateChannelDeepLink(null, true);
+    location.showChannel({ channelId: null, replace: true });
     setChannelQuery("");
     setConversationName("");
     setConversationDescription("");
@@ -1392,7 +1351,9 @@ export default function App() {
   }
 
   async function refreshChannels(nextActiveChannelId?: string | null) {
-    const nextChannels = await apiJson<Channel[]>("/api/channels?includeArchived=1");
+    const loadedChannels = await directoryGateway.loadChannels();
+    if (!loadedChannels.success) throw new Error(loadedChannels.error.message ?? "Unable to load channels");
+    const nextChannels = loadedChannels.data;
     setChannels(nextChannels);
     const nextSelectedChannelId =
       nextActiveChannelId !== undefined
