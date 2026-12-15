@@ -62,4 +62,5 @@ gives them to hooks through `usePorts()`.
 | Context | Status | Owns |
 |---|---|---|
 | `identity` | Extracted | Session, login, logout, forced password change. `useIdentity()` exposes the viewer and `sessionReady`; `<IdentityScreens>` renders the loading, login and password-change screens. Port: `SessionGateway`. |
-| `directory`, `channel-admin`, `composer`, `realtime`, `conversation` | Still in `App.tsx` | See the plan. |
+| `directory` | Extracted | Channels, agents, humans and teams as the viewer sees them: visibility, grouping, search, archive filter, active channel, deep links and share-link claim. `useDirectory()` owns the state; `<Sidebar>` renders the channel list. Ports: `DirectoryGateway`, `LocationPort`. |
+| `channel-admin`, `composer`, `realtime`, `conversation` | Still in `App.tsx` | See the plan. |

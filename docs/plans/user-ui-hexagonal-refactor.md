@@ -141,7 +141,7 @@ The work is cut **by bounded context**. Each phase delivers one context end to e
 |---|---|---|---|
 | 0 | Foundation (no context) | Test tooling, whole-app smoke tests and the shared kernel, so phase 1 has a safety net | **Done** (2026-12-15) |
 | 1 | `identity` | Smallest context. Proves the pattern (ports provider, composition root, architecture test) at low risk | **Done** (2026-12-15) |
-| 2 | `directory` | Every other context needs channels, the viewer's visibility rules and the active channel | Not started |
+| 2 | `directory` | Every other context needs channels, the viewer's visibility rules and the active channel | **Done** (2026-12-15) |
 | 3 | `channel-admin` | Depends only on `directory`; mostly forms and dialogs | Not started |
 | 4 | `composer` | Small, self-contained: draft, attachments, send | Not started |
 | 5 | `realtime` | Infrastructure that `conversation` consumes; isolate it before touching the timeline | Not started |
@@ -225,6 +225,20 @@ Watch: logout must still close the WebSocket. Today that happens because the rea
 | Scenarios | 5 to 9, and 23 (reset on channel switch: the switch is a directory action; the reset itself stays in `use-workspace`) |
 
 Watch: `loadShell` also calls `loadMessageNotifications({ initialize: true })` (987), which belongs to `conversation`. Until phase 6, call it from `use-workspace` after the directory has loaded, in the same order.
+
+**Status: done (2026-12-15).** Commits `a234016` (characterise: 62 tests), `e0b8a45` (domain), `9c5c3e7` and `d778cb4` (boundary: shared gateway result, then `DirectoryGateway`, `LocationPort`, Zod schemas with the test first), `3eb9f89` (application and `useDirectory`), `dadabac` (sidebar UI), a test commit for realtime unread badges, and the close commit (README, this note). `App.tsx` is 2,393 lines (2,884 before the phase). User-ui tests, `lint` and `build` pass. Notes for later phases:
+
+- `app/use-workspace.ts` still does not exist. `App.tsx` calls `directory.loadShell()` and then `loadMessageNotifications({ initialize: true })` inside one `try`, so `loading` stays true until both finish, as before. `loading` is also set by `handleStartConversation` and `handleDeleteChannel` (phase 3), so it stays in `App.tsx`.
+- `loadShell()` returns `{ visibleAgents, claimFailure }`. `App.tsx` uses them to drop selected conversation agents that are no longer visible (phase 3 state) and to show a failed share-link claim. `useDirectory` owns no error state; `error` is still shared.
+- `useDirectory` exposes `visibleChannelNow(channelId)`. The realtime handler (phase 5 and 6) uses it instead of the old `channelsRef`, `viewerTeamIdsRef`, `usernameRef` and `userIdRef`. It reads a ref that is updated in an effect, as the old refs were.
+- `refreshChannels(requested?)` still throws on failure, because the phase 3 handlers catch around it. Keep that until they move.
+- `GatewayResult` and `attempt` now live in `shared/`. Identity re-exports the types.
+- The directory types (`Channel`, `Agent`, `Team`, ...) live in `directory/domain/types.ts` as `readonly` types and are re-exported from `src/types.ts`; phase 7 removes the re-export.
+- `canManageChannel`, `shareTypeLabel`, `participantAgentStatus`, `participantName` and `participantType` stayed in `directory/domain`, because the participants card (conversation) and the dialogs (channel-admin) both use them. Phase 3 may move the ones only it uses.
+- Not observable through the UI, so not pinned: the viewer-is-participant check inside the "direct" group rule, `claimedChannelId ?? linkedChannelId` and the `consumeShareToken(linkedChannelId)` fallback (all redundant, finding D-4), and the visibility check in `visibleChannelNow` (a hidden channel has no sidebar entry to show a badge).
+- Accessible names of sidebar buttons have no space between the label and the count (`# random1`, `Channels1-`); the tests use that form.
+- New behaviour: a malformed directory payload now fails the shell load with "Unexpected response from /api/...". `humans` and `teams` still fall back to an empty list on any failure.
+- Odd behaviour found is in [user-ui-findings.md](user-ui-findings.md) (D-1 to D-4).
 
 #### Phase 3: `channel-admin`
 
