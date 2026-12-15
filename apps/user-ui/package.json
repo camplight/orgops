@@ -6,7 +6,8 @@
     "dev": "vite --host 0.0.0.0 --port 5190",
     "build": "node ../../node_modules/typescript/bin/tsc -p tsconfig.json --noEmit && vite build",
     "preview": "vite preview --host 0.0.0.0 --port 4190",
-    "lint": "node ../../node_modules/typescript/bin/tsc -p tsconfig.json --noEmit"
+    "lint": "node ../../node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "react": "^18.3.1",
@@ -16,11 +17,18 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.15",
     "@types/react": "^18.3.4",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^6.0.1",
+    "jsdom": "^29.1.1",
+    "msw": "^2.15.0",
     "typescript": "^5.5.4",
-    "vite": "^8.0.10"
+    "vite": "^8.0.10",
+    "vitest": "^5.0.3"
   },
   "optionalDependencies": {
     "@rolldown/binding-darwin-arm64": "1.2.4",
