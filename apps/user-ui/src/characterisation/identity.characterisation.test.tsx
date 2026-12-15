@@ -219,6 +219,29 @@ describe("identity", () => {
       expect(screen.getByLabelText("New password")).toHaveValue("long-enough");
     });
 
+    it("lets the user try again after a failed update", async () => {
+      const backend = startFakeBackend({ users: [newcomer], signedInUsername: "bob" });
+      backend.failRequest({ method: "patch", path: "/api/auth/profile", status: 400, error: "Password too weak" });
+      const { user } = renderApp();
+
+      await fillNewPassword(user, { password: "long-enough", confirmation: "long-enough" });
+      await user.click(screen.getByRole("button", { name: "Update password" }));
+
+      await screen.findByText('{"error":"Password too weak"}');
+      expect(screen.getByRole("button", { name: "Update password" })).toBeEnabled();
+    });
+
+    it("changes the password under the signed-in username, without renaming the user", async () => {
+      const backend = startFakeBackend({ users: [newcomer], signedInUsername: "bob", channels: [general] });
+      const { user } = renderApp();
+
+      await fillNewPassword(user, { password: "long-enough", confirmation: "long-enough" });
+      await user.click(screen.getByRole("button", { name: "Update password" }));
+
+      await workspaceIsShown("bob");
+      expect(backend.state().users.map((candidate) => candidate.username)).toEqual(["bob"]);
+    });
+
     it("signs out from the password-change screen", async () => {
       const backend = startFakeBackend({ users: [newcomer], signedInUsername: "bob" });
       const { user } = renderApp();
