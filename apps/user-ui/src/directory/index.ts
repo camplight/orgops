@@ -29,3 +29,4 @@ export type { ClaimedShareLink, Directory, DirectoryGateway } from "./ports/dire
 export type { LocationPort } from "./ports/location-port";
 export { useDirectory } from "./ui/use-directory";
 export type { DirectoryView, ShellLoaded } from "./ui/use-directory";
+export { Sidebar } from "./ui/sidebar";

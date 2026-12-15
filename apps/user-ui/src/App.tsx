@@ -21,6 +21,7 @@ import {
   participantName,
   participantType,
   shareTypeLabel,
+  Sidebar,
   useDirectory
 } from "./directory";
 import type { EventRow } from "./types";
@@ -466,9 +467,6 @@ export default function App() {
     activeChannel,
     visibleChannels,
     visibleAgents,
-    filteredChannels,
-    filteredArchivedChannels,
-    selectChannel,
     refreshChannels
   } = directory;
   const [participantKind, setParticipantKind] = useState<"HUMAN" | "AGENT">("AGENT");
@@ -1562,122 +1560,14 @@ export default function App() {
 
   return (
     <main className="app-shell">
-      <aside className={`sidebar ${directory.mobileSidebarOpen ? "sidebar-mobile-open" : ""}`}>
-        <button
-          type="button"
-          className="sidebar-mobile-close"
-          onClick={directory.closeMobileSidebar}
-        >
-          Close
-        </button>
-        <div className="brand">
-          <div className="brand-mark">OO</div>
-          <div>
-            <strong>OrgOps</strong>
-            <span>User workspace</span>
-          </div>
-        </div>
-
-        <section className="sidebar-section">
-          <label className="channel-search">
-            <span>Search channels</span>
-            <input
-              value={directory.query}
-              onChange={(event) => directory.changeQuery(event.target.value)}
-              placeholder="Search channels..."
-            />
-          </label>
-          <div className="channel-list">
-            {directory.groupedChannels.map((group) => {
-              const isCollapsed = !directory.isSearching && directory.collapsedGroups[group.id];
-              return (
-                <section className="channel-group" key={group.id}>
-                  <button
-                    type="button"
-                    className="channel-group-toggle"
-                    aria-expanded={!isCollapsed}
-                    onClick={() => directory.toggleGroup(group.id)}
-                  >
-                    <span>{group.label}</span>
-                    <em>{group.channels.length}</em>
-                    <strong>{isCollapsed ? "+" : "-"}</strong>
-                  </button>
-
-                  {!isCollapsed ? (
-                    <div className="channel-group-items">
-                      {group.channels.map((channel) => (
-                        <button
-                          key={channel.id}
-                          className={channel.id === activeChannelId ? "active" : undefined}
-                          onClick={() => selectChannel(channel.id)}
-                        >
-                          <span>{channelLabel({ channel: channel, currentUsername: username })}</span>
-                          {unreadCounts[channel.id] ? <em>{unreadCounts[channel.id]}</em> : null}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                </section>
-              );
-            })}
-            {filteredArchivedChannels.length > 0 ? (
-              <section className="channel-group">
-                <button
-                  type="button"
-                  className="channel-group-toggle"
-                  aria-expanded={directory.isSearching || directory.showArchived}
-                  onClick={directory.toggleArchived}
-                >
-                  <span>Archived</span>
-                  <em>{filteredArchivedChannels.length}</em>
-                  <strong>{directory.isSearching || directory.showArchived ? "-" : "+"}</strong>
-                </button>
-
-                {directory.isSearching || directory.showArchived ? (
-                  <div className="channel-group-items archived-channel-items">
-                    {filteredArchivedChannels.map((channel) => (
-                      <button
-                        key={channel.id}
-                        className={channel.id === activeChannelId ? "active" : undefined}
-                        onClick={() => selectChannel(channel.id)}
-                      >
-                        <span>{channelLabel({ channel: channel, currentUsername: username })}</span>
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
-            {!loading &&
-            directory.query.trim() &&
-            filteredChannels.length === 0 &&
-            filteredArchivedChannels.length === 0 ? (
-              <p className="channel-empty">No channels match "{directory.query.trim()}".</p>
-            ) : null}
-          </div>
-        </section>
-
-        <section className="sidebar-section start-conversation">
-          <button className="new-conversation-button" onClick={() => setShowConversationDialog(true)}>
-            <span>New conversation</span>
-            <kbd>Cmd+K</kbd>
-          </button>
-        </section>
-
-        <section className="sidebar-section account-actions">
-          <button className="logout-button" onClick={() => void handleLogout()}>
-            Sign out {username ? `(${username})` : ""}
-          </button>
-        </section>
-      </aside>
-      {directory.mobileSidebarOpen ? (
-        <button
-          type="button"
-          aria-label="Close navigation"
-          className="sidebar-mobile-backdrop"
-          onClick={directory.closeMobileSidebar}
-        />
-      ) : null}
+      <Sidebar
+        directory={directory}
+        username={username}
+        loading={loading}
+        unreadCounts={unreadCounts}
+        onStartConversation={() => setShowConversationDialog(true)}
+        onSignOut={() => void handleLogout()}
+      />
 
       <section className="workspace">
         <header className="workspace-header">
