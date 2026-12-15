@@ -4,6 +4,7 @@ import {
   type ClipboardEvent,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState
 } from "react";
@@ -11,14 +12,18 @@ import { apiFetch, apiJson, getApiHeaders } from "./api";
 import { usePorts } from "./app/ports-context";
 import { wsUrl } from "./config";
 import {
-  DEFAULT_LOGIN_USERNAME,
+  INITIAL_IDENTITY_STATE,
   canSubmitLogin,
+  changePassword,
   checkNewPassword,
+  checkSession,
+  identityReducer,
   isAuthenticated,
-  loginCredentials,
-  loginUsernameFor,
-  requiresPasswordChange,
+  passwordOwner,
   passwordProblemMessage,
+  requiresPasswordChange,
+  signIn,
+  signOut,
   viewerOf
 } from "./identity";
 import type { Agent, Channel, ChannelParticipant, ChannelShare, EventRow, Team } from "./types";
@@ -606,7 +611,7 @@ function formatAttachmentSize(size?: number) {
 }
 
 export default function App() {
-  const { session: sessionGateway } = usePorts();
+  const ports = usePorts();
   const messagesPanelRef = useRef<HTMLElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -651,15 +656,15 @@ export default function App() {
   const [showParticipantsDialog, setShowParticipantsDialog] = useState(false);
   const [showChannelManageDialog, setShowChannelManageDialog] = useState(false);
   const [draft, setDraft] = useState("");
-  const [username, setUsername] = useState("");
-  const [userId, setUserId] = useState<string | null>(null);
-  const [loginUsername, setLoginUsername] = useState(DEFAULT_LOGIN_USERNAME);
-  const [loginPassword, setLoginPassword] = useState("");
-  const [mustChangePassword, setMustChangePassword] = useState(false);
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [authenticated, setAuthenticated] = useState(false);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [identity, dispatchIdentity] = useReducer(identityReducer, INITIAL_IDENTITY_STATE);
+  const viewer = viewerOf(identity.session);
+  const username = viewer?.username ?? "";
+  const userId = viewer?.id ?? null;
+  const authenticated = isAuthenticated(identity.session);
+  const mustChangePassword = requiresPasswordChange(identity.session);
+  const authLoading = identity.busy;
+  const { username: loginUsername, password: loginPassword } = identity.loginForm;
+  const { password: newPassword, confirmation: confirmPassword } = identity.passwordForm;
   const [loading, setLoading] = useState(true);
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
@@ -912,24 +917,9 @@ export default function App() {
   }
 
   async function loadSession() {
-    setAuthLoading(true);
+    dispatchIdentity({ type: "session-check-started" });
     setError(null);
-    const result = await sessionGateway.currentSession();
-    if (result.success) {
-      const session = result.data;
-      const viewer = viewerOf(session);
-      setUsername(viewer?.username ?? "");
-      setUserId(viewer?.id ?? null);
-      setLoginUsername(loginUsernameFor(session));
-      setAuthenticated(isAuthenticated(session));
-      setMustChangePassword(requiresPasswordChange(session));
-    } else {
-      setAuthenticated(false);
-      setUsername("");
-      setUserId(null);
-      setMustChangePassword(false);
-    }
-    setAuthLoading(false);
+    dispatchIdentity(await checkSession({ ports }));
   }
 
   async function loadShell() {
@@ -1534,28 +1524,19 @@ export default function App() {
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
-    setAuthLoading(true);
-    const result = await sessionGateway.login(
-      loginCredentials({ username: loginUsername, password: loginPassword })
-    );
+    dispatchIdentity({ type: "login-started" });
+    const result = await signIn({ ports, form: identity.loginForm });
     if (!result.success) {
-      setError(result.error.message ?? "Unable to sign in");
-      setAuthenticated(false);
-      setAuthLoading(false);
+      setError(result.error);
+      dispatchIdentity({ type: "login-failed" });
       return;
     }
-    setLoginPassword("");
+    dispatchIdentity({ type: "login-succeeded" });
     await loadSession();
   }
 
   async function handleLogout() {
-    await sessionGateway.logout();
-    setAuthenticated(false);
-    setUsername("");
-    setUserId(null);
-    setMustChangePassword(false);
-    setNewPassword("");
-    setConfirmPassword("");
+    dispatchIdentity(await signOut({ ports }));
     setChannels([]);
     setAgents([]);
     setTeams([]);
@@ -1581,26 +1562,25 @@ export default function App() {
   async function handlePasswordUpdate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
-    const checkedPassword = checkNewPassword({ password: newPassword, confirmation: confirmPassword });
+    const checkedPassword = checkNewPassword(identity.passwordForm);
     if (!checkedPassword.success) {
       setError(passwordProblemMessage(checkedPassword.error));
       return;
     }
-    const nextPassword = checkedPassword.data;
 
-    setAuthLoading(true);
-    const result = await sessionGateway.changePassword({
-      username: username || loginUsername.trim(),
-      newPassword: nextPassword
+    dispatchIdentity({ type: "password-change-started" });
+    const result = await changePassword({
+      ports,
+      owner: passwordOwner(identity),
+      newPassword: checkedPassword.data
     });
-    if (result.success) {
-      setNewPassword("");
-      setConfirmPassword("");
-      await loadSession();
-    } else {
-      setError(result.error.message ?? "Unable to update password");
+    if (!result.success) {
+      setError(result.error);
+      dispatchIdentity({ type: "password-change-failed" });
+      return;
     }
-    setAuthLoading(false);
+    dispatchIdentity({ type: "password-changed" });
+    await loadSession();
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -2047,7 +2027,7 @@ export default function App() {
             Username
             <input
               value={loginUsername}
-              onChange={(event) => setLoginUsername(event.target.value)}
+              onChange={(event) => dispatchIdentity({ type: "login-form-edited", changes: { username: event.target.value } })}
               autoComplete="username"
             />
           </label>
@@ -2055,12 +2035,12 @@ export default function App() {
             Password
             <input
               value={loginPassword}
-              onChange={(event) => setLoginPassword(event.target.value)}
+              onChange={(event) => dispatchIdentity({ type: "login-form-edited", changes: { password: event.target.value } })}
               type="password"
               autoComplete="current-password"
             />
           </label>
-          <button disabled={!canSubmitLogin({ username: loginUsername, password: loginPassword }) || authLoading}>
+          <button disabled={!canSubmitLogin(identity.loginForm) || authLoading}>
             {authLoading ? "Signing in..." : "Continue"}
           </button>
         </form>
@@ -2091,7 +2071,7 @@ export default function App() {
             New password
             <input
               value={newPassword}
-              onChange={(event) => setNewPassword(event.target.value)}
+              onChange={(event) => dispatchIdentity({ type: "password-form-edited", changes: { password: event.target.value } })}
               type="password"
               autoComplete="new-password"
             />
@@ -2100,14 +2080,14 @@ export default function App() {
             Confirm new password
             <input
               value={confirmPassword}
-              onChange={(event) => setConfirmPassword(event.target.value)}
+              onChange={(event) => dispatchIdentity({ type: "password-form-edited", changes: { confirmation: event.target.value } })}
               type="password"
               autoComplete="new-password"
             />
           </label>
           <button
             disabled={
-              !checkNewPassword({ password: newPassword, confirmation: confirmPassword }).success ||
+              !checkNewPassword(identity.passwordForm).success ||
               authLoading
             }
           >

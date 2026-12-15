@@ -16,7 +16,7 @@ type CreateSessionOptions = {
 
 export const DEFAULT_LOGIN_USERNAME = "admin";
 
-const ANONYMOUS_SESSION: Session = { status: "anonymous" };
+export const ANONYMOUS_SESSION: Session = { status: "anonymous" };
 
 export const createSession = ({ id, username, mustChangePassword }: CreateSessionOptions): Session => {
   if (!username) return ANONYMOUS_SESSION;
