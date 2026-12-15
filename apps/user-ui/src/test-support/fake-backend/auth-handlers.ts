@@ -36,12 +36,16 @@ export const authHandlers = (store: BackendStore) => [
   http.patch("/api/auth/profile", async ({ request }) => {
     const user = signedInUser(store.read());
     if (!user) return errorResponse(401, "Unauthorized");
-    const newPassword = stringField(await readJsonBody(request), "newPassword");
+    const body = await readJsonBody(request);
+    const nextUsername = typeof body.username === "string" ? body.username.trim() : user.username;
+    if (!nextUsername) return errorResponse(400, "username is required");
+    const newPassword = stringField(body, "newPassword");
     store.update((state) => ({
       ...state,
+      signedInUsername: nextUsername,
       users: state.users.map((candidate) =>
         candidate.id === user.id
-          ? { ...candidate, password: newPassword, mustChangePassword: false }
+          ? { ...candidate, username: nextUsername, password: newPassword, mustChangePassword: false }
           : candidate
       ),
     }));
