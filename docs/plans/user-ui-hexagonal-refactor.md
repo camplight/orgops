@@ -62,7 +62,7 @@ HTTP through `apiFetch` / `apiJson` in `src/api.ts`:
 
 | Area | Endpoints |
 |---|---|
-| Session | `GET /api/auth/me`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/profile` |
+| Session | `GET /api/auth/me`, `POST /api/auth/login`, `POST /api/auth/logout`, `PATCH /api/auth/profile` |
 | Directory | `GET /api/channels?includeArchived=1`, `GET /api/agents`, `GET /api/humans`, `GET /api/teams/me` |
 | Channels | `POST /api/channels`, `POST /api/channels/direct/human-agent`, `PATCH`/`DELETE /api/channels/:id`, `POST /api/channels/:id/{archive,unarchive}`, `/subscribe`, `/unsubscribe`, `/share`, `/unshare`, `/share-link`, `POST /api/channel-share-links/:token/claim` |
 | Events | `GET /api/events?channelId=&type=|typePrefix=&limit=&order=desc` (7 parallel queries per load), `GET /api/events?type=message.created&limit=100`, `POST /api/events`, `POST /api/events/:id/reveal-sensitive` |
@@ -140,7 +140,7 @@ The work is cut **by bounded context**. Each phase delivers one context end to e
 | Phase | Bounded context | Why this order | Status |
 |---|---|---|---|
 | 0 | Foundation (no context) | Test tooling, whole-app smoke tests and the shared kernel, so phase 1 has a safety net | **Done** (2026-12-15) |
-| 1 | `identity` | Smallest context. Proves the pattern (ports provider, composition root, architecture test) at low risk | Not started |
+| 1 | `identity` | Smallest context. Proves the pattern (ports provider, composition root, architecture test) at low risk | **Done** (2026-12-15) |
 | 2 | `directory` | Every other context needs channels, the viewer's visibility rules and the active channel | Not started |
 | 3 | `channel-admin` | Depends only on `directory`; mostly forms and dialogs | Not started |
 | 4 | `composer` | Small, self-contained: draft, attachments, send | Not started |
@@ -198,6 +198,17 @@ Line numbers are on `run-3`. Use them to find the code; the step template in 3.1
 | Also in this phase | create the architecture test (TDD: first a failing test with a deliberately bad import in a fixture folder, then the rule): `domain/` may not import React, `adapters/`, `ui/`, `api.ts`, or use `window`, `document` or `fetch`; `application/` may not import React or adapters; a context may import another context only through its `index.ts` |
 
 Watch: logout must still close the WebSocket. Today that happens because the realtime effect depends on `authenticated`; keep that dependency by passing `sessionReady`.
+
+**Status: done (2026-12-15).** Commits `ab694f0` (characterise), `c5a31fd` (domain), `ad08db2` and `5a7d224` (boundary: port and adapter, then the Zod schema for `/api/auth/me`, test first), `9b4954f` and `a407e9b` (fake-backend fix and two tests that the step 4 sensing pass asked for), `e57f482` (application), `8993d0a` (hook), `0920e6e` (UI), and the close commit (architecture test, README). User-ui tests, `lint` and `build` pass; `App.tsx` is 2,884 lines (3,070 before). Notes for later phases:
+
+- Step 1 uses the `write-characterisation-tests` skill (`.claude/skills/`). Its sensing pass found gaps again in step 4; run a short sensing pass after every step that rewrites logic, not only after step 1.
+- The profile endpoint is `PATCH /api/auth/profile`, and its body `username` renames the user (empty: 400). The fake backend now does the same.
+- `error` is still one state shared by all contexts. `useIdentity` takes a `reportError` callback instead of owning an error, because the login screen shows errors set by other contexts (for example after logout). Split it when a phase owns all of an error's writers.
+- The other contexts read `sessionReady` (and `authenticated` where they checked it alone) from `useIdentity()`. The seven `!authenticated || mustChangePassword` guards are now `!sessionReady`.
+- `app/use-workspace.ts` does not exist yet: identity had no cross-context state for it. `handleLogout` in `App.tsx` calls `identity.signOut()` and then resets the other contexts; move that reset when its state leaves `App.tsx`.
+- The architecture test is `src/app/architecture.test.ts`; its rules are in `src/test-support/architecture-rules.ts`, and its fixture with one violation per file is in `apps/user-ui/architecture-fixtures/` (outside `src`, so tsc and the build ignore it). A new context is covered as soon as its folder exists; add a fixture file only for a new kind of rule. `app/`, `shared/`, `test-support/` and `characterisation/` are not contexts, so `app/composition-root.ts` may import adapters.
+- In this worktree, `node_modules` was older than phase 0. If jest-dom, msw or jsdom are missing, run `npm ci --cache "$TMPDIR/npm-cache"` (the sandbox blocks `~/.npm`).
+- Odd behaviour found so far is in [user-ui-findings.md](user-ui-findings.md).
 
 #### Phase 2: `directory`
 
