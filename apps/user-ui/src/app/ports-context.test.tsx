@@ -3,20 +3,22 @@ import { describe, expect, it, vi } from "vitest";
 import { createPorts } from "./composition-root";
 import { PortsProvider, usePorts } from "./ports-context";
 
+const providedPorts = createPorts();
+
 const PortsProbe = () => {
   const ports = usePorts();
-  return <output>{Object.keys(ports).length} ports</output>;
+  return <output>{ports === providedPorts ? "provided ports" : "other ports"}</output>;
 };
 
 describe("ports context", () => {
   it("gives components the ports of the nearest provider", () => {
     render(
-      <PortsProvider ports={createPorts()}>
+      <PortsProvider ports={providedPorts}>
         <PortsProbe />
       </PortsProvider>
     );
 
-    expect(screen.getByRole("status")).toHaveTextContent("0 ports");
+    expect(screen.getByRole("status")).toHaveTextContent("provided ports");
   });
 
   it("refuses to give ports to a component outside a provider", () => {

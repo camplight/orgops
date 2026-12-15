@@ -8,12 +8,12 @@ import {
   useState
 } from "react";
 import { apiFetch, apiJson, getApiHeaders } from "./api";
+import { usePorts } from "./app/ports-context";
 import { wsUrl } from "./config";
 import {
   DEFAULT_LOGIN_USERNAME,
   canSubmitLogin,
   checkNewPassword,
-  createSession,
   isAuthenticated,
   loginCredentials,
   loginUsernameFor,
@@ -21,7 +21,7 @@ import {
   passwordProblemMessage,
   viewerOf
 } from "./identity";
-import type { Agent, AuthMe, Channel, ChannelParticipant, ChannelShare, EventRow, Team } from "./types";
+import type { Agent, Channel, ChannelParticipant, ChannelShare, EventRow, Team } from "./types";
 import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
 import { hasJsonRenderBlock, splitJsonRenderMarkdown } from "./jsonRenderMarkdown";
@@ -606,6 +606,7 @@ function formatAttachmentSize(size?: number) {
 }
 
 export default function App() {
+  const { session: sessionGateway } = usePorts();
   const messagesPanelRef = useRef<HTMLElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -913,27 +914,22 @@ export default function App() {
   async function loadSession() {
     setAuthLoading(true);
     setError(null);
-    try {
-      const me = await apiJson<AuthMe>("/api/auth/me");
-      const session = createSession({
-        id: me.id ?? null,
-        username: me.username ?? "",
-        mustChangePassword: Boolean(me.mustChangePassword)
-      });
+    const result = await sessionGateway.currentSession();
+    if (result.success) {
+      const session = result.data;
       const viewer = viewerOf(session);
       setUsername(viewer?.username ?? "");
       setUserId(viewer?.id ?? null);
       setLoginUsername(loginUsernameFor(session));
       setAuthenticated(isAuthenticated(session));
       setMustChangePassword(requiresPasswordChange(session));
-    } catch {
+    } else {
       setAuthenticated(false);
       setUsername("");
       setUserId(null);
       setMustChangePassword(false);
-    } finally {
-      setAuthLoading(false);
     }
+    setAuthLoading(false);
   }
 
   async function loadShell() {
@@ -1539,23 +1535,21 @@ export default function App() {
     event.preventDefault();
     setError(null);
     setAuthLoading(true);
-    try {
-      await apiFetch("/api/auth/login", {
-        method: "POST",
-        headers: getApiHeaders(),
-        body: JSON.stringify(loginCredentials({ username: loginUsername, password: loginPassword }))
-      });
-      setLoginPassword("");
-      await loadSession();
-    } catch (loginError) {
-      setError(loginError instanceof Error ? loginError.message : "Unable to sign in");
+    const result = await sessionGateway.login(
+      loginCredentials({ username: loginUsername, password: loginPassword })
+    );
+    if (!result.success) {
+      setError(result.error.message ?? "Unable to sign in");
       setAuthenticated(false);
       setAuthLoading(false);
+      return;
     }
+    setLoginPassword("");
+    await loadSession();
   }
 
   async function handleLogout() {
-    await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => undefined);
+    await sessionGateway.logout();
     setAuthenticated(false);
     setUsername("");
     setUserId(null);
@@ -1595,23 +1589,18 @@ export default function App() {
     const nextPassword = checkedPassword.data;
 
     setAuthLoading(true);
-    try {
-      await apiFetch("/api/auth/profile", {
-        method: "PATCH",
-        headers: getApiHeaders(),
-        body: JSON.stringify({
-          username: username || loginUsername.trim(),
-          newPassword: nextPassword
-        })
-      });
+    const result = await sessionGateway.changePassword({
+      username: username || loginUsername.trim(),
+      newPassword: nextPassword
+    });
+    if (result.success) {
       setNewPassword("");
       setConfirmPassword("");
       await loadSession();
-    } catch (updateError) {
-      setError(updateError instanceof Error ? updateError.message : "Unable to update password");
-    } finally {
-      setAuthLoading(false);
+    } else {
+      setError(result.error.message ?? "Unable to update password");
     }
+    setAuthLoading(false);
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {

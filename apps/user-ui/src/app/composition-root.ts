@@ -1,3 +1,10 @@
-export type Ports = Readonly<Record<string, never>>;
+import type { SessionGateway } from "../identity";
+import { createHttpSessionGateway } from "../identity/adapters/http-session-gateway";
 
-export const createPorts = (): Ports => ({});
+export type Ports = {
+  readonly session: SessionGateway;
+};
+
+export const createPorts = (): Ports => ({
+  session: createHttpSessionGateway(),
+});
