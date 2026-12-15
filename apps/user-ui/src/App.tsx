@@ -12,29 +12,16 @@ import { usePorts } from "./app/ports-context";
 import { wsUrl } from "./config";
 import { IdentityScreens, useIdentity } from "./identity";
 import {
-  type Agent,
   type Channel,
-  type ChannelGroupId,
   type ChannelParticipant,
   type ChannelShare,
-  type DirectoryViewer,
-  type Human,
-  type Team,
   canManageChannel,
   channelLabel,
-  channelVisibleToViewer,
-  filterChannelsByQuery,
-  groupChannels,
-  initialChannelId,
-  findVisibleChannel,
-  normalizedChannelQuery,
   participantAgentStatus,
   participantName,
   participantType,
-  retainedOrFirstChannelId,
   shareTypeLabel,
-  visibleAgentsOf,
-  visibleChannelsOf
+  useDirectory
 } from "./directory";
 import type { EventRow } from "./types";
 import { JsonRenderBlock } from "./JsonRenderBlock";
@@ -439,10 +426,6 @@ export default function App() {
   const lastSeenByChannelRef = useRef<Record<string, number>>({});
   const lastLoadedMessageAtByChannelRef = useRef<Record<string, number>>({});
   const lastLoadedTimelineAtByChannelRef = useRef<Record<string, number>>({});
-  const channelsRef = useRef<ReadonlyArray<Channel>>([]);
-  const usernameRef = useRef("");
-  const userIdRef = useRef<string | null>(null);
-  const viewerTeamIdsRef = useRef<Set<string>>(new Set());
   const seenWsEventIdsRef = useRef<Set<string>>(new Set());
   const wsRef = useRef<WebSocket | null>(null);
   const wsSubscribedTopicsRef = useRef<Set<string>>(new Set());
@@ -452,26 +435,14 @@ export default function App() {
   const messageFetchSeqRef = useRef(0);
   const loadingChannelIdRef = useRef<string | null>(null);
   const forceScrollToBottomOnLoadRef = useRef(false);
-  const [channels, setChannels] = useState<ReadonlyArray<Channel>>([]);
-  const [agents, setAgents] = useState<ReadonlyArray<Agent>>([]);
-  const [teams, setTeams] = useState<ReadonlyArray<Team>>([]);
-  const [humans, setHumans] = useState<ReadonlyArray<Human>>([]);
   const [events, setEvents] = useState<EventRow[]>([]);
-  const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
-  const [collapsedChannelGroups, setCollapsedChannelGroups] = useState<Record<ChannelGroupId, boolean>>({
-    channels: false,
-    direct: false,
-    shared: false
-  });
   const [hasNewMessagesBelow, setHasNewMessagesBelow] = useState(false);
-  const [channelQuery, setChannelQuery] = useState("");
   const [conversationName, setConversationName] = useState("");
   const [conversationDescription, setConversationDescription] = useState("");
   const [conversationVisibility, setConversationVisibility] = useState<"PUBLIC" | "PRIVATE">("PRIVATE");
   const [selectedConversationAgents, setSelectedConversationAgents] = useState<string[]>([]);
   const [agentSearchQuery, setAgentSearchQuery] = useState("");
-  const [showArchivedChannels, setShowArchivedChannels] = useState(false);
   const [showConversationDialog, setShowConversationDialog] = useState(false);
   const [showParticipantsDialog, setShowParticipantsDialog] = useState(false);
   const [showChannelManageDialog, setShowChannelManageDialog] = useState(false);
@@ -486,6 +457,20 @@ export default function App() {
   const { authenticated, sessionReady } = identity;
   const username = identity.viewer?.username ?? "";
   const userId = identity.viewer?.id ?? null;
+  const directory = useDirectory({ sessionReady, userId, username });
+  const {
+    channels,
+    agents,
+    humans,
+    activeChannelId,
+    activeChannel,
+    visibleChannels,
+    visibleAgents,
+    filteredChannels,
+    filteredArchivedChannels,
+    selectChannel,
+    refreshChannels
+  } = directory;
   const [participantKind, setParticipantKind] = useState<"HUMAN" | "AGENT">("AGENT");
   const [participantValue, setParticipantValue] = useState("");
   const [participantSubmitting, setParticipantSubmitting] = useState(false);
@@ -501,28 +486,10 @@ export default function App() {
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [shareLinkCopied, setShareLinkCopied] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [sensitiveRevealPasswords, setSensitiveRevealPasswords] = useState<Record<string, string>>({});
   const [revealedSensitiveByEvent, setRevealedSensitiveByEvent] = useState<Record<string, string>>({});
   const [revealingSensitiveEventId, setRevealingSensitiveEventId] = useState<string | null>(null);
   const [sensitiveRevealErrors, setSensitiveRevealErrors] = useState<Record<string, string>>({});
-
-  const activeChannel = useMemo(
-    () => channels.find((channel) => channel.id === activeChannelId) ?? null,
-    [activeChannelId, channels]
-  );
-
-  useEffect(() => {
-    channelsRef.current = channels;
-  }, [channels]);
-
-  useEffect(() => {
-    usernameRef.current = username;
-  }, [username]);
-
-  useEffect(() => {
-    userIdRef.current = userId;
-  }, [userId]);
 
   const visibleTimelineEvents = useMemo(
     () =>
@@ -589,47 +556,6 @@ export default function App() {
     return activeTurns > 0;
   }, [events]);
 
-  const viewerTeamIds = useMemo(() => new Set(teams.map((team) => team.id)), [teams]);
-  useEffect(() => {
-    viewerTeamIdsRef.current = viewerTeamIds;
-  }, [viewerTeamIds]);
-  const directoryViewer = useMemo<DirectoryViewer>(
-    () => ({ id: userId, username, teamIds: viewerTeamIds }),
-    [userId, username, viewerTeamIds]
-  );
-  const visibleChannels = useMemo(
-    () => visibleChannelsOf({ channels, viewer: directoryViewer }),
-    [channels, directoryViewer]
-  );
-  const activeChannels = useMemo(
-    () => visibleChannels.filter((channel) => !channel.archivedAt),
-    [visibleChannels]
-  );
-  const archivedChannels = useMemo(
-    () => visibleChannels.filter((channel) => Boolean(channel.archivedAt)),
-    [visibleChannels]
-  );
-  const visibleAgents = useMemo(
-    () => visibleAgentsOf({ agents, visibleChannels, viewer: directoryViewer }),
-    [agents, visibleChannels, directoryViewer]
-  );
-
-  const filteredChannels = useMemo(
-    () => filterChannelsByQuery({ channels: activeChannels, query: channelQuery, username }),
-    [activeChannels, channelQuery, username]
-  );
-
-  const filteredArchivedChannels = useMemo(
-    () => filterChannelsByQuery({ channels: archivedChannels, query: channelQuery, username }),
-    [archivedChannels, channelQuery, username]
-  );
-
-  const groupedChannels = useMemo(
-    () => groupChannels({ channels: filteredChannels, username }),
-    [filteredChannels, username]
-  );
-
-  const isSearchingChannels = Boolean(normalizedChannelQuery(channelQuery));
   const uploadingAttachmentCount = pendingAttachments.filter((item) => item.status === "uploading").length;
   const readyAttachments = pendingAttachments
     .filter((item) => item.status === "ready" && item.uploaded)
@@ -696,61 +622,16 @@ export default function App() {
     });
   }
 
-  function selectChannel(channelId: string | null, options?: { replace?: boolean }) {
-    setActiveChannelId(channelId);
-    setMobileSidebarOpen(false);
-    location.showChannel({ channelId, replace: Boolean(options?.replace) });
-  }
-
   async function loadShell() {
     if (!authenticated) return;
     setError(null);
     setLoading(true);
     try {
-      const pendingShareToken = location.pendingShareToken();
-      let claimedShareChannelId: string | null = null;
-      if (pendingShareToken) {
-        const claim = await directoryGateway.claimShareLink(pendingShareToken);
-        if (claim.success) {
-          claimedShareChannelId = claim.data.channelId;
-          location.consumeShareToken(claim.data.channelId);
-        } else {
-          location.consumeShareToken(location.linkedChannelId());
-          setError(claim.error.message ?? "Unable to claim shared channel link");
-        }
-      }
-      const loaded = await directoryGateway.loadDirectory();
-      if (!loaded.success) throw new Error(loaded.error.message ?? "Unable to load OrgOps");
-      const { channels: nextChannels, agents: nextAgents, humans: nextHumans, teams: nextTeams } = loaded.data;
-      setChannels(nextChannels);
-      setAgents(nextAgents);
-      setHumans(nextHumans);
-      setTeams(nextTeams);
-      const nextViewer: DirectoryViewer = {
-        id: userId,
-        username,
-        teamIds: new Set(nextTeams.map((team) => team.id))
-      };
-      const nextVisibleChannels = visibleChannelsOf({ channels: nextChannels, viewer: nextViewer });
-      const nextVisibleAgents = visibleAgentsOf({
-        agents: nextAgents,
-        visibleChannels: nextVisibleChannels,
-        viewer: nextViewer
-      });
+      const shell = await directory.loadShell();
+      if (shell.claimFailure) setError(shell.claimFailure);
       setSelectedConversationAgents((current) =>
-        current.filter((agentName) => nextVisibleAgents.some((agent) => agent.name === agentName))
+        current.filter((agentName) => shell.visibleAgents.some((agent) => agent.name === agentName))
       );
-      const linkedChannel = findVisibleChannel({
-        visibleChannels: nextVisibleChannels,
-        channelId: claimedShareChannelId ?? location.linkedChannelId()
-      });
-      const nextActiveChannelId = initialChannelId({
-        visibleChannels: nextVisibleChannels,
-        currentChannelId: activeChannelId,
-        linkedChannel
-      });
-      if (linkedChannel?.archivedAt) setShowArchivedChannels(true);
-      selectChannel(nextActiveChannelId, { replace: true });
       await loadMessageNotifications({ initialize: true });
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "Unable to load OrgOps");
@@ -1066,14 +947,8 @@ export default function App() {
     if (isHiddenUiActionMessage(event)) return;
     if (eventChannelId === currentActiveId) return;
 
-    const channel = channelsRef.current.find((candidate) => candidate.id === eventChannelId);
+    const channel = directory.visibleChannelNow(eventChannelId);
     if (!channel || channel.archivedAt) return;
-    const viewer: DirectoryViewer = {
-      id: userIdRef.current,
-      username: usernameRef.current,
-      teamIds: viewerTeamIdsRef.current
-    };
-    if (!channelVisibleToViewer({ channel, viewer })) return;
     const eventCreatedAt = event.createdAt ?? 0;
     if (eventCreatedAt <= (lastSeenByChannelRef.current[eventChannelId] ?? 0)) return;
 
@@ -1260,31 +1135,15 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleShortcut);
   }, [sessionReady]);
 
-  useEffect(() => {
-    if (!sessionReady) return;
-    function handlePopState() {
-      const linkedChannel = findVisibleChannel({ visibleChannels, channelId: location.linkedChannelId() });
-      if (linkedChannel?.archivedAt) setShowArchivedChannels(true);
-      setActiveChannelId(linkedChannel?.id ?? null);
-    }
-    return location.onNavigation(handlePopState);
-  }, [visibleChannels, sessionReady]);
-
   async function handleLogout() {
     await identity.signOut();
-    setChannels([]);
-    setAgents([]);
-    setTeams([]);
+    directory.resetForSignOut();
     setEvents([]);
-    setActiveChannelId(null);
-    location.showChannel({ channelId: null, replace: true });
-    setChannelQuery("");
     setConversationName("");
     setConversationDescription("");
     setConversationVisibility("PRIVATE");
     setSelectedConversationAgents([]);
     setAgentSearchQuery("");
-    setShowArchivedChannels(false);
     setShowConversationDialog(false);
     setUnreadCounts({});
     setHasNewMessagesBelow(false);
@@ -1350,22 +1209,6 @@ export default function App() {
     setSelectedConversationAgents((current) => current.filter((name) => name !== agentName));
   }
 
-  async function refreshChannels(nextActiveChannelId?: string | null) {
-    const loadedChannels = await directoryGateway.loadChannels();
-    if (!loadedChannels.success) throw new Error(loadedChannels.error.message ?? "Unable to load channels");
-    const nextChannels = loadedChannels.data;
-    setChannels(nextChannels);
-    const nextSelectedChannelId =
-      nextActiveChannelId !== undefined
-        ? nextActiveChannelId
-        : retainedOrFirstChannelId({
-            visibleChannels: visibleChannelsOf({ channels: nextChannels, viewer: directoryViewer }),
-            currentChannelId: activeChannelId
-          });
-    selectChannel(nextSelectedChannelId, { replace: true });
-    return nextChannels;
-  }
-
   async function handleStartConversation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = conversationName.trim();
@@ -1386,7 +1229,7 @@ export default function App() {
           headers: getApiHeaders(),
           body: JSON.stringify({ agentName: selectedAgents[0] })
         });
-        setCollapsedChannelGroups((current) => ({ ...current, direct: false }));
+        directory.expandGroup("direct");
         await refreshChannels(direct.id);
       } else {
         const created = await apiJson<{ id: string }>("/api/channels", {
@@ -1414,7 +1257,7 @@ export default function App() {
             })
           )
         ]);
-        setCollapsedChannelGroups((current) => ({ ...current, channels: false }));
+        directory.expandGroup("channels");
         await refreshChannels(created.id);
       }
       setConversationName("");
@@ -1422,7 +1265,7 @@ export default function App() {
       setSelectedConversationAgents([]);
       setConversationVisibility("PRIVATE");
       setAgentSearchQuery("");
-      setChannelQuery("");
+      directory.changeQuery("");
       setShowConversationDialog(false);
     } catch (conversationError) {
       setError(
@@ -1468,7 +1311,7 @@ export default function App() {
           `/api/channels/${encodeURIComponent(activeChannel.id)}/${archiveDraft ? "archive" : "unarchive"}`,
           { method: "POST" }
         );
-        if (archiveDraft) setShowArchivedChannels(true);
+        if (archiveDraft) directory.revealArchived();
       }
       await refreshChannels(activeChannel.id);
       setShowChannelManageDialog(false);
@@ -1719,11 +1562,11 @@ export default function App() {
 
   return (
     <main className="app-shell">
-      <aside className={`sidebar ${mobileSidebarOpen ? "sidebar-mobile-open" : ""}`}>
+      <aside className={`sidebar ${directory.mobileSidebarOpen ? "sidebar-mobile-open" : ""}`}>
         <button
           type="button"
           className="sidebar-mobile-close"
-          onClick={() => setMobileSidebarOpen(false)}
+          onClick={directory.closeMobileSidebar}
         >
           Close
         </button>
@@ -1739,26 +1582,21 @@ export default function App() {
           <label className="channel-search">
             <span>Search channels</span>
             <input
-              value={channelQuery}
-              onChange={(event) => setChannelQuery(event.target.value)}
+              value={directory.query}
+              onChange={(event) => directory.changeQuery(event.target.value)}
               placeholder="Search channels..."
             />
           </label>
           <div className="channel-list">
-            {groupedChannels.map((group) => {
-              const isCollapsed = !isSearchingChannels && collapsedChannelGroups[group.id];
+            {directory.groupedChannels.map((group) => {
+              const isCollapsed = !directory.isSearching && directory.collapsedGroups[group.id];
               return (
                 <section className="channel-group" key={group.id}>
                   <button
                     type="button"
                     className="channel-group-toggle"
                     aria-expanded={!isCollapsed}
-                    onClick={() =>
-                      setCollapsedChannelGroups((current) => ({
-                        ...current,
-                        [group.id]: !current[group.id]
-                      }))
-                    }
+                    onClick={() => directory.toggleGroup(group.id)}
                   >
                     <span>{group.label}</span>
                     <em>{group.channels.length}</em>
@@ -1787,15 +1625,15 @@ export default function App() {
                 <button
                   type="button"
                   className="channel-group-toggle"
-                  aria-expanded={isSearchingChannels || showArchivedChannels}
-                  onClick={() => setShowArchivedChannels((current) => !current)}
+                  aria-expanded={directory.isSearching || directory.showArchived}
+                  onClick={directory.toggleArchived}
                 >
                   <span>Archived</span>
                   <em>{filteredArchivedChannels.length}</em>
-                  <strong>{isSearchingChannels || showArchivedChannels ? "-" : "+"}</strong>
+                  <strong>{directory.isSearching || directory.showArchived ? "-" : "+"}</strong>
                 </button>
 
-                {isSearchingChannels || showArchivedChannels ? (
+                {directory.isSearching || directory.showArchived ? (
                   <div className="channel-group-items archived-channel-items">
                     {filteredArchivedChannels.map((channel) => (
                       <button
@@ -1811,10 +1649,10 @@ export default function App() {
               </section>
             ) : null}
             {!loading &&
-            channelQuery.trim() &&
+            directory.query.trim() &&
             filteredChannels.length === 0 &&
             filteredArchivedChannels.length === 0 ? (
-              <p className="channel-empty">No channels match "{channelQuery.trim()}".</p>
+              <p className="channel-empty">No channels match "{directory.query.trim()}".</p>
             ) : null}
           </div>
         </section>
@@ -1832,12 +1670,12 @@ export default function App() {
           </button>
         </section>
       </aside>
-      {mobileSidebarOpen ? (
+      {directory.mobileSidebarOpen ? (
         <button
           type="button"
           aria-label="Close navigation"
           className="sidebar-mobile-backdrop"
-          onClick={() => setMobileSidebarOpen(false)}
+          onClick={directory.closeMobileSidebar}
         />
       ) : null}
 
@@ -1846,7 +1684,7 @@ export default function App() {
           <button
             type="button"
             className="sidebar-mobile-toggle"
-            onClick={() => setMobileSidebarOpen(true)}
+            onClick={directory.openMobileSidebar}
           >
             Menu
           </button>

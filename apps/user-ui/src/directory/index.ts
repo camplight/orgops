@@ -27,3 +27,5 @@ export {
 } from "./domain/visibility";
 export type { ClaimedShareLink, Directory, DirectoryGateway } from "./ports/directory-gateway";
 export type { LocationPort } from "./ports/location-port";
+export { useDirectory } from "./ui/use-directory";
+export type { DirectoryView, ShellLoaded } from "./ui/use-directory";
