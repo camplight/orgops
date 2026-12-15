@@ -4,28 +4,12 @@ import {
   type ClipboardEvent,
   useEffect,
   useMemo,
-  useReducer,
   useRef,
   useState
 } from "react";
 import { apiFetch, apiJson, getApiHeaders } from "./api";
-import { usePorts } from "./app/ports-context";
 import { wsUrl } from "./config";
-import {
-  INITIAL_IDENTITY_STATE,
-  canSubmitLogin,
-  changePassword,
-  checkNewPassword,
-  checkSession,
-  identityReducer,
-  isAuthenticated,
-  passwordOwner,
-  passwordProblemMessage,
-  requiresPasswordChange,
-  signIn,
-  signOut,
-  viewerOf
-} from "./identity";
+import { canSubmitLogin, checkNewPassword, useIdentity } from "./identity";
 import type { Agent, Channel, ChannelParticipant, ChannelShare, EventRow, Team } from "./types";
 import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
@@ -611,7 +595,6 @@ function formatAttachmentSize(size?: number) {
 }
 
 export default function App() {
-  const ports = usePorts();
   const messagesPanelRef = useRef<HTMLElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -656,21 +639,17 @@ export default function App() {
   const [showParticipantsDialog, setShowParticipantsDialog] = useState(false);
   const [showChannelManageDialog, setShowChannelManageDialog] = useState(false);
   const [draft, setDraft] = useState("");
-  const [identity, dispatchIdentity] = useReducer(identityReducer, INITIAL_IDENTITY_STATE);
-  const viewer = viewerOf(identity.session);
-  const username = viewer?.username ?? "";
-  const userId = viewer?.id ?? null;
-  const authenticated = isAuthenticated(identity.session);
-  const mustChangePassword = requiresPasswordChange(identity.session);
-  const authLoading = identity.busy;
-  const { username: loginUsername, password: loginPassword } = identity.loginForm;
-  const { password: newPassword, confirmation: confirmPassword } = identity.passwordForm;
   const [loading, setLoading] = useState(true);
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const identity = useIdentity({ reportError: setError });
+  const { authenticated, mustChangePassword, sessionReady } = identity;
+  const username = identity.viewer?.username ?? "";
+  const userId = identity.viewer?.id ?? null;
+  const authLoading = identity.busy;
   const [participantKind, setParticipantKind] = useState<"HUMAN" | "AGENT">("AGENT");
   const [participantValue, setParticipantValue] = useState("");
   const [participantSubmitting, setParticipantSubmitting] = useState(false);
@@ -914,12 +893,6 @@ export default function App() {
     setActiveChannelId(channelId);
     setMobileSidebarOpen(false);
     updateChannelDeepLink(channelId, options?.replace);
-  }
-
-  async function loadSession() {
-    dispatchIdentity({ type: "session-check-started" });
-    setError(null);
-    dispatchIdentity(await checkSession({ ports }));
   }
 
   async function loadShell() {
@@ -1324,14 +1297,9 @@ export default function App() {
   }
 
   useEffect(() => {
-    document.title = "OrgOps User UI";
-    void loadSession();
-  }, []);
-
-  useEffect(() => {
-    if (!authenticated || mustChangePassword) return;
+    if (!sessionReady) return;
     void loadShell();
-  }, [authenticated, mustChangePassword]);
+  }, [sessionReady]);
 
   useEffect(() => {
     messageFetchSeqRef.current += 1;
@@ -1354,7 +1322,7 @@ export default function App() {
   }, [activeChannelId]);
 
   useEffect(() => {
-    if (!authenticated || mustChangePassword) return;
+    if (!sessionReady) return;
     if (!activeChannelId) {
       setEvents([]);
       return;
@@ -1364,7 +1332,7 @@ export default function App() {
       scrollToBottom: true,
       showLoading: true
     });
-  }, [activeChannelId, authenticated, mustChangePassword]);
+  }, [activeChannelId, sessionReady]);
 
   useEffect(() => {
     if (!activeChannelId || messagesLoading) return;
@@ -1380,12 +1348,12 @@ export default function App() {
   }, [activeChannelId, messagesLoading, timelineItems.length]);
 
   useEffect(() => {
-    if (!authenticated || mustChangePassword) return;
+    if (!sessionReady) return;
     void loadMessageNotifications();
-  }, [authenticated, mustChangePassword, channels]);
+  }, [sessionReady, channels]);
 
   useEffect(() => {
-    if (!authenticated || mustChangePassword) return;
+    if (!sessionReady) return;
     wsShouldReconnectRef.current = true;
     const url = wsUrl();
 
@@ -1453,10 +1421,10 @@ export default function App() {
       wsSubscribedTopicsRef.current.clear();
       setWsConnected(false);
     };
-  }, [authenticated, mustChangePassword]);
+  }, [sessionReady]);
 
   useEffect(() => {
-    if (!authenticated || mustChangePassword) return;
+    if (!sessionReady) return;
     const desiredTopics = new Set<string>();
     for (const channel of visibleChannels) {
       desiredTopics.add(`channel:${channel.id}`);
@@ -1478,20 +1446,20 @@ export default function App() {
         }
       }
     }
-  }, [authenticated, mustChangePassword, visibleChannels]);
+  }, [sessionReady, visibleChannels]);
 
   useEffect(() => {
-    if (!authenticated || mustChangePassword || wsConnected) return;
+    if (!sessionReady || wsConnected) return;
     const interval = window.setInterval(() => {
       const liveChannelId = activeChannelIdRef.current;
       if (liveChannelId) void loadMessages(liveChannelId);
       void loadMessageNotifications();
     }, 10000);
     return () => window.clearInterval(interval);
-  }, [authenticated, mustChangePassword, wsConnected]);
+  }, [sessionReady, wsConnected]);
 
   useEffect(() => {
-    if (!authenticated || mustChangePassword) return;
+    if (!sessionReady) return;
     function handleShortcut(event: KeyboardEvent) {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -1503,10 +1471,10 @@ export default function App() {
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [authenticated, mustChangePassword]);
+  }, [sessionReady]);
 
   useEffect(() => {
-    if (!authenticated || mustChangePassword) return;
+    if (!sessionReady) return;
     function handlePopState() {
       const linkedChannelId = readLinkedChannelId();
       const linkedChannel = channels.find(
@@ -1519,24 +1487,10 @@ export default function App() {
     }
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
-  }, [authenticated, channels, mustChangePassword, userId, username, viewerTeamIds]);
-
-  async function handleLogin(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError(null);
-    dispatchIdentity({ type: "login-started" });
-    const result = await signIn({ ports, form: identity.loginForm });
-    if (!result.success) {
-      setError(result.error);
-      dispatchIdentity({ type: "login-failed" });
-      return;
-    }
-    dispatchIdentity({ type: "login-succeeded" });
-    await loadSession();
-  }
+  }, [channels, sessionReady, userId, username, viewerTeamIds]);
 
   async function handleLogout() {
-    dispatchIdentity(await signOut({ ports }));
+    await identity.signOut();
     setChannels([]);
     setAgents([]);
     setTeams([]);
@@ -1557,30 +1511,6 @@ export default function App() {
     lastSeenByChannelRef.current = {};
     lastLoadedMessageAtByChannelRef.current = {};
     lastLoadedTimelineAtByChannelRef.current = {};
-  }
-
-  async function handlePasswordUpdate(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError(null);
-    const checkedPassword = checkNewPassword(identity.passwordForm);
-    if (!checkedPassword.success) {
-      setError(passwordProblemMessage(checkedPassword.error));
-      return;
-    }
-
-    dispatchIdentity({ type: "password-change-started" });
-    const result = await changePassword({
-      ports,
-      owner: passwordOwner(identity),
-      newPassword: checkedPassword.data
-    });
-    if (!result.success) {
-      setError(result.error);
-      dispatchIdentity({ type: "password-change-failed" });
-      return;
-    }
-    dispatchIdentity({ type: "password-changed" });
-    await loadSession();
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -2017,7 +1947,7 @@ export default function App() {
           <span>Sign in to talk to your team and agents.</span>
         </section>
 
-        <form className="login-card" onSubmit={handleLogin}>
+        <form className="login-card" onSubmit={(event) => void identity.submitLogin(event)}>
           <div>
             <span>Sign in</span>
             <strong>OrgOps</strong>
@@ -2026,16 +1956,16 @@ export default function App() {
           <label>
             Username
             <input
-              value={loginUsername}
-              onChange={(event) => dispatchIdentity({ type: "login-form-edited", changes: { username: event.target.value } })}
+              value={identity.loginForm.username}
+              onChange={(event) => identity.editLoginForm({ username: event.target.value })}
               autoComplete="username"
             />
           </label>
           <label>
             Password
             <input
-              value={loginPassword}
-              onChange={(event) => dispatchIdentity({ type: "login-form-edited", changes: { password: event.target.value } })}
+              value={identity.loginForm.password}
+              onChange={(event) => identity.editLoginForm({ password: event.target.value })}
               type="password"
               autoComplete="current-password"
             />
@@ -2058,7 +1988,7 @@ export default function App() {
           <span>Finish first-time setup before opening your workspace.</span>
         </section>
 
-        <form className="login-card" onSubmit={handlePasswordUpdate}>
+        <form className="login-card" onSubmit={(event) => void identity.submitPasswordChange(event)}>
           <div>
             <span>First login</span>
             <strong>{username || "OrgOps"}</strong>
@@ -2070,8 +2000,8 @@ export default function App() {
           <label>
             New password
             <input
-              value={newPassword}
-              onChange={(event) => dispatchIdentity({ type: "password-form-edited", changes: { password: event.target.value } })}
+              value={identity.passwordForm.password}
+              onChange={(event) => identity.editPasswordForm({ password: event.target.value })}
               type="password"
               autoComplete="new-password"
             />
@@ -2079,8 +2009,8 @@ export default function App() {
           <label>
             Confirm new password
             <input
-              value={confirmPassword}
-              onChange={(event) => dispatchIdentity({ type: "password-form-edited", changes: { confirmation: event.target.value } })}
+              value={identity.passwordForm.confirmation}
+              onChange={(event) => identity.editPasswordForm({ confirmation: event.target.value })}
               type="password"
               autoComplete="new-password"
             />

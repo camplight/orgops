@@ -31,5 +31,7 @@ export const isAuthenticated = (session: Session): boolean => session.status !==
 
 export const requiresPasswordChange = (session: Session): boolean => session.status === "must-change-password";
 
+export const isSessionReady = (session: Session): boolean => session.status === "ready";
+
 export const loginUsernameFor = (session: Session): string =>
   viewerOf(session)?.username ?? DEFAULT_LOGIN_USERNAME;
