@@ -1,19 +1,8 @@
 import { z } from "zod";
 import { apiFetch, apiJson, getApiHeaders } from "../../api";
+import { attempt } from "../../shared/adapters/attempt";
 import { createSession, type Session } from "../domain/session";
-import type { GatewayFailure, GatewayResult, SessionGateway } from "../ports/session-gateway";
-
-const failureFrom = (error: unknown): GatewayFailure => ({
-  message: error instanceof Error ? error.message : null,
-});
-
-const attempt = async <T>(operation: () => Promise<T>): Promise<GatewayResult<T>> => {
-  try {
-    return { success: true, data: await operation() };
-  } catch (error) {
-    return { success: false, error: failureFrom(error) };
-  }
-};
+import type { SessionGateway } from "../ports/session-gateway";
 
 const AuthMeSchema = z.object({
   id: z.string().nullish(),
