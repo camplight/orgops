@@ -10,7 +10,32 @@ import {
 import { apiFetch, apiJson, getApiHeaders } from "./api";
 import { wsUrl } from "./config";
 import { IdentityScreens, useIdentity } from "./identity";
-import type { Agent, Channel, ChannelParticipant, ChannelShare, EventRow, Team } from "./types";
+import {
+  type Agent,
+  type Channel,
+  type ChannelGroupId,
+  type ChannelParticipant,
+  type ChannelShare,
+  type DirectoryViewer,
+  type Human,
+  type Team,
+  canManageChannel,
+  channelLabel,
+  channelVisibleToViewer,
+  filterChannelsByQuery,
+  groupChannels,
+  initialChannelId,
+  findVisibleChannel,
+  normalizedChannelQuery,
+  participantAgentStatus,
+  participantName,
+  participantType,
+  retainedOrFirstChannelId,
+  shareTypeLabel,
+  visibleAgentsOf,
+  visibleChannelsOf
+} from "./directory";
+import type { EventRow } from "./types";
 import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
 import { hasJsonRenderBlock, splitJsonRenderMarkdown } from "./jsonRenderMarkdown";
@@ -110,15 +135,6 @@ function messageDisplayTime(event: EventRow) {
   return event.deliverAt ?? event.createdAt;
 }
 
-const DIRECT_CHANNEL_KINDS = new Set(["HUMAN_AGENT_DM", "AGENT_AGENT_DM", "DIRECT_GROUP"]);
-const CHANNEL_GROUPS = [
-  { id: "direct", label: "Direct messages" },
-  { id: "channels", label: "Channels" },
-  { id: "shared", label: "Shared channels" }
-] as const;
-
-type ChannelGroupId = (typeof CHANNEL_GROUPS)[number]["id"];
-
 type UploadedAttachment = {
   localId: string;
   fileId: string;
@@ -150,38 +166,6 @@ type WsServerEventMessage = {
   topic: string;
   data: EventRow;
 };
-
-function normalizedSubscriberType(participant: ChannelParticipant) {
-  return participant.subscriberType.trim().toUpperCase();
-}
-
-function isDirectChannel(channel?: Channel | null) {
-  return Boolean(channel?.kind && DIRECT_CHANNEL_KINDS.has(channel.kind.toUpperCase()));
-}
-
-function isHumanAgentDirectChannel(channel?: Channel | null) {
-  return channel?.kind?.toUpperCase() === "HUMAN_AGENT_DM";
-}
-
-function channelHasHumanParticipant(channel: Channel, humanId: string) {
-  return (channel.participants ?? []).some(
-    (participant) =>
-      normalizedSubscriberType(participant) === "HUMAN" && participant.subscriberId === humanId
-  );
-}
-
-function isLifecycleChannel(channel: Channel) {
-  return channel.name.toLowerCase().startsWith("agent.lifecycle.");
-}
-
-function lifecycleAgentName(channel: Channel) {
-  return channel.name.slice("agent.lifecycle.".length) || channel.name;
-}
-
-function channelGroupId(channel: Channel): ChannelGroupId {
-  if (isDirectChannel(channel)) return "direct";
-  return "channels";
-}
 
 function isTraceEvent(event: EventRow) {
   return (
@@ -379,126 +363,6 @@ function traceChipTone(event: EventRow) {
   return "neutral";
 }
 
-function participantDisplayName(participant: ChannelParticipant, currentUsername?: string) {
-  if (
-    normalizedSubscriberType(participant) === "HUMAN" &&
-    currentUsername &&
-    participant.subscriberId === currentUsername
-  ) {
-    return "you";
-  }
-  return participant.subscriberId || participant.subscriberType || "participant";
-}
-
-function channelDisplayName(channel?: Channel | null, currentUsername?: string) {
-  if (!channel) return "Select a channel";
-  if (isLifecycleChannel(channel)) return lifecycleAgentName(channel);
-  if (!isDirectChannel(channel)) return channel.name;
-
-  const participants = channel.participants ?? [];
-  const visibleParticipants = participants.filter(
-    (participant) =>
-      normalizedSubscriberType(participant) !== "HUMAN" || participant.subscriberId !== currentUsername
-  );
-  const names = (visibleParticipants.length > 0 ? visibleParticipants : participants).map((participant) =>
-    participantDisplayName(participant, currentUsername)
-  );
-
-  if (channel.kind?.toUpperCase() === "HUMAN_AGENT_DM" && names[0]) return names[0];
-  if (names.length > 0) return `Direct: ${names.join(", ")}`;
-  return channel.name;
-}
-
-function channelLabel(channel?: Channel | null, currentUsername?: string) {
-  if (!channel) return "Select a channel";
-  return isDirectChannel(channel) || isLifecycleChannel(channel)
-    ? channelDisplayName(channel, currentUsername)
-    : `# ${channel.name}`;
-}
-
-function participantName(participant: ChannelParticipant) {
-  return participant.subscriberId || participant.subscriberType || "Participant";
-}
-
-function participantType(participant: ChannelParticipant) {
-  const type = normalizedSubscriberType(participant);
-  if (type === "HUMAN") return "Human";
-  if (type === "AGENT") return "Agent";
-  return participant.subscriberType || "Participant";
-}
-
-function shareTypeLabel(share: ChannelShare) {
-  const type = share.viewerType.trim().toUpperCase();
-  if (type === "HUMAN") return "Shared human viewer";
-  if (type === "AGENT") return "Shared agent viewer";
-  return "Shared viewer";
-}
-
-function channelHasHumanShare(channel: Channel, humanId: string) {
-  return (channel.shares ?? []).some(
-    (share) => share.viewerType.trim().toUpperCase() === "HUMAN" && share.viewerId === humanId
-  );
-}
-
-function isSharedChannelForUser(channel: Channel, currentUsername: string) {
-  return Boolean(currentUsername && channelHasHumanShare(channel, currentUsername));
-}
-
-function participantAgentStatus(participant: ChannelParticipant, agents: Agent[]) {
-  if (normalizedSubscriberType(participant) !== "AGENT") return null;
-  const agent = agents.find((candidate) => candidate.name === participant.subscriberId);
-  return agent?.runtimeState === "RUNNING" ? "running" : "off";
-}
-
-function channelMatchesQuery(channel: Channel, query: string, currentUsername: string) {
-  const displayName = channelDisplayName(channel, currentUsername).toLowerCase();
-  return channel.name.toLowerCase().includes(query) || displayName.includes(query);
-}
-
-function canManageUserChannel(channel: Channel | null, userId: string | null) {
-  if (!channel || isLifecycleChannel(channel)) return false;
-  if (typeof channel.canManage === "boolean") return channel.canManage;
-  if (channel.visibility === "PRIVATE") return Boolean(userId && channel.ownerHumanId === userId);
-  return true;
-}
-
-function channelHasTeamParticipant(channel: Channel, teamIds: Set<string>) {
-  return (channel.participants ?? []).some(
-    (participant) =>
-      normalizedSubscriberType(participant) === "TEAM" && teamIds.has(participant.subscriberId)
-  );
-}
-
-function channelVisibleToUserUi(
-  channel: Channel,
-  userId: string | null,
-  username: string,
-  viewerTeamIds: Set<string>
-) {
-  const isSharedToHuman = channelHasHumanShare(channel, username);
-  if (isLifecycleChannel(channel)) return false;
-  if (isHumanAgentDirectChannel(channel)) {
-    return channelHasHumanParticipant(channel, username) || isSharedToHuman;
-  }
-  if (isDirectChannel(channel)) {
-    return channelHasHumanParticipant(channel, username) || isSharedToHuman;
-  }
-  if (channel.visibility !== "PRIVATE") return true;
-  if (Boolean(userId && channel.ownerHumanId === userId)) return true;
-  if (channelHasTeamParticipant(channel, viewerTeamIds)) return true;
-  return isSharedToHuman;
-}
-
-function agentVisibleToUserUi(
-  agent: Agent,
-  visibleChannelAgentNames: Set<string>,
-  userId: string | null
-) {
-  if (agent.visibility !== "PRIVATE") return true;
-  if (Boolean(userId && agent.ownerHumanId === userId)) return true;
-  return visibleChannelAgentNames.has(agent.name);
-}
-
 function readLinkedChannelId() {
   return new URL(window.location.href).searchParams.get("channel");
 }
@@ -618,7 +482,7 @@ export default function App() {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
-  const [humans, setHumans] = useState<Array<{ username: string }>>([]);
+  const [humans, setHumans] = useState<Human[]>([]);
   const [events, setEvents] = useState<EventRow[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
@@ -736,7 +600,7 @@ export default function App() {
   const offlineAgentNames = useMemo(
     () =>
       (activeChannel?.participants ?? [])
-        .filter((participant) => participantAgentStatus(participant, agents) === "off")
+        .filter((participant) => participantAgentStatus({ participant, agents }) === "off")
         .map((participant) => participant.subscriberId),
     [activeChannel, agents]
   );
@@ -756,12 +620,13 @@ export default function App() {
   useEffect(() => {
     viewerTeamIdsRef.current = viewerTeamIds;
   }, [viewerTeamIds]);
+  const directoryViewer = useMemo<DirectoryViewer>(
+    () => ({ id: userId, username, teamIds: viewerTeamIds }),
+    [userId, username, viewerTeamIds]
+  );
   const visibleChannels = useMemo(
-    () =>
-      channels.filter((channel) =>
-        channelVisibleToUserUi(channel, userId, username, viewerTeamIds)
-      ),
-    [channels, userId, username, viewerTeamIds]
+    () => visibleChannelsOf({ channels, viewer: directoryViewer }),
+    [channels, directoryViewer]
   );
   const activeChannels = useMemo(
     () => visibleChannels.filter((channel) => !channel.archivedAt),
@@ -771,63 +636,33 @@ export default function App() {
     () => visibleChannels.filter((channel) => Boolean(channel.archivedAt)),
     [visibleChannels]
   );
-  const visibleChannelAgentNames = useMemo(() => {
-    const names = new Set<string>();
-    for (const channel of visibleChannels) {
-      for (const participant of channel.participants ?? []) {
-        if (normalizedSubscriberType(participant) === "AGENT" && participant.subscriberId) {
-          names.add(participant.subscriberId);
-        }
-      }
-    }
-    return names;
-  }, [visibleChannels]);
   const visibleAgents = useMemo(
-    () => agents.filter((agent) => agentVisibleToUserUi(agent, visibleChannelAgentNames, userId)),
-    [agents, visibleChannelAgentNames, userId]
+    () => visibleAgentsOf({ agents, visibleChannels, viewer: directoryViewer }),
+    [agents, visibleChannels, directoryViewer]
   );
 
-  const filteredChannels = useMemo(() => {
-    const query = channelQuery.trim().toLowerCase();
-    if (!query) return activeChannels;
-    return activeChannels.filter((channel) => channelMatchesQuery(channel, query, username));
-  }, [activeChannels, channelQuery, username]);
+  const filteredChannels = useMemo(
+    () => filterChannelsByQuery({ channels: activeChannels, query: channelQuery, username }),
+    [activeChannels, channelQuery, username]
+  );
 
-  const filteredArchivedChannels = useMemo(() => {
-    const query = channelQuery.trim().toLowerCase();
-    if (!query) return archivedChannels;
-    return archivedChannels.filter((channel) => channelMatchesQuery(channel, query, username));
-  }, [archivedChannels, channelQuery, username]);
+  const filteredArchivedChannels = useMemo(
+    () => filterChannelsByQuery({ channels: archivedChannels, query: channelQuery, username }),
+    [archivedChannels, channelQuery, username]
+  );
 
   const groupedChannels = useMemo(
-    () =>
-      CHANNEL_GROUPS.map((group) => ({
-        ...group,
-        channels: filteredChannels.filter((channel) => {
-          const shared = isSharedChannelForUser(channel, username);
-          if (group.id === "shared") return shared;
-          if (group.id === "direct") {
-            if (shared || !username) return false;
-            return (
-              channelGroupId(channel) === "direct" &&
-              isHumanAgentDirectChannel(channel) &&
-              channelHasHumanParticipant(channel, username)
-            );
-          }
-          if (shared) return false;
-          return channelGroupId(channel) === "channels";
-        })
-      })).filter((group) => group.channels.length > 0),
+    () => groupChannels({ channels: filteredChannels, username }),
     [filteredChannels, username]
   );
 
-  const isSearchingChannels = Boolean(channelQuery.trim());
+  const isSearchingChannels = Boolean(normalizedChannelQuery(channelQuery));
   const uploadingAttachmentCount = pendingAttachments.filter((item) => item.status === "uploading").length;
   const readyAttachments = pendingAttachments
     .filter((item) => item.status === "ready" && item.uploaded)
     .map((item) => item.uploaded as UploadedAttachment);
   const hasAttachmentErrors = pendingAttachments.some((item) => item.status === "error");
-  const activeChannelManageable = canManageUserChannel(activeChannel, userId);
+  const activeChannelManageable = canManageChannel({ channel: activeChannel, userId });
   const activeChannelCanPost = activeChannel ? activeChannel.canPost !== false : false;
   const canStartConversation =
     Boolean(conversationName.trim()) || selectedConversationAgents.length === 1;
@@ -924,39 +759,36 @@ export default function App() {
       const [nextChannels, nextAgents, nextHumans, nextTeams] = await Promise.all([
         apiJson<Channel[]>("/api/channels?includeArchived=1"),
         apiJson<Agent[]>("/api/agents"),
-        apiJson<Array<{ username: string }>>("/api/humans").catch(() => []),
+        apiJson<Human[]>("/api/humans").catch(() => []),
         apiJson<Team[]>("/api/teams/me").catch(() => [])
       ]);
       setChannels(nextChannels);
       setAgents(nextAgents);
       setHumans(nextHumans);
       setTeams(nextTeams);
-      const nextViewerTeamIds = new Set(nextTeams.map((team) => team.id));
-      const visibleChannels = nextChannels.filter((channel) =>
-        channelVisibleToUserUi(channel, userId, username, nextViewerTeamIds)
-      );
-      const nextVisibleChannelAgentNames = new Set<string>();
-      for (const channel of visibleChannels) {
-        for (const participant of channel.participants ?? []) {
-          if (normalizedSubscriberType(participant) === "AGENT" && participant.subscriberId) {
-            nextVisibleChannelAgentNames.add(participant.subscriberId);
-          }
-        }
-      }
-      const nextVisibleAgents = nextAgents.filter((agent) =>
-        agentVisibleToUserUi(agent, nextVisibleChannelAgentNames, userId)
-      );
+      const nextViewer: DirectoryViewer = {
+        id: userId,
+        username,
+        teamIds: new Set(nextTeams.map((team) => team.id))
+      };
+      const nextVisibleChannels = visibleChannelsOf({ channels: nextChannels, viewer: nextViewer });
+      const nextVisibleAgents = visibleAgentsOf({
+        agents: nextAgents,
+        visibleChannels: nextVisibleChannels,
+        viewer: nextViewer
+      });
       setSelectedConversationAgents((current) =>
         current.filter((agentName) => nextVisibleAgents.some((agent) => agent.name === agentName))
       );
-      const linkedChannelId = readLinkedChannelId();
-      const preferredLinkedId = claimedShareChannelId ?? linkedChannelId;
-      const linkedChannel = visibleChannels.find((channel) => channel.id === preferredLinkedId);
-      const nextActiveChannelId =
-        linkedChannel?.id ??
-        (activeChannelId && visibleChannels.some((channel) => channel.id === activeChannelId && !channel.archivedAt)
-          ? activeChannelId
-          : visibleChannels.find((channel) => !channel.archivedAt)?.id ?? null);
+      const linkedChannel = findVisibleChannel({
+        visibleChannels: nextVisibleChannels,
+        channelId: claimedShareChannelId ?? readLinkedChannelId()
+      });
+      const nextActiveChannelId = initialChannelId({
+        visibleChannels: nextVisibleChannels,
+        currentChannelId: activeChannelId,
+        linkedChannel
+      });
       if (linkedChannel?.archivedAt) setShowArchivedChannels(true);
       selectChannel(nextActiveChannelId, { replace: true });
       await loadMessageNotifications({ initialize: true });
@@ -1276,16 +1108,12 @@ export default function App() {
 
     const channel = channelsRef.current.find((candidate) => candidate.id === eventChannelId);
     if (!channel || channel.archivedAt) return;
-    if (
-      !channelVisibleToUserUi(
-        channel,
-        userIdRef.current,
-        usernameRef.current,
-        viewerTeamIdsRef.current
-      )
-    ) {
-      return;
-    }
+    const viewer: DirectoryViewer = {
+      id: userIdRef.current,
+      username: usernameRef.current,
+      teamIds: viewerTeamIdsRef.current
+    };
+    if (!channelVisibleToViewer({ channel, viewer })) return;
     const eventCreatedAt = event.createdAt ?? 0;
     if (eventCreatedAt <= (lastSeenByChannelRef.current[eventChannelId] ?? 0)) return;
 
@@ -1475,18 +1303,13 @@ export default function App() {
   useEffect(() => {
     if (!sessionReady) return;
     function handlePopState() {
-      const linkedChannelId = readLinkedChannelId();
-      const linkedChannel = channels.find(
-        (channel) =>
-          channel.id === linkedChannelId &&
-          channelVisibleToUserUi(channel, userId, username, viewerTeamIds)
-      );
+      const linkedChannel = findVisibleChannel({ visibleChannels, channelId: readLinkedChannelId() });
       if (linkedChannel?.archivedAt) setShowArchivedChannels(true);
       setActiveChannelId(linkedChannel?.id ?? null);
     }
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
-  }, [channels, sessionReady, userId, username, viewerTeamIds]);
+  }, [visibleChannels, sessionReady]);
 
   async function handleLogout() {
     await identity.signOut();
@@ -1571,16 +1394,13 @@ export default function App() {
   async function refreshChannels(nextActiveChannelId?: string | null) {
     const nextChannels = await apiJson<Channel[]>("/api/channels?includeArchived=1");
     setChannels(nextChannels);
-    const visibleChannels = nextChannels.filter((channel) =>
-      channelVisibleToUserUi(channel, userId, username, viewerTeamIds)
-    );
     const nextSelectedChannelId =
       nextActiveChannelId !== undefined
         ? nextActiveChannelId
-        : activeChannelId &&
-            visibleChannels.some((channel) => channel.id === activeChannelId && !channel.archivedAt)
-          ? activeChannelId
-          : visibleChannels.find((channel) => !channel.archivedAt)?.id ?? null;
+        : retainedOrFirstChannelId({
+            visibleChannels: visibleChannelsOf({ channels: nextChannels, viewer: directoryViewer }),
+            currentChannelId: activeChannelId
+          });
     selectChannel(nextSelectedChannelId, { replace: true });
     return nextChannels;
   }
@@ -1655,7 +1475,7 @@ export default function App() {
   }
 
   async function handleDeleteChannel(channel: Channel) {
-    if (!window.confirm(`Permanently delete ${channelLabel(channel, username)}?`)) return;
+    if (!window.confirm(`Permanently delete ${channelLabel({ channel: channel, currentUsername: username })}?`)) return;
     setError(null);
     setLoading(true);
     try {
@@ -1992,7 +1812,7 @@ export default function App() {
                           className={channel.id === activeChannelId ? "active" : undefined}
                           onClick={() => selectChannel(channel.id)}
                         >
-                          <span>{channelLabel(channel, username)}</span>
+                          <span>{channelLabel({ channel: channel, currentUsername: username })}</span>
                           {unreadCounts[channel.id] ? <em>{unreadCounts[channel.id]}</em> : null}
                         </button>
                       ))}
@@ -2022,7 +1842,7 @@ export default function App() {
                         className={channel.id === activeChannelId ? "active" : undefined}
                         onClick={() => selectChannel(channel.id)}
                       >
-                        <span>{channelLabel(channel, username)}</span>
+                        <span>{channelLabel({ channel: channel, currentUsername: username })}</span>
                       </button>
                     ))}
                   </div>
@@ -2072,7 +1892,7 @@ export default function App() {
           <div>
             <span>Workspace</span>
             <div className="workspace-title-row">
-              <h1>{channelLabel(activeChannel, username)}</h1>
+              <h1>{channelLabel({ channel: activeChannel, currentUsername: username })}</h1>
             </div>
             <p>
               {activeChannel?.archivedAt
@@ -2426,8 +2246,8 @@ export default function App() {
                   ? "This channel is shared with you as read-only"
                 : activeChannel
                   ? isConversationEmpty
-                    ? `Message ${channelLabel(activeChannel, username)}`
-                    : `Message ${channelLabel(activeChannel, username)} (Enter to send, Shift+Enter for newline)`
+                    ? `Message ${channelLabel({ channel: activeChannel, currentUsername: username })}`
+                    : `Message ${channelLabel({ channel: activeChannel, currentUsername: username })} (Enter to send, Shift+Enter for newline)`
                   : "Select a channel first"
             }
             disabled={!activeChannel || Boolean(activeChannel.archivedAt) || !activeChannelCanPost || sending}
@@ -2475,7 +2295,7 @@ export default function App() {
           </div>
           <div className="participant-list">
             {activeChannel?.participants?.map((participant, index) => {
-              const agentStatus = participantAgentStatus(participant, agents);
+              const agentStatus = participantAgentStatus({ participant, agents });
               return (
                 <article key={`${participant.subscriberType}:${participant.subscriberId}:${index}`}>
                   <div className="participant-avatar">{participantName(participant).slice(0, 2)}</div>
