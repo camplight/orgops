@@ -1,5 +1,5 @@
+import { z } from "zod";
 import { apiFetch, apiJson, getApiHeaders } from "../../api";
-import type { AuthMe } from "../../types";
 import { createSession, type Session } from "../domain/session";
 import type { GatewayFailure, GatewayResult, SessionGateway } from "../ports/session-gateway";
 
@@ -14,6 +14,14 @@ const attempt = async <T>(operation: () => Promise<T>): Promise<GatewayResult<T>
     return { success: false, error: failureFrom(error) };
   }
 };
+
+const AuthMeSchema = z.object({
+  id: z.string().nullish(),
+  username: z.string().nullish(),
+  mustChangePassword: z.boolean().optional(),
+});
+
+type AuthMe = z.infer<typeof AuthMeSchema>;
 
 const sessionFrom = (me: AuthMe): Session =>
   createSession({
@@ -37,7 +45,7 @@ const send = async ({ path, method, body }: SendOptions): Promise<null> => {
 };
 
 export const createHttpSessionGateway = (): SessionGateway => ({
-  currentSession: () => attempt(async () => sessionFrom(await apiJson<AuthMe>("/api/auth/me"))),
+  currentSession: () => attempt(async () => sessionFrom(AuthMeSchema.parse(await apiJson<unknown>("/api/auth/me")))),
   login: (credentials) => attempt(() => send({ path: "/api/auth/login", method: "POST", body: credentials })),
   logout: () => attempt(() => send({ path: "/api/auth/logout", method: "POST" })),
   changePassword: (change) => attempt(() => send({ path: "/api/auth/profile", method: "PATCH", body: change })),
