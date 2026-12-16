@@ -1351,7 +1351,13 @@ it on a host.
 - `agent.lifecycle.restarted` distinguishes a runner restart (when an agent was
   already `runtime_state=RUNNING`) from an initial/explicit agent start
   (`agent.lifecycle.started`), allowing agents with long-running host processes
-  to recover them while letting idle agents emit `noop`.
+  to recover them while letting idle agents emit `noop`. Both events include
+  `reason` (`agent_start` or `runner_restart`), `runnerId` when registered,
+  and a `runnerSessionId` shared by lifecycle events from one runner API instance.
+  The session ID changes when the runner starts again, allowing a restart burst
+  to be grouped without relying on timestamps. The reason describes the observed
+  lifecycle transition; it does not assert whether a deployment, operator action,
+  or crash restarted the runner. Older events may omit these fields.
 - `tools/shell.ts` catches API transport errors when reporting process output
   chunks and exit status so transient `/api/processes/*` failures never crash
   the runner with an unhandled promise rejection.
