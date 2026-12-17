@@ -1017,6 +1017,8 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
     });
   }
 
+  // These events attest to an authorized channel operation, not just a payload.
+  const lineageTypes = new Set(["channel.forked", "channel.split", "channel.merged"]);
   app.post("/api/events", async (c) => {
     const raw = await c.req.text();
     let body: any = {};
@@ -1037,6 +1039,9 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
     }
 
     const type = parsed.data.type ?? body?.type;
+    if (lineageTypes.has(type)) {
+      return jsonResponse(c, { error: "Use the channel fork or merge endpoint" }, 400);
+    }
     const requestedSource = parsed.data.source ?? body?.source;
     const user = c.get("user") as { username?: string } | undefined;
     const source =
@@ -1320,6 +1325,9 @@ export function registerEventsRoutes(app: Hono<any>, deps: EventsDeps) {
     }
 
     const nextType = parsed.data.type ?? existing.type;
+    if (lineageTypes.has(nextType) || lineageTypes.has(existing.type)) {
+      return jsonResponse(c, { error: "Channel lineage events cannot be edited" }, 400);
+    }
     const rawNextPayload =
       parsed.data.payload !== undefined
         ? parsed.data.payload

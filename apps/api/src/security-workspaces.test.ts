@@ -27,7 +27,7 @@ it('blocks symlink escapes and refuses destructive cleanup outside the managed r
  const f=await securityFixture();
  try{
   const workspace=join(f.dir,'.orgops-data/workspaces/Approved');const outside=join(f.dir,'outside');
-  mkdirSync(workspace,{recursive:true});mkdirSync(outside);writeFileSync(join(outside,'sentinel.txt'),'private fixture');symlinkSync(outside,join(workspace,'escape'));
+  mkdirSync(workspace,{recursive:true});mkdirSync(outside);writeFileSync(join(outside,'sentinel.txt'),'private fixture');symlinkSync(outside,join(workspace,'escape'),'junction');
   await f.request('/api/agents',{name:'Approved',modelId:'fixture',workspacePath:workspace});
   expect((await f.request('/api/agents/Approved/workspace/download?path=escape/sentinel.txt')).status).toBe(400);
   await f.request('/api/agents',{name:'External',modelId:'fixture',workspacePath:outside});

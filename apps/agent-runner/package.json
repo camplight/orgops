@@ -15,6 +15,7 @@
     "@orgops/llm": "file:../../packages/llm",
     "@orgops/schemas": "file:../../packages/schemas",
     "@orgops/skills": "file:../../packages/skills",
+    "@seydx/win-job": "0.1.0",
     "models-dev-db": "^1.0.353",
     "tsx": "^4.20.5",
     "ws": "^8.18.3",

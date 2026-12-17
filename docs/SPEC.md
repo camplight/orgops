@@ -220,7 +220,36 @@ of truth for ordering and policy.
 - `events`: append-only event log (`type`, `payload_json`, `source`, `channel_id`, `deliver_at`, `status`, failure counters, idempotency key)
 - `event_payload_blobs`: file-backed storage metadata for oversized event payload JSON spilled out of SQLite
 - `event_receipts`: per-agent delivery state (`PENDING`/`DELIVERED`/`DEAD`) with durable attempt count, last error, bounded exponential `retry_at`, and acknowledgement timestamps. Polling is non-destructive; successful handling acknowledges after the turn.
+- Migration 067 marks legacy channel-less `event.deadlettered` bookkeeping as
+  `DELIVERED` only when it has no receipts. This closes misleading pending rows
+  without replaying human messages or altering receipt-backed delivery.
 - `recurring_schedules`: API-owned cron schedules with channel/target, IANA timezone, payload, active/paused state, misfire policy, next fire, last occurrence/error, creator metadata, and optimistic version/timestamps
+
+### Turn context providers
+
+Registered `OrgOpsPlugin`s may implement `provideTurnContext(ctx: PluginTurnContext)`
+returning a string or `null`, synchronously or asynchronously. For a subscribed
+active channel, native prompt composition (CLASSIC and RLM, not WRAPPED)
+calls matching hooks concurrently once per batch, not per tool step or retry.
+`contextAgentNames?: string[]` filters by exact agent name (absent matches all;
+empty matches none). If any matching hook sets `replacesBridgeOrigin: true`
+(default false), the runner omits the native integration bridge origin from
+system guidance even if that hook fails or returns nothing.
+
+Trusted plugins run in process. The context supplies `agentName`, `channelId`,
+optional `channelKind`, `includeHistory`, `signal`, runner `apiFetch`, and
+`getSecret(key)` (own keys of this turn's injected secrets only). Hooks must
+authorize the channel and omit history when `includeHistory` is false (memory
+OFF, clear/compact boundary or invisible parent). Turn cancellation or a
+1500 ms deadline aborts the signal and stops waiting even if an async hook
+ignores it. Errors and blank results omit that provider without failing the turn.
+
+Contexts must fit whole in registration order within 16000 UTF-8 bytes
+combined and the remaining memory budget
+after reserving the current batch. They appear as untrusted user-role
+`context.provider.data` records immediately before the current batch marker,
+not as instructions. The prompt audit substitutes a placeholder; provider
+logs contain status and duration, not response bodies or credentials.
 
 ### Memory Summaries
 
@@ -379,7 +408,7 @@ PNG/JPEG/GIF/WebP/AVIF retain inline image previews.
 Runner tools resolve paths through an allowlist:
 
 - default: agent workspace root only
-- if `allowOutsideWorkspace=true`: full host root allowed
+- if `allowOutsideWorkspace=true`: full host root allowed (all drives on Windows)
 - extra allowed roots: enabled skill directories (from repo skill root, configured extra roots, and per-agent additional roots)
 - authorization canonicalizes existing paths and symlink targets, while allowing non-existing descendants beneath authorized roots; broken or escaping symlinks are rejected
 
@@ -769,6 +798,12 @@ Presence events (bookkeeping only):
 - channels:
   - CRUD/list/clear: `GET/POST/PATCH/DELETE /api/channels...`
   - `GET /api/channels` includes `participants[]`, `shares[]`, plus per-request booleans `canPost` and `canManage`
+  - Channel streams (migration 067): existing rows remain roots with nullable `parent_channel_id`, `fork_event_id`, `fork_kind`, `thread_ts`. No history, receipts, subscriptions or external messages are moved or replayed. List responses include `parentChannelId`, `forkEventId` and `forkKind`, null when the parent is absent or inaccessible. Deleting a parent or origin nulls the corresponding foreign key, not the child.
+  - `POST /api/channels/:id/fork` `{name, description?, eventId?, kind?: "fork" | "split"}` returns the new channel. An optional origin must belong to the parent. A fork starts parallel work; a split signals that discussion should continue in the child. Neither redirects future posts automatically. Both create internal groups, snapshotting subscriptions (including notification modes), visibility and owner, not shares or external routing. Each child has its own history and turn queue. Both UIs expose stream navigation, event-level branching, handoffs and merges.
+  - The parent receives `channel.forked` or `channel.split` `{childChannelId, name, forkEventId}` atomically with creation. These events do not trigger model turns. `POST /api/channels/:id/merge` `{sourceChannelId, summary}` appends a meaningful `channel.merged` event with that payload to the target. It neither reparents nor closes the source. Posting rights in both channels are required. A private source requires a private, non-external destination with the same owner and no additional subscribers/viewers. Use these routes, not generic event creation or editing, for lineage events.
+  - `GET /api/channels/:id/context` returns `{channel, parent, children, siblings, origin, participants}` filtered by visibility. The optional origin payload is bounded to 8192 characters. Native agents get bounded relationship and participation hints, including prior participation in loaded history and Slack mention/thread signals. Tools: `channels_context`, `channels_children`, `channels_fork`, `channels_split`, `channels_merge`, `channels_subscribe`, `channels_leave`. Tools default to the current channel, check membership and only allow joining public groups. Agent-created branches of integrations stay internal.
+  - Slack Socket Mode keeps top-level messages in the existing bridge. Replies create/reuse a child via the global runner's fork request `{kind:"thread", name, threadTs}`. The unique parent/timestamp pair identifies a thread. The child inherits bridge metadata with `threadTs`; no parent handoff event is sent. The original inbound idempotency key links the root when available, including pre-upgrade roots. Past replies remain where logged. Outbound child replies use the stored timestamp; root replies resolve their inbound `parentEventId` rather than relying on thinking status. Unresolved parents fail delivery instead of falling back to a channel post. Parentless non-DM sends require an explicit thread timestamp. Ordinary inbound human messages carry `data.mentioned`; the agent decides whether to participate.
+  - CLASSIC agents can deliberately remain silent via the `noop` tool, JSON `{"turnStatus":"WORK_FULLY_COMPLETE","noReply":true}`, or the plain-text trailer `ORGOPS_TURN_STATUS: NO_REPLY` alone. Silence skips fallback replies and still permits late-event processing.
   - `PATCH /api/channels/:id` supports `name`, `description`, `metadata`, and `visibility` (`PUBLIC`/`PRIVATE`)
   - participant management via subscribe/unsubscribe endpoints (`AGENT`, `HUMAN`, `TEAM`)
   - read-only share management:
@@ -808,7 +843,7 @@ Presence events (bookkeeping only):
 
 - `POST /api/schedules`
 - `GET /api/schedules` (optional `channelId`)
-- `PATCH /api/schedules/:id` (including `status: ACTIVE|PAUSED`; optional version conflict check)
+- `PATCH /api/schedules/:id` (including `status: ACTIVE|PAUSED`; omitted fields keep their values; optional version conflict check)
 - `DELETE /api/schedules/:id`
 
 Schedule mutations require channel post permission; reads require channel view
@@ -960,7 +995,11 @@ so realtime webhook push works without manually configuring reverse credentials.
 
 Runner loop:
 
-1. Poll agents from API.
+1. Poll agents from API. Fallback polls and socket wakeups run independently
+   across agents, so a slow wrapped startup does not delay another agent's
+   wakeups. Each agent has one active poll and at most one pending follow-up.
+   Channel wakeups merge, and a pending full poll covers all channels. Removal
+   cleanup runs after the agent's active poll, before any subsequent restart.
 2. Register runner identity at API on startup and persist stable runner ID locally.
 3. Select only agents assigned to this runner ID.
 4. For each `desired_state=RUNNING` agent:
@@ -989,8 +1028,12 @@ Runner loop:
     CLASSIC or WRAPPED turn whose trigger matches its `triggerEventId`; a Stop for an earlier turn is ignored.
     For CLASSIC turns, the runner aborts the model call, posts no reply it was still holding back, and stops the
     process group of the running `shell_run` (which reports exit code 130) and of every
-    `shell_start` process started during this turn: SIGTERM, then SIGKILL after 2 s (on Windows,
-    where groups are not used, only the shell process). Background
+    `shell_start` process started during this turn: SIGTERM, then SIGKILL after 2 s on POSIX.
+    On Windows the runner assigns shells, wrapped commands and sidecars to individual
+    Job Objects immediately after spawn. Stopping one forcibly terminates its job,
+    including descendants started after assignment. If job control is unavailable,
+    the runner requests `taskkill /T /F` asynchronously (best effort, 1.5 s timeout)
+    and falls back to stopping the direct child on failure. Background
     processes from earlier turns keep running. For WRAPPED turns, the runner aborts the wrapped harness
     (`session/cancel` for ACP, or SIGTERM then SIGKILL to the runtime process tree including detached descendant
     sessions for the command harness) and suppresses any held-back reply. Once those processes exit (at most 5 s) it emits
@@ -1022,6 +1065,12 @@ Shutdown behavior:
 - terminates tracked long-running processes: each runs as its own process group (POSIX), and all
   groups get SIGTERM, then SIGKILL after 1.5 s, at once, including children left running after
   their shell exited
+
+AI SDK tool results are converted to JSON-safe model outputs before being stored
+in response history. Optional object fields with `undefined` values are omitted,
+undefined array entries become null, and string results remain text. This preserves
+valid tool history when a correction or finalization call reuses it; the original
+tool result is not mutated.
 
 ## Runner Tooling
 
@@ -1352,7 +1401,13 @@ it on a host.
 - `agent.lifecycle.restarted` distinguishes a runner restart (when an agent was
   already `runtime_state=RUNNING`) from an initial/explicit agent start
   (`agent.lifecycle.started`), allowing agents with long-running host processes
-  to recover them while letting idle agents emit `noop`.
+  to recover them while letting idle agents emit `noop`. Both events include
+  `reason` (`agent_start` or `runner_restart`), `runnerId` when registered,
+  and a `runnerSessionId` shared by lifecycle events from one runner API instance.
+  The session ID changes when the runner starts again, allowing a restart burst
+  to be grouped without relying on timestamps. The reason describes the observed
+  lifecycle transition; it does not assert whether a deployment, operator action,
+  or crash restarted the runner. Older events may omit these fields.
 - `tools/shell.ts` catches API transport errors when reporting process output
   chunks and exit status so transient `/api/processes/*` failures never crash
   the runner with an unhandled promise rejection.
@@ -1405,3 +1460,8 @@ it on a host.
 - **Multi-secret inline redaction & delegated secret capture:**
   - `inlineSensitiveMarkdown` in both `user-ui` and `admin-ui` replaces all sensitive token/key-value matches in a message with unique placeholders prior to markdown rendering, preserving markdown structure while turning every match into an individually toggleable/copyable secret chip.
   - ACP wrapper harness (`apps/agent-runner/src/wrapper-harness/acp.ts`) hashes resolved secrets into its connection config key so live secret updates cleanly respawn ACP sessions with fresh environment variables; CLASSIC turns include available secret key names in the system prompt.
+
+Recent-memory refreshes use the stored row version even when a context boundary
+invalidates its contents. An empty-window reset uses the same optimistic conflict
+handling as a summary write: on 409 it rereads the winning row without retrying
+the stale write; other errors still propagate.

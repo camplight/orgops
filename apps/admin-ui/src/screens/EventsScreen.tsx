@@ -3,6 +3,7 @@ import type { Channel, EventRow, EventTypeInfo } from "../types";
 import { Button, Card, Input } from "../components/ui";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { formatTimestamp } from "../utils/formatTimestamp";
+import { BranchEvent, StreamOutcome, type StreamNavigation } from "../components/Streams";
 
 type EventFilters = {
   agentName: string;
@@ -17,6 +18,7 @@ type EventFilters = {
 };
 
 type EventsScreenProps = {
+  streamNavigation?: Omit<StreamNavigation, "channels">;
   events: EventRow[];
   channels: Channel[];
   eventTypes: EventTypeInfo[];
@@ -58,6 +60,7 @@ const DEFAULT_FILTERS: EventFilters = {
 };
 
 export function EventsScreen({
+  streamNavigation,
   events,
   channels,
   eventTypes,
@@ -244,6 +247,7 @@ export function EventsScreen({
     () => filteredAndSortedEvents.find((event) => event.id === selectedEventId) ?? null,
     [filteredAndSortedEvents, selectedEventId]
   );
+  const eventChannel = channels.find((channel) => channel.id === selectedEvent?.channelId);
   const isSelectedFutureScheduledEvent =
     Boolean(selectedEvent?.deliverAt) &&
     (selectedEvent?.deliverAt ?? 0) > Date.now() &&
@@ -663,6 +667,15 @@ export function EventsScreen({
           </div>
           {selectedEvent ? (
             <div className="min-h-0 flex-1 space-y-4 overflow-auto px-4 py-4">
+              {streamNavigation && eventChannel && (
+                <div className="space-y-2">
+                  <StreamOutcome event={selectedEvent} channels={channels} open={streamNavigation.open} />
+                  <div className="flex flex-wrap gap-3 text-xs text-sky-300">
+                    <button onClick={() => streamNavigation.open(eventChannel.id)}>Open {eventChannel.name} ↗</button>
+                    <BranchEvent key={selectedEvent.id} {...streamNavigation} channels={channels} channel={eventChannel} event={selectedEvent} />
+                  </div>
+                </div>
+              )}
               <div className="rounded border border-slate-800 bg-slate-950 p-3 text-sm">
                 {(() => {
                   const startedSummary = getStartedSummary(selectedEvent);

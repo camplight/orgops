@@ -5,6 +5,7 @@ import { matchesWildcardPattern, type AgentShellEnvPolicy } from "@orgops/schema
 import type { ExecuteContext, ToolDef } from "./types";
 import { resolveAgentPath } from "./path-access";
 import { getShellLaunch } from "./shell-launch";
+import { killWindowsProcessTree, trackProcessTree } from "../process-tree";
 
 const envSchema = z.record(z.string(), z.string()).optional();
 const MIN_TIMEOUT_MS = 1_000;
@@ -229,6 +230,9 @@ function forgetGroupIfGone(processId: string) {
   if (pgid !== undefined && !groupAlive(pgid)) processGroups.delete(processId);
 }
 
+// taskkill ends a process with an exit code and no signal, so the stop is remembered here.
+const treeKilled = new WeakSet<ReturnType<typeof spawn>>();
+
 function signalTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): boolean {
   if (USE_PROCESS_GROUPS && child.pid) {
     try {
@@ -237,6 +241,12 @@ function signalTree(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): bo
     } catch {
       // The group is gone or was never created; fall back to the direct child.
     }
+  }
+  if (process.platform === "win32" && child.pid) {
+    // Recorded before the result is known: taskkill can report a failure after ending the tree,
+    // for example when one of its processes was already exiting.
+    treeKilled.add(child);
+    if (killWindowsProcessTree(child)) return true;
   }
   return child.kill(signal);
 }
@@ -379,6 +389,7 @@ function spawnTrackedProcess(
     stdio: ["ignore", "pipe", "pipe"],
     detached: USE_PROCESS_GROUPS,
   });
+  trackProcessTree(child);
 
   let finalize = () => {};
   const finalized = new Promise<void>((resolve) => {
@@ -507,7 +518,7 @@ function spawnTrackedProcess(
       wakeTimer = null;
     }
     lastSuppressedChunk = null;
-    const exitState = signal ? "TERMINATED" : "EXITED";
+    const exitState = signal || treeKilled.has(child) ? "TERMINATED" : "EXITED";
     try {
       await registrationPromise;
       await ctx.apiFetch(`/api/processes/${processId}/exit`, {

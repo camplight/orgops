@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { execute, stopAllRunningProcesses, stopProcessTree } from "./shell";
 import type { ExecuteContext } from "./types";
 
@@ -71,7 +71,9 @@ function createTestContext(workspacePath: string, injectionEnv: Record<string, s
 describe("shell tool", () => {
   const createdDirs: string[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
+    // A shell_start process may still be running in its workspace, which Windows keeps locked.
+    await stopAllRunningProcesses();
     for (const dir of createdDirs.splice(0, createdDirs.length)) {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -295,7 +297,10 @@ describe("shell tool", () => {
     emitted.length = 0;
     posted.length = 0;
     await execute(ctx, "shell_start", { cmd: 'node -e "console.log(1)"', cwd: workspace });
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await vi.waitFor(
+      () => expect(posted.some((call) => call.path.endsWith("/exit"))).toBe(true),
+      { timeout: 10_000 },
+    );
     expect(emitted.find((event) => event.type === "process.started")?.status).toBeUndefined();
     expect(posted.find((call) => call.path.endsWith("/output"))?.status).toBe("DELIVERED");
     expect(posted.find((call) => call.path.endsWith("/output"))?.emitEvent).toBe(false);
@@ -325,7 +330,14 @@ describe("shell tool", () => {
     })) as { processId: string; wakeOnOutput?: boolean };
     expect(result.wakeOnOutput).toBe(true);
 
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    const coalescedWake = () =>
+      emitted.some(
+        (event) =>
+          event.type === "process.output" &&
+          event.status === undefined &&
+          event.payload?.coalesced === true,
+      );
+    await vi.waitFor(() => expect(coalescedWake()).toBe(true), { timeout: 10_000 });
     const outputPosts = posted.filter((call) => call.path.endsWith("/output"));
     expect(outputPosts.length).toBeGreaterThanOrEqual(2);
     // Leading chunk wakes & broadcasts immediately; rapid follow-up chunks within debounce skip event broadcast.
@@ -333,14 +345,7 @@ describe("shell tool", () => {
     expect(outputPosts[0]?.emitEvent).toBe(true);
     expect(outputPosts.slice(1).every((call) => call.status === "DELIVERED" && call.emitEvent === false)).toBe(true);
     // One coalesced trailing wake event fires after the debounce window settles.
-    expect(
-      emitted.some(
-        (event) =>
-          event.type === "process.output" &&
-          event.status === undefined &&
-          event.payload?.coalesced === true,
-      ),
-    ).toBe(true);
+    expect(coalescedWake()).toBe(true);
   });
 
   it("captures a fast command that exits while process registration is pending", async () => {
@@ -359,7 +364,7 @@ describe("shell tool", () => {
     const result = (await execute(ctx, "shell_run", {
       cmd: 'node -e "process.stdout.write(\\"fast\\")"',
       cwd: workspace,
-      timeoutMs: 1_000,
+      timeoutMs: 10_000,
     })) as { stdout: string; stderr: string; exitCode: number };
 
     expect(result).toEqual({ stdout: "fast", stderr: "", exitCode: 0 });

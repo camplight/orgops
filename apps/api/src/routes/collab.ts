@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Hono, MiddlewareHandler } from "hono";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -12,11 +12,15 @@ import {
 } from "@orgops/db";
 import { and, asc, eq, gt, inArray, isNull, or } from "drizzle-orm";
 import type { AccessControl, RequestUser } from "./access";
+import { registerChannelLineageRoutes } from "./channel-lineage";
 
-type CollabDeps = {
+export type CollabDeps = {
   orm: OrgOpsDrizzleDb;
   jsonResponse: (c: any, data: unknown, status?: number) => Response;
   access: AccessControl;
+  requireAuth: MiddlewareHandler<{ Variables: { user: RequestUser } }>;
+  insertEvent: (input: Record<string, unknown>, writeRelatedRows?: () => void) => unknown;
+  eventRowToApi: (row: any) => unknown;
 };
 
 export function registerCollabRoutes(app: Hono<any>, deps: CollabDeps) {
@@ -493,16 +497,10 @@ export function registerCollabRoutes(app: Hono<any>, deps: CollabDeps) {
     return jsonResponse(c, { ok: true });
   });
 
-  app.get("/api/channels", (c) => {
-    const user = c.get("user") as RequestUser | undefined;
-    const includeArchived =
-      new URL(c.req.url).searchParams.get("includeArchived") === "1";
-    const rows = (includeArchived
-      ? orm.select().from(schema.channels)
-      : orm.select().from(schema.channels).where(isNull(schema.channels.archived_at))
-    ).all() as any[];
-    const data = rows.map((channel) => {
+  function channelToApi(user: RequestUser | undefined, row: typeof schema.channels.$inferSelect) {
+      const { parent_channel_id, fork_event_id, fork_kind, thread_ts, ...channel } = row;
       if (!access.canViewChannel(user, channel.id)) return null;
+      const showParent = parent_channel_id && access.canViewChannel(user, parent_channel_id);
       const participants = orm
         .select({
           subscriber_type: schema.channelSubscriptions.subscriber_type,
@@ -538,6 +536,9 @@ export function registerCollabRoutes(app: Hono<any>, deps: CollabDeps) {
         }));
       return {
         ...channel,
+        parentChannelId: showParent ? parent_channel_id : null,
+        forkEventId: showParent ? fork_event_id : null,
+        forkKind: showParent ? fork_kind : null,
         visibility:
           channel.visibility === CHANNEL_VISIBILITY.PRIVATE
             ? CHANNEL_VISIBILITY.PRIVATE
@@ -552,8 +553,19 @@ export function registerCollabRoutes(app: Hono<any>, deps: CollabDeps) {
         canPost: access.canPostToChannel(user, channel.id),
         canManage: access.canManageChannel(user, channel.id),
       };
-    });
-    return jsonResponse(c, data.filter(Boolean));
+  }
+
+  registerChannelLineageRoutes(app, { ...deps, channelToApi, parseStoredMetadata });
+
+  app.get("/api/channels", (c) => {
+    const user = c.get("user") as RequestUser | undefined;
+    const includeArchived =
+      new URL(c.req.url).searchParams.get("includeArchived") === "1";
+    const rows = (includeArchived
+      ? orm.select().from(schema.channels)
+      : orm.select().from(schema.channels).where(isNull(schema.channels.archived_at))
+    ).all();
+    return jsonResponse(c, rows.map((row) => channelToApi(user, row)).filter(Boolean));
   });
 
   app.get("/api/channels/:id", (c) => {

@@ -1274,6 +1274,175 @@ button {
   color: #475569;
 }
 
+.stream-nav {
+  display: flex;
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.stream-nav button,
+.stream-nav select,
+.stream-message-action,
+.stream-notice button {
+  border: 0;
+  border-radius: 10px;
+  color: #115e59;
+  background: #ccfbf1;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 10px;
+}
+
+.stream-nav :is(button, select) {
+  flex: none;
+  max-width: min(80%, 260px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stream-nav select {
+  width: 122px;
+  cursor: pointer;
+}
+
+.stream-nav :focus-visible {
+  outline-offset: -2px;
+}
+
+.message-meta:has(.stream-message-action) {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.stream-message-action {
+  margin-left: auto;
+  background: transparent;
+  padding: 4px 6px;
+}
+
+.stream-notice {
+  max-width: 760px;
+  padding: 10px 14px;
+  border-left: 3px solid #0d9488;
+  border-radius: 0 14px 14px 0;
+  background: #f0fdfa;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+
+.stream-notice > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.stream-notice time {
+  font-size: 12px;
+}
+
+.stream-notice p {
+  white-space: pre-wrap;
+  color: #0f172a;
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+
+.stream-nav button:hover,
+.stream-notice button:hover,
+.stream-message-action:hover {
+  background: #99f6e4;
+}
+
+.stream-dialog {
+  width: min(450px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+  padding: 22px;
+  border: 0;
+  border-radius: 22px;
+  color: #0f172a;
+  box-shadow: 0 24px 72px #0f172a33;
+  overflow-wrap: anywhere;
+}
+
+.stream-dialog::backdrop {
+  background: #0f172a80;
+}
+
+.stream-dialog form,
+.stream-dialog label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.stream-dialog label {
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.stream-dialog h2,
+.stream-dialog p {
+  margin: 0;
+}
+
+.stream-dialog p {
+  font-size: 14px;
+  line-height: 1.45;
+  color: #475569;
+}
+
+.stream-dialog p[role="alert"] {
+  color: #be123c;
+}
+
+.stream-dialog :is(input, textarea, select, button) {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #334155;
+  font-size: 16px;
+  font-weight: 400;
+  resize: vertical;
+}
+
+.stream-dialog footer,
+.stream-modes {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.stream-modes button {
+  flex: 1;
+}
+
+.stream-dialog button {
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.stream-dialog button:is([type="submit"], [aria-pressed="true"]) {
+  background: #0f766e;
+  border-color: #0f766e;
+  color: white;
+}
+
+.stream-dialog button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .channel-actions {
   display: flex;
   flex: 0 0 auto;
@@ -1832,6 +2001,24 @@ button {
 .message-agent {
   border-color: #99f6e4;
   background: #f0fdfa;
+}
+
+.message-slack {
+  border-left: 3px solid #76518a;
+  overflow-wrap: anywhere;
+}
+
+.message-slack .message-meta strong {
+  color: #60346e;
+}
+
+.message-streams {
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+.message-streams button {
+  max-width: 100%;
 }
 
 .message-draft {
@@ -4283,6 +4470,14 @@ button {
     display: grid;
     padding: 16px;
     gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .stream-nav button,
+  .stream-nav select,
+  .stream-message-action,
+  .stream-notice button {
+    min-height: 34px;
   }
 
   .workspace-header h1 {
@@ -4295,7 +4490,10 @@ button {
     font-size: 14px;
   }
 
-  .workspace-header,
+  .workspace-header {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .composer {
     grid-template-columns: 1fr;
   }

@@ -551,6 +551,9 @@ async function ensureAcpConnection(input: WrapperHarnessReadyInput): Promise<Acp
   return conn;
 }
 
+/** How long stopping waits for an ACP process to exit; all agents stop at once within it. */
+const ACP_STOP_WAIT_MS = 1000;
+
 export async function stopAcpAgent(agentName: string): Promise<boolean> {
   const conn = activeConnections.get(agentName);
   if (!conn) return false;
@@ -561,22 +564,31 @@ export async function stopAcpAgent(agentName: string): Promise<boolean> {
     if (pending.timer) clearTimeout(pending.timer);
     pending.reject(new Error(`ACP agent "${agentName}" stopped`));
   }
+  const exited =
+    conn.proc.exitCode !== null || conn.proc.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => conn.proc.once("exit", () => resolve()));
   try {
     conn.proc.stdin?.end();
     conn.proc.kill("SIGTERM");
   } catch {
     // Already exited.
   }
+  // Wait until the process is gone: until then Windows keeps its working directory locked.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    exited,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ACP_STOP_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
   return true;
 }
 
 export async function stopAllAcpAgents(): Promise<number> {
-  const names = [...activeConnections.keys()];
-  let count = 0;
-  for (const name of names) {
-    if (await stopAcpAgent(name)) count += 1;
-  }
-  return count;
+  const stopped = await Promise.all([...activeConnections.keys()].map(stopAcpAgent));
+  return stopped.filter(Boolean).length;
 }
 
 async function reportAcpUsageIfPresent(
