@@ -308,6 +308,7 @@ export function registerSecretsRoutes(app: Hono<any>, deps: SecretsDeps) {
 
   function parseSecretInput(body: Record<string, unknown>, user?: RequestUser) {
     const packageId = parseScopeId(body.package);
+    const targetAgent = parseScopeId(body.targetAgent ?? body.target_agent);
     const scopeTypeProvided = body.scopeType !== undefined && body.scopeType !== null;
     const explicitScopeType = normalizeScopeType(body.scopeType);
     if (packageId || explicitScopeType === SCOPE_PACKAGE) {
@@ -322,8 +323,9 @@ export function registerSecretsRoutes(app: Hono<any>, deps: SecretsDeps) {
         error: "Invalid scopeType. Use public, team, private, or human.",
       };
     }
-    const scopeType = explicitScopeType ?? SCOPE_PUBLIC;
-    const rawScopeId = parseScopeId(body.scopeId);
+    const rawScopeId = parseScopeId(body.scopeId) ?? targetAgent;
+    const scopeType =
+      explicitScopeType ?? (targetAgent ? SCOPE_PRIVATE : rawScopeId ? SCOPE_PRIVATE : SCOPE_PUBLIC);
     let scopeId: string | null = rawScopeId;
     if (scopeType === SCOPE_PUBLIC) {
       scopeId = null;
@@ -377,6 +379,31 @@ export function registerSecretsRoutes(app: Hono<any>, deps: SecretsDeps) {
       return jsonResponse(c, { error: "Forbidden" }, 403);
     }
 
+    const channelId =
+      typeof body.channelId === "string" && body.channelId.trim() ? body.channelId.trim() : null;
+    const notifyAgentName =
+      typeof body.notifyAgentName === "string" && body.notifyAgentName.trim()
+        ? body.notifyAgentName.trim()
+        : null;
+
+    const emitProvidedEvent = (updated: boolean) => {
+      if (!channelId) return;
+      if (!access.canPostToChannel(user, channelId)) return;
+      insertEvent({
+        type: "secret.provided",
+        channelId,
+        payload: {
+          name,
+          scopeType,
+          scopeId,
+          updated,
+          providedBy: user?.username ?? "system",
+          ...(notifyAgentName ? { targetAgentName: notifyAgentName } : {}),
+        },
+        source: isHumanUser(user) ? `human:${user.username}` : "system",
+      });
+    };
+
     const masterKey = parseMasterKey(process.env.ORGOPS_MASTER_KEY ?? "");
     const ciphertext = encryptSecret(masterKey, String(value));
     const existing = orm
@@ -405,6 +432,7 @@ export function registerSecretsRoutes(app: Hono<any>, deps: SecretsDeps) {
         payload: { name, scopeType, scopeId, updated: true },
         source: "system",
       });
+      emitProvidedEvent(true);
       return jsonResponse(c, { id: existing.id, ok: true }, 200);
     }
 
@@ -425,7 +453,54 @@ export function registerSecretsRoutes(app: Hono<any>, deps: SecretsDeps) {
       payload: { name, scopeType, scopeId, updated: false },
       source: "system",
     });
+    emitProvidedEvent(false);
     return jsonResponse(c, { id }, 201);
+  });
+
+  app.patch("/api/secrets/:id", requireAuth, async (c) => {
+    const user = (c as any).get("user") as RequestUser | undefined;
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    if (typeof body.value !== "string" || body.value.length === 0) {
+      return jsonResponse(c, { error: "Missing value" }, 400);
+    }
+    const existing = orm
+      .select({
+        id: schema.secrets.id,
+        name: schema.secrets.name,
+        scope_type: schema.secrets.scope_type,
+        scope_id: schema.secrets.scope_id,
+      })
+      .from(schema.secrets)
+      .where(eq(schema.secrets.id, id))
+      .get() as { id: string; name: string; scope_type: string; scope_id: string | null } | undefined;
+    if (!existing) return jsonResponse(c, { error: "Not found" }, 404);
+    if (!canWriteSecretScope(user, existing.scope_type, existing.scope_id ?? null)) {
+      return jsonResponse(c, { error: "Forbidden" }, 403);
+    }
+
+    const masterKey = parseMasterKey(process.env.ORGOPS_MASTER_KEY ?? "");
+    const ciphertext = encryptSecret(masterKey, body.value);
+    const now = Date.now();
+    orm
+      .update(schema.secrets)
+      .set({
+        ciphertext_b64: ciphertext,
+        created_at: now,
+      })
+      .where(eq(schema.secrets.id, id))
+      .run();
+    insertEvent({
+      type: "audit.secret.set",
+      payload: {
+        name: existing.name,
+        scopeType: normalizeScopeType(existing.scope_type) ?? existing.scope_type,
+        scopeId: existing.scope_id ?? null,
+        updated: true,
+      },
+      source: "system",
+    });
+    return jsonResponse(c, { id: existing.id, ok: true, updatedAt: now }, 200);
   });
 
   app.delete("/api/secrets/:id", requireAuth, (c) => {

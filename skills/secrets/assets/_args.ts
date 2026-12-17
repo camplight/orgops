@@ -9,10 +9,19 @@ export function parseSecretCommand(argv: string[]): { scope: SecretCommand; posi
 
   let scopeType: "private" | "public" | "team" = "private";
   let teamId = "";
+  let explicitAgentName = "";
   const positional: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (arg === "--agent") continue;
+    if (arg === "--agent") {
+      scopeType = "private";
+      const next = (args[index + 1] ?? "").trim();
+      if (next && !next.startsWith("--")) {
+        explicitAgentName = next;
+        index += 1;
+      }
+      continue;
+    }
     if (arg === "--public" || arg === "--global") {
       scopeType = "public";
       continue;
@@ -32,7 +41,7 @@ export function parseSecretCommand(argv: string[]): { scope: SecretCommand; posi
     return { scope: { scopeType, scopeId: teamId }, positional };
   }
 
-  const agentName = (process.env.ORGOPS_AGENT_NAME ?? "").trim();
+  const agentName = explicitAgentName || (process.env.ORGOPS_AGENT_NAME ?? "").trim();
   if (!agentName) return { error: "ORGOPS_AGENT_NAME is required" };
   return { scope: { scopeType: "private", scopeId: agentName }, positional };
 }

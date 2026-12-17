@@ -925,6 +925,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         ];
       }
     }
+    const availableSecretKeys = Object.keys(injectionEnv).sort();
     const system = [
       runnerGuidance,
       `Your own workspace:\n${agent.workspacePath}\n`,
@@ -934,6 +935,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         null,
         2,
       )}`,
+      availableSecretKeys.length > 0
+        ? `Available secret environment variables injected into your shell tools (names only; values are injected into process.env):\n${availableSecretKeys.join(", ")}`
+        : "",
       soul ? `Your soul:\n${soul}` : "",
       "Your skills:\n" + skillIndex,
       preloadedSkillsContext

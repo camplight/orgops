@@ -136,10 +136,15 @@ function secretDestination(
   scopeId: string,
   agentName: string,
 ): Pick<SecretSetRequest, "scopeType" | "scopeId"> | { error: string } {
-  if (scopeType && scopeType !== "package") {
+  const normalizedScopeType = scopeType && scopeType !== "package" ? scopeType : scopeId ? "private" : "";
+  if (normalizedScopeType) {
     return {
-      scopeType,
-      ...(scopeId ? { scopeId } : scopeType === "private" && agentName ? { scopeId: agentName } : {}),
+      scopeType: normalizedScopeType,
+      ...(scopeId
+        ? { scopeId }
+        : normalizedScopeType === "private" && agentName
+          ? { scopeId: agentName }
+          : {}),
     };
   }
   if (!agentName) return { error: "This secret form is not attached to an agent." };
@@ -171,7 +176,7 @@ function resolveSecretSetRequest(
   if (!key) return { error: "Missing secret key in action params." };
   const destination = secretDestination(
     nonEmptyString(params.scopeType),
-    nonEmptyString(params.scopeId),
+    nonEmptyString(params.scopeId ?? params.targetAgent ?? params.target_agent ?? params.agent),
     agentName,
   );
   if ("error" in destination) return destination;
@@ -219,7 +224,7 @@ function resolveSecretInputRequest(
   if (!key) return { error: "Missing secret key in SecretInput props." };
   const destination = secretDestination(
     nonEmptyString(props.scopeType),
-    nonEmptyString(props.scopeId),
+    nonEmptyString(props.scopeId ?? props.targetAgent ?? props.target_agent ?? props.agent),
     agentName,
   );
   if ("error" in destination) return destination;
@@ -356,7 +361,11 @@ export function JsonRenderBlock({ specText, channelId, username, canPost, agentN
         await apiFetch("/api/secrets", {
           method: "POST",
           headers: getApiHeaders(),
-          body: JSON.stringify(secretRequest)
+          body: JSON.stringify({
+            ...secretRequest,
+            ...(channelId ? { channelId } : {}),
+            ...(agentName.trim() ? { notifyAgentName: agentName.trim() } : {}),
+          })
         });
         setStatus(`Saved secret: ${savedSecretLabel(secretRequest)}`);
         return;
@@ -400,7 +409,11 @@ export function JsonRenderBlock({ specText, channelId, username, canPost, agentN
       await apiFetch("/api/secrets", {
         method: "POST",
         headers: getApiHeaders(),
-        body: JSON.stringify(request)
+        body: JSON.stringify({
+          ...request,
+          ...(channelId ? { channelId } : {}),
+          ...(agentName.trim() ? { notifyAgentName: agentName.trim() } : {}),
+        })
       });
       setValues((current) => ({ ...current, [elementId]: "" }));
       setStatus(`Saved secret: ${savedSecretLabel(request)}`);

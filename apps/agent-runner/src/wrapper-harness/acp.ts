@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { resolve } from "node:path";
@@ -414,12 +415,22 @@ export function buildAcpPromptBlocks(input: WrapperHarnessTurnInput): AcpContent
 
 async function ensureAcpConnection(input: WrapperHarnessReadyInput): Promise<AcpConnection> {
   const runtime = resolveAcpRuntime(input);
+  const packageSecrets = await input.ctx.api.getPackageSecretsEnv(input.agent.name);
+  const filteredSecrets = filterSecretsEnv(packageSecrets, input.config);
+  const secretsFingerprint = createHash("sha256")
+    .update(
+      JSON.stringify(
+        Object.entries(filteredSecrets).sort(([a], [b]) => a.localeCompare(b)),
+      ),
+    )
+    .digest("hex");
   const configKey = JSON.stringify({
     command: runtime.command,
     args: runtime.args,
     cwd: runtime.cwd,
     env: runtime.env,
     permissionPolicy: runtime.permissionPolicy,
+    secretsFingerprint,
   });
 
   const existing = activeConnections.get(input.agent.name);
@@ -431,8 +442,6 @@ async function ensureAcpConnection(input: WrapperHarnessReadyInput): Promise<Acp
   }
 
   mkdirSync(runtime.cwd, { recursive: true });
-  const packageSecrets = await input.ctx.api.getPackageSecretsEnv(input.agent.name);
-  const filteredSecrets = filterSecretsEnv(packageSecrets, input.config);
   const childEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined) childEnv[k] = v;

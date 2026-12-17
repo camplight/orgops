@@ -1,4 +1,7 @@
 import {
+  Children,
+  cloneElement,
+  isValidElement,
   memo,
   useEffect,
   useMemo,
@@ -17,6 +20,11 @@ import type { EventRow } from "../types";
 import { apiFetch, apiJson, getApiHeaders } from "../api";
 import { Button, Card, SelectAutocomplete, Textarea } from "../components/ui";
 import { formatTimestamp } from "../utils/formatTimestamp";
+import {
+  replaceInlineSensitiveWithPlaceholders,
+  SENSITIVE_PLACEHOLDER_SPLIT_RE,
+  type SensitivePlaceholderItem
+} from "../utils/inlineSensitiveMarkdown";
 import { replyDraftPlainText, type ReplyDraft } from "../utils/replyDrafts";
 
 type ChatScreenProps = {
@@ -488,13 +496,123 @@ function hasSelectionInside(container: HTMLElement | null) {
   );
 }
 
+function AdminInlineSensitiveSpan({ value, label }: { value: string; label?: string }) {
+  const [revealed, setRevealed] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!revealed) return;
+    const timer = window.setTimeout(() => setRevealed(false), 15_000);
+    return () => window.clearTimeout(timer);
+  }, [revealed]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1_500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  return (
+    <span className="inline-flex items-center gap-1 rounded border border-amber-700/60 bg-amber-950/50 px-1.5 py-0.5 align-baseline font-mono text-xs text-amber-200">
+      <button
+        type="button"
+        className="hover:underline"
+        title={revealed ? "Click to hide secret" : `Click to reveal ${label || "secret"}`}
+        onClick={() => setRevealed((current) => !current)}
+      >
+        {revealed ? value : `${label ? `${label}: ` : ""}••••••••`}
+      </button>
+      {revealed ? (
+        <button
+          type="button"
+          className="rounded bg-slate-800 px-1 text-[10px] text-slate-200 hover:bg-slate-700"
+          onClick={() => {
+            if (typeof navigator !== "undefined" && navigator.clipboard) {
+              void navigator.clipboard.writeText(value).then(() => setCopied(true));
+            }
+          }}
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
+function hydrateAdminSensitiveChildren(
+  children: ReactNode,
+  items: Map<string, SensitivePlaceholderItem>,
+  keyPrefix: string
+): ReactNode {
+  if (items.size === 0) return children;
+  return Children.map(children, (child, childIndex) => {
+    if (typeof child === "string") {
+      if (!child.includes("ORGOPSSENSITIVE")) return child;
+      const chunks = child.split(SENSITIVE_PLACEHOLDER_SPLIT_RE);
+      if (chunks.length === 1) return child;
+      return chunks.map((chunk, chunkIndex) => {
+        const entry = items.get(chunk);
+        if (!entry) return chunk;
+        return (
+          <AdminInlineSensitiveSpan
+            key={`${keyPrefix}-${childIndex}-${chunkIndex}-${entry.token}`}
+            value={entry.value}
+            label={entry.label}
+          />
+        );
+      });
+    }
+    if (isValidElement<{ children?: ReactNode }>(child) && child.props.children !== undefined) {
+      return cloneElement(child, {
+        children: hydrateAdminSensitiveChildren(child.props.children, items, `${keyPrefix}-${childIndex}`)
+      });
+    }
+    return child;
+  });
+}
+
 const MessageMarkdown = memo(function MessageMarkdown({ text }: { text: string }) {
+  const { text: placeholderMarkdown, items } = useMemo(
+    () => replaceInlineSensitiveWithPlaceholders(text),
+    [text]
+  );
+  const components = useMemo(() => {
+    if (items.size === 0) return MARKDOWN_COMPONENTS;
+    const h = (children: ReactNode, tag: string) => hydrateAdminSensitiveChildren(children, items, tag);
+    return {
+      ...MARKDOWN_COMPONENTS,
+      p: ({ children }: { children?: ReactNode }) => (
+        <p className="mb-2 leading-relaxed last:mb-0">{h(children, "p")}</p>
+      ),
+      a: ({ children, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>) => (
+        <a {...props} className="text-sky-400 underline hover:text-sky-300" target="_blank" rel="noreferrer">
+          {h(children, "a")}
+        </a>
+      ),
+      code: ({ children, ...props }: HTMLAttributes<HTMLElement>) => (
+        <code {...props} className="rounded bg-slate-800/90 px-1 py-0.5 text-slate-100">
+          {h(children, "code")}
+        </code>
+      ),
+      li: ({ children }: { children?: ReactNode }) => <li>{h(children, "li")}</li>,
+      td: ({ children }: { children?: ReactNode }) => <td>{h(children, "td")}</td>,
+      th: ({ children }: { children?: ReactNode }) => <th>{h(children, "th")}</th>,
+      blockquote: ({ children }: { children?: ReactNode }) => (
+        <blockquote className="mb-2 border-l-2 border-slate-600 pl-3 text-slate-400 last:mb-0">
+          {h(children, "blockquote")}
+        </blockquote>
+      ),
+      strong: ({ children }: { children?: ReactNode }) => <strong>{h(children, "strong")}</strong>,
+      em: ({ children }: { children?: ReactNode }) => <em>{h(children, "em")}</em>
+    };
+  }, [items]);
+
   return (
     <Markdown
       remarkPlugins={[remarkGfm]}
-      components={MARKDOWN_COMPONENTS}
+      components={components}
     >
-      {text}
+      {placeholderMarkdown}
     </Markdown>
   );
 });
@@ -506,6 +624,8 @@ type SecretInputSpec = {
   submitLabel: string;
   description: string | null;
   placeholder: string;
+  scopeType: string;
+  scopeId: string;
 };
 
 type MessageSegment =
@@ -540,6 +660,18 @@ function parseSecretInputSpec(messageText: string): SecretInputSpec | null {
   if ((node.textContent ?? "").trim().length > 0) return null;
   const packageValue = readSecretInputAttribute(node, "package", "");
   const keyValue = readSecretInputAttribute(node, "key", "");
+  const targetAgent =
+    readSecretInputAttribute(node, "target-agent", "") ||
+    readSecretInputAttribute(node, "targetagent", "") ||
+    readSecretInputAttribute(node, "agent", "");
+  const rawScopeType =
+    readSecretInputAttribute(node, "scope-type", "") ||
+    readSecretInputAttribute(node, "scopetype", "");
+  const rawScopeId =
+    readSecretInputAttribute(node, "scope-id", "") ||
+    readSecretInputAttribute(node, "scopeid", "");
+  const scopeId = rawScopeId || targetAgent;
+  const scopeType = rawScopeType || (scopeId ? "private" : "");
   if (packageValue && !isSecretIdentifier(packageValue)) return null;
   if (keyValue && !isSecretIdentifier(keyValue)) return null;
   return {
@@ -548,7 +680,9 @@ function parseSecretInputSpec(messageText: string): SecretInputSpec | null {
     label: readSecretInputAttribute(node, "label", "Set a secret"),
     submitLabel: readSecretInputAttribute(node, "submit-label", "Save secret", 48),
     description: node.getAttribute("description")?.trim().slice(0, 280) || null,
-    placeholder: readSecretInputAttribute(node, "placeholder", "Enter secret value", 120)
+    placeholder: readSecretInputAttribute(node, "placeholder", "Enter secret value", 120),
+    scopeType,
+    scopeId,
   };
 }
 
@@ -588,18 +722,42 @@ function readableApiError(error: unknown, fallback: string) {
   return detail || fallback;
 }
 
-function SecretInputCard({ spec, agentName }: { spec: SecretInputSpec; agentName: string }) {
+function SecretInputCard({
+  spec,
+  agentName,
+  channelId,
+}: {
+  spec: SecretInputSpec;
+  agentName: string;
+  channelId?: string | null;
+}) {
   const [keyValue, setKeyValue] = useState(spec.keyValue);
   const [secretValue, setSecretValue] = useState("");
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [errorMessage, setErrorMessage] = useState("");
 
+  const postingAgent = agentName.trim();
+  const resolvedScopeType =
+    spec.scopeType && spec.scopeType !== "package"
+      ? spec.scopeType
+      : spec.scopeId
+        ? "private"
+        : "private";
+  const resolvedScopeId =
+    resolvedScopeType === "public"
+      ? ""
+      : spec.scopeId.trim() || (resolvedScopeType === "private" ? postingAgent : "");
+
   const submit = async () => {
     const keyName = keyValue.trim();
-    const agent = agentName.trim();
-    if (!keyName || !secretValue || !agent) {
+    const needsScopeId = resolvedScopeType === "private" || resolvedScopeType === "team";
+    if (!keyName || !secretValue || (needsScopeId && !resolvedScopeId)) {
       setStatus("error");
-      setErrorMessage(agent ? "Key and secret value are required." : "This secret form is not attached to an agent.");
+      setErrorMessage(
+        needsScopeId && !resolvedScopeId
+          ? "This secret form is not attached to a target agent or team."
+          : "Key and secret value are required."
+      );
       return;
     }
     if (!isSecretIdentifier(keyName)) {
@@ -611,15 +769,18 @@ function SecretInputCard({ spec, agentName }: { spec: SecretInputSpec; agentName
     setStatus("saving");
     setErrorMessage("");
     try {
+      const payload: Record<string, string> = {
+        key: keyName,
+        value: secretValue,
+        scopeType: resolvedScopeType,
+      };
+      if (resolvedScopeId) payload.scopeId = resolvedScopeId;
+      if (channelId && channelId.trim()) payload.channelId = channelId.trim();
+      if (postingAgent) payload.notifyAgentName = postingAgent;
       await apiFetch("/api/secrets", {
         method: "POST",
         headers: getApiHeaders(),
-        body: JSON.stringify({
-          key: keyName,
-          value: secretValue,
-          scopeType: "private",
-          scopeId: agent,
-        })
+        body: JSON.stringify(payload)
       });
       setSecretValue("");
       setStatus("saved");
@@ -635,7 +796,10 @@ function SecretInputCard({ spec, agentName }: { spec: SecretInputSpec; agentName
       <div className="text-sm font-medium text-fuchsia-100">{spec.label}</div>
       {spec.description ? <div className="text-xs text-fuchsia-200/90">{spec.description}</div> : null}
       <div className="text-xs text-fuchsia-200/80">
-        Only {agentName.trim() || "this agent"} · {keyValue.trim() || "key"}
+        {resolvedScopeType === "private"
+          ? `For agent ${resolvedScopeId || "this agent"}`
+          : `${resolvedScopeType}${resolvedScopeId ? `:${resolvedScopeId}` : ""}`}{" "}
+        · {keyValue.trim() || "key"}
       </div>
       <div className="grid gap-2">
         <label className="space-y-1 text-xs text-slate-300">
@@ -1154,6 +1318,7 @@ export function ChatScreen({
                               segment.kind === "secret-input" ? (
                                 <SecretInputCard
                                   agentName={getAgentNameFromSource(event.source) ?? ""}
+                                  channelId={event.channelId ?? activeChannelId ?? null}
                                   key={`${event.id}-secret-input-${index}`}
                                   spec={segment.spec}
                                 />
