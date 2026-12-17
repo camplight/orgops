@@ -382,7 +382,7 @@ PNG/JPEG/GIF/WebP/AVIF retain inline image previews.
 Runner tools resolve paths through an allowlist:
 
 - default: agent workspace root only
-- if `allowOutsideWorkspace=true`: full host root allowed
+- if `allowOutsideWorkspace=true`: full host root allowed (all drives on Windows)
 - extra allowed roots: enabled skill directories (from repo skill root, configured extra roots, and per-agent additional roots)
 - authorization canonicalizes existing paths and symlink targets, while allowing non-existing descendants beneath authorized roots; broken or escaping symlinks are rejected
 
@@ -997,8 +997,12 @@ Runner loop:
     CLASSIC or WRAPPED turn whose trigger matches its `triggerEventId`; a Stop for an earlier turn is ignored.
     For CLASSIC turns, the runner aborts the model call, posts no reply it was still holding back, and stops the
     process group of the running `shell_run` (which reports exit code 130) and of every
-    `shell_start` process started during this turn: SIGTERM, then SIGKILL after 2 s (on Windows,
-    where groups are not used, only the shell process). Background
+    `shell_start` process started during this turn: SIGTERM, then SIGKILL after 2 s on POSIX.
+    On Windows the runner assigns shells, wrapped commands and sidecars to individual
+    Job Objects immediately after spawn. Stopping one forcibly terminates its job,
+    including descendants started after assignment. If job control is unavailable,
+    the runner requests `taskkill /T /F` asynchronously (best effort, 1.5 s timeout)
+    and falls back to stopping the direct child on failure. Background
     processes from earlier turns keep running. For WRAPPED turns, the runner aborts the wrapped harness
     (`session/cancel` for ACP, or SIGTERM then SIGKILL to the runtime process tree including detached descendant
     sessions for the command harness) and suppresses any held-back reply. Once those processes exit (at most 5 s) it emits

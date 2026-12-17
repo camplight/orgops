@@ -1,57 +1,54 @@
-import { spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
+import { createRequire } from "node:module";
+import type { Job } from "@seydx/win-job";
 
-// A tree this young may still be starting: a shell can create its child after taskkill has
-// listed the tree, and that child then outlives it.
-const YOUNG_TREE_MS = 5000;
-const SWEEP_ROUNDS = 3;
-const startedAt = new WeakMap<ChildProcess, number>();
+const require = createRequire(import.meta.url);
+const jobs = new WeakMap<ChildProcess, Job>();
+const stopping = new WeakSet<ChildProcess>();
 
-/** Call right after spawning a process that `killWindowsProcessTree` may have to stop. */
-export function trackProcessTree(child: ChildProcess) {
-  if (process.platform === "win32") startedAt.set(child, Date.now());
-}
-
-/**
- * Ends processes that were created under the given, already ended, processes after taskkill
- * looked. Runs while the caller still holds the root's handle, so its pid cannot be in use by
- * another process; `since` keeps unrelated older processes out for the other pids.
- */
-function sweepOrphans(parentPids: number[], since: number) {
-  const script = [
-    `$since = [DateTimeOffset]::FromUnixTimeMilliseconds(${since}).LocalDateTime`,
-    `$parents = @(${parentPids.join(",")})`,
-    `for ($i = 0; $i -lt ${SWEEP_ROUNDS} -and $parents.Count -gt 0; $i++) {`,
-    "  $kids = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate |",
-    "    Where-Object { $parents -contains $_.ParentProcessId -and $_.CreationDate -ge $since } |",
-    "    ForEach-Object { $_.ProcessId })",
-    "  foreach ($kid in $kids) { taskkill /pid $kid /T /F *> $null }",
-    "  $parents = $kids",
-    "}",
-  ].join("\n");
-  spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-    stdio: "ignore",
-    windowsHide: true,
-    timeout: 10_000,
+/** Assign immediately after spawn: only descendants created after assignment inherit the job. */
+export function trackProcessTree(child: ChildProcess): boolean {
+  if (process.platform !== "win32" || !child.pid) return false;
+  let job: Job | undefined;
+  try {
+    const binding: typeof import("@seydx/win-job") = require("@seydx/win-job");
+    // A successful shell exit is not a request to stop its background processes.
+    job = new binding.Job({ killOnClose: false });
+    job.assign(child.pid);
+  } catch {
+    job?.close();
+    return false;
+  }
+  jobs.set(child, job);
+  child.once("close", () => {
+    jobs.delete(child);
+    job.close();
   });
+  return true;
 }
 
-/**
- * Windows has no process groups to signal, and killing a shell there leaves the processes it
- * started running. taskkill ends the process and everything below it, always by force.
- */
+/** Returns whether a tree stop was requested; callers observe completion via child exit. */
 export function killWindowsProcessTree(child: ChildProcess): boolean {
   if (process.platform !== "win32" || !child.pid) return false;
-  const result = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 5000,
-  });
-  const started = startedAt.get(child);
-  if (started !== undefined && (result.status !== 0 || Date.now() - started < YOUNG_TREE_MS)) {
-    const named = `${result.stdout ?? ""}${result.stderr ?? ""}`.matchAll(/PID (\d+)/g);
-    const pids = new Set([child.pid, ...[...named].map((match) => Number(match[1]))]);
-    // One second of slack: the start time was taken just after the process was created.
-    sweepOrphans([...pids], started - 1000);
+  const job = jobs.get(child);
+  if (job) {
+    try {
+      job.terminate();
+      return true;
+    } catch {
+      // Fall back to the OS utility if the host restricts job control.
+    }
   }
-  return result.status === 0;
+  if (child.exitCode !== null || child.signalCode !== null) return false;
+  if (stopping.has(child)) return true;
+  stopping.add(child);
+  execFile("taskkill.exe", ["/pid", String(child.pid), "/T", "/F"], {
+    windowsHide: true, timeout: 1500,
+  }, (error) => {
+    stopping.delete(child);
+    if (error && child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch { /* Already exited. */ }
+    }
+  });
+  return true;
 }
