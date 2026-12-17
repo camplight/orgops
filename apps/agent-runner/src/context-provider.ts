@@ -1,109 +1,58 @@
-import { isIPv4 } from "node:net";
-import { z } from "zod";
+import { getRegisteredOrgOpsPlugins, type OrgOpsPlugin, type PluginTurnContext } from "@orgops/schemas";
 
-const totalBytes = 16_000;
-
-function allowedUrl(value: string): boolean {
-  if (!/^https?:\/\/[^/]/i.test(value) || /[\s\\?#]/.test(value) || value.split("/")[2].includes("@")) {
-    return false;
-  }
-  try {
-    const { protocol, hostname } = new URL(value);
-    return protocol === "https:" || hostname === "localhost" || hostname === "[::1]" ||
-      (isIPv4(hostname) && hostname.startsWith("127."));
-  } catch {
-    return false;
-  }
-}
-
-const providerSchema = z.strictObject({
-  agentName: z.string().min(1),
-  url: z.string().refine(allowedUrl),
-  tokenEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
-  timeoutMs: z.int().positive().default(1500),
-  maxBytes: z.int().positive().default(totalBytes),
-});
-
-type Input = {
-  agentName: string;
-  channelId: string;
-  includeHistory: boolean;
+type Provider = OrgOpsPlugin & Required<Pick<OrgOpsPlugin, "provideTurnContext">>;
+type Input = Omit<PluginTurnContext, "signal" | "getSecret"> & {
+  signal?: AbortSignal;
   injectionEnv: Record<string, string>;
 };
 
-async function readContext(response: Response, maxBytes: number): Promise<string | undefined> {
-  // Allow JSON escaping (up to six bytes per ASCII character) plus envelope overhead.
-  const limit = maxBytes * 6 + 1024;
-  if (!response.body || Number(response.headers.get("content-length")) > limit) return;
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0;
-  let json = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > limit) {
-      void reader.cancel().catch(() => {});
-      return;
-    }
-    json += decoder.decode(value, { stream: true });
-  }
-  const context = JSON.parse(json + decoder.decode())?.context;
-  if (typeof context === "string" && context.trim() && Buffer.byteLength(context) <= maxBytes) {
-    return context;
-  }
+export function providersForAgent(agentName: string) {
+  return getRegisteredOrgOpsPlugins().filter((plugin): plugin is Provider =>
+    typeof plugin.provideTurnContext === "function" &&
+    (plugin.contextAgentNames === undefined || plugin.contextAgentNames.includes(agentName)),
+  );
 }
 
-async function requestContext(provider: z.infer<typeof providerSchema>, input: Input) {
+async function requestContext(provider: Provider, input: Input) {
+  if (input.signal?.aborted) return;
   const start = performance.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.min(provider.timeoutMs, 5000));
-  let status = "missing-token";
+  const timeout = new AbortController();
+  const signal = input.signal ? AbortSignal.any([input.signal, timeout.signal]) : timeout.signal;
+  const timer = setTimeout(() => timeout.abort(), 1500);
+  let status = "error";
   try {
-    const { agentName, channelId, includeHistory, injectionEnv } = input;
-    if (!Object.hasOwn(injectionEnv, provider.tokenEnv)) return;
-    const token = injectionEnv[provider.tokenEnv];
-    if (!token?.trim()) return;
-    const response = await fetch(provider.url, {
-      method: "POST",
-      redirect: "error",
-      signal: controller.signal,
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ agentName, channelId, includeHistory }),
+    // Race separately: a plugin may ignore its signal and never settle.
+    const aborted = new Promise<null>(resolve => {
+      signal.addEventListener("abort", () => resolve(null), { once: true });
     });
-    status = `http-${response.status}`;
-    if (!response.ok) return;
-    const context = await readContext(response, Math.min(provider.maxBytes, totalBytes));
-    if (!context) status = "invalid-response";
+    const { agentName, channelId, channelKind, includeHistory, apiFetch, injectionEnv } = input;
+    const context = await Promise.race([
+      aborted,
+      provider.provideTurnContext({
+        agentName, channelId, channelKind, includeHistory, apiFetch, signal,
+        getSecret: key => Object.hasOwn(injectionEnv, key) ? injectionEnv[key] : undefined,
+      }),
+    ]);
+    if (signal.aborted) return;
+    if (typeof context !== "string" || !context.trim()) {
+      status = "empty";
+      return;
+    }
+    status = "ok";
     return context;
   } catch {
-    status = controller.signal.aborted ? "timeout" : "error";
     return;
   } finally {
     clearTimeout(timer);
-    controller.abort();
+    if (signal.aborted) status = timeout.signal.aborted ? "timeout" : "cancelled";
     console.info("[context-provider]", { status, durationMs: Math.round(performance.now() - start) });
   }
 }
 
-export function providersForAgent(agentName: string) {
-  const raw = process.env.ORGOPS_CONTEXT_PROVIDERS;
-  if (!raw) return [];
-  let providers: z.infer<typeof providerSchema>[];
-  try {
-    providers = z.array(providerSchema).parse(JSON.parse(raw));
-  } catch {
-    console.warn("[context-provider] invalid configuration");
-    return [];
-  }
-  return providers.filter(p => p.agentName === agentName).slice(0, 3);
-}
-
-/** Returns untrusted provider text, in configuration order, without prompt framing. */
+/** Returns untrusted plugin text, in registration order, without prompt framing. */
 export async function loadProviderContext(input: Input, matching = providersForAgent(input.agentName)): Promise<string[]> {
   const results = await Promise.all(matching.map(p => requestContext(p, input)));
-  let remaining = totalBytes;
+  let remaining = 16_000;
   const contexts: string[] = [];
   for (const context of results) {
     if (!context) continue;

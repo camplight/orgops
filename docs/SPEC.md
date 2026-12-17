@@ -227,25 +227,25 @@ of truth for ordering and policy.
 
 ### Turn context providers
 
-Optional runner environment `ORGOPS_CONTEXT_PROVIDERS` is a JSON array of
-`{agentName,url,tokenEnv,timeoutMs?,maxBytes?}`. Use only operator-trusted
-destinations and a dedicated private agent secret named by `tokenEnv`.
-HTTPS is required except on loopback; no URL credentials, queries, fragments
-or redirects. Invalid configuration disables enrichment. For a subscribed
+Registered `OrgOpsPlugin`s may implement `provideTurnContext(ctx: PluginTurnContext)`
+returning a string or `null`, synchronously or asynchronously. For a subscribed
 active channel, native prompt composition (CLASSIC and RLM, not WRAPPED)
-calls up to three exact-agent matches concurrently once per batch, not per
-tool step or retry. The runner POSTs JSON `{agentName,channelId,includeHistory}`
-with the injected bearer token, never the events. Providers must authorize
-the channel and omit history when `includeHistory` is false (memory OFF,
-clear/compact boundary or invisible parent). For agents with providers,
-integration bridge origins are provider-managed: even on failure the runner
-doesn't also copy the raw parent event into system guidance.
+calls matching hooks concurrently once per batch, not per tool step or retry.
+`contextAgentNames?: string[]` filters by exact agent name (absent matches all;
+empty matches none). If any matching hook sets `replacesBridgeOrigin: true`
+(default false), the runner omits the native integration bridge origin from
+system guidance even if that hook fails or returns nothing.
 
-Return JSON `{context:string}`. An empty value, missing secret, timeout
-(default 1500 ms, maximum 5000), HTTP failure or malformed/oversized response
-omits that provider without failing the turn. Response reads are bounded.
-Contexts must fit whole in configuration order within `maxBytes` (default
-16000 UTF-8 bytes), 16000 bytes combined and the remaining memory budget
+Trusted plugins run in process. The context supplies `agentName`, `channelId`,
+optional `channelKind`, `includeHistory`, `signal`, runner `apiFetch`, and
+`getSecret(key)` (own keys of this turn's injected secrets only). Hooks must
+authorize the channel and omit history when `includeHistory` is false (memory
+OFF, clear/compact boundary or invisible parent). Turn cancellation or a
+1500 ms deadline aborts the signal and stops waiting even if an async hook
+ignores it. Errors and blank results omit that provider without failing the turn.
+
+Contexts must fit whole in registration order within 16000 UTF-8 bytes
+combined and the remaining memory budget
 after reserving the current batch. They appear as untrusted user-role
 `context.provider.data` records immediately before the current batch marker,
 not as instructions. The prompt audit substitutes a placeholder; provider

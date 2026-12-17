@@ -936,7 +936,8 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     const allowHistory = !contextBoundary && memoryContextMode !== "OFF";
     // A bridge provider filters its own thread. Don't also place the raw fork
     // event in system instructions (including when the provider times out).
-    const managedBridge = providers.length > 0 && channelRecord?.kind === "INTEGRATION_BRIDGE";
+    const managedBridge = channelRecord?.kind === "INTEGRATION_BRIDGE" &&
+      providers.some(plugin => plugin.replacesBridgeOrigin === true);
     if (channelRecord && context?.parent && allowHistory && !managedBridge) {
       // Context enrichment should never prevent delivery during an API rollout.
       await bestEffort("runner.channel.context_failed", async () => {
@@ -951,6 +952,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       ? await loadProviderContext({
           agentName: agent.name,
           channelId,
+          channelKind: channelRecord.kind,
+          signal: abortSignal,
+          apiFetch: input.api.apiFetch,
           includeHistory: allowHistory && (!channelRecord.parentChannelId || !!context?.parent),
           injectionEnv,
         }, providers)
