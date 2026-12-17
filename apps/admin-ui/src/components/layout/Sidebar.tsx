@@ -1,4 +1,5 @@
 import type { Screen } from "../../types";
+import { brandingInitials, type InstanceBranding } from "../../branding";
 
 type SidebarProps = {
   activeScreen: Screen;
@@ -6,6 +7,7 @@ type SidebarProps = {
   onScreenFocus?: (screen: Screen) => void;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
+  branding?: InstanceBranding;
 };
 
 const NAV_ITEMS: { screen: Screen; label: string }[] = [
@@ -25,6 +27,7 @@ const NAV_ITEMS: { screen: Screen; label: string }[] = [
   { screen: "api-keys", label: "API keys" },
   { screen: "agent-invites", label: "Agent invites" },
   { screen: "humans", label: "Humans" },
+  { screen: "settings", label: "Settings" },
   { screen: "profile", label: "Profile" }
 ];
 
@@ -33,7 +36,8 @@ export function Sidebar({
   onScreenChange,
   onScreenFocus,
   mobileOpen = false,
-  onCloseMobile
+  onCloseMobile,
+  branding
 }: SidebarProps) {
   const handleClick = (screen: Screen) => {
     onScreenChange(screen);
@@ -41,14 +45,33 @@ export function Sidebar({
     onCloseMobile?.();
   };
 
+  const appName = branding?.appName || "OrgOps";
+
   return (
     <aside
       className={`fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] md:max-w-none transform border-r border-slate-800 bg-slate-950 p-3 md:p-4 space-y-3 transition-transform duration-200 md:static md:min-h-dvh md:w-56 md:translate-x-0 ${
         mobileOpen ? "translate-x-0" : "-translate-x-full"
       }`}
+      style={branding?.sidebarBgColor ? { backgroundColor: branding.sidebarBgColor } : undefined}
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="text-lg font-semibold text-slate-100">OrgOps</div>
+        <div className="flex items-center gap-2 min-w-0">
+          {branding?.iconUrl ? (
+            <img
+              src={branding.iconUrl}
+              alt={appName}
+              className="w-7 h-7 rounded-lg object-cover shrink-0"
+            />
+          ) : (
+            <span
+              className="w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold text-white shrink-0"
+              style={{ backgroundColor: branding?.primaryColor || "#2563eb" }}
+            >
+              {brandingInitials(appName)}
+            </span>
+          )}
+          <div className="text-lg font-semibold text-slate-100 truncate">{appName}</div>
+        </div>
         <button
           type="button"
           className="rounded bg-slate-800 hover:bg-slate-700 text-slate-200 px-2 py-1 text-xs md:hidden"

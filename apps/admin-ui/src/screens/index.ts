@@ -13,5 +13,6 @@ export { ProfileScreen } from "./ProfileScreen";
 export { RunnersScreen } from "./RunnersScreen";
 export { SchedulesScreen } from "./SchedulesScreen";
 export { SecretsScreen } from "./SecretsScreen";
+export { SettingsScreen } from "./SettingsScreen";
 export { SkillsScreen } from "./SkillsScreen";
 export { TeamsScreen } from "./TeamsScreen";

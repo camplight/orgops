@@ -62,6 +62,9 @@ import { registerIntegrationKeysRoutes } from "./routes/integration-keys";
 import { registerEmbedRoutes } from "./routes/embed";
 import { registerBillingRoutes } from "./routes/billing";
 import { registerNotificationRoutes } from "./routes/notifications";
+import { registerSidebarRoutes } from "./routes/sidebar";
+import { registerErrorEscalationRoutes } from "./routes/error-escalation";
+import { registerBrandingRoutes } from "./routes/branding";
 import {
   listRetentionArchives,
   pruneExpiredTelemetry,
@@ -1119,6 +1122,26 @@ export function createApp(config: AppConfig = {}) {
     registerEventObserver,
     isHumanViewingChannel: (username, channelId) =>
       activeChannelPresence.isHumanViewingChannel(username, channelId),
+  });
+  registerSidebarRoutes(app as any, {
+    orm,
+    access,
+    jsonResponse,
+    requireAuth,
+  });
+  registerErrorEscalationRoutes(app as any, {
+    orm,
+    access,
+    jsonResponse,
+    requireAuth,
+    insertEvent,
+    registerEventObserver,
+  });
+  registerBrandingRoutes(app as any, {
+    orm,
+    access,
+    jsonResponse,
+    requireAuth,
   });
 
   const retentionConfig = readEventRetentionConfig();

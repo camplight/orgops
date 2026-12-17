@@ -336,4 +336,5 @@ export type Screen =
   | "api-keys"
   | "agent-invites"
   | "humans"
+  | "settings"
   | "profile";

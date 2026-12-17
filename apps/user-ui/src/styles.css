@@ -44,9 +44,9 @@ button {
   gap: 12px;
   height: 52px;
   padding: 0 16px;
-  background: #0f172a;
+  background: var(--orgops-topbar-bg, #0f172a);
   border-bottom: 1px solid rgba(148, 163, 184, 0.16);
-  color: #fff;
+  color: var(--orgops-topbar-text, #fff);
 }
 
 .app-topbar-left,
@@ -4946,3 +4946,400 @@ button {
   font-size: 11px;
   color: #64748b;
 }
+
+/* Instance branding overrides & uploaded brand mark */
+.sidebar {
+  background: var(--orgops-sidebar-bg, #0f172a);
+}
+
+.brand-mark {
+  overflow: hidden;
+}
+
+.brand-mark-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Pin button directly beside session title in workspace header */
+.workspace-title-pin-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 600;
+  flex: 0 0 auto;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.workspace-title-pin-button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.workspace-title-pin-button:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+.workspace-title-pin-button.pinned {
+  background: color-mix(in srgb, var(--orgops-brand-primary, #2563eb) 14%, #ffffff);
+  border-color: color-mix(in srgb, var(--orgops-brand-primary, #2563eb) 42%, #ffffff);
+  color: var(--orgops-brand-primary, #2563eb);
+}
+
+/* Reorderable sidebar groups */
+.channel-group-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.channel-group-header .channel-group-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.channel-group-drag-grip {
+  font-size: 10px;
+  opacity: 0.35;
+  cursor: grab;
+  letter-spacing: -1px;
+  margin-right: 2px;
+}
+
+.channel-group-header:hover .channel-group-drag-grip {
+  opacity: 0.75;
+}
+
+.channel-group-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.channel-group-header:hover .channel-group-controls,
+.channel-group-header:focus-within .channel-group-controls {
+  opacity: 1;
+}
+
+.channel-group-mini-btn {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+}
+
+.channel-group-mini-btn:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.2);
+  color: #f8fafc;
+}
+
+.channel-group-mini-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.channel-group-drop-target {
+  outline: 1.5px dashed var(--orgops-brand-accent, #0ea5e9);
+  border-radius: 10px;
+  outline-offset: 2px;
+}
+
+/* Nested personal sidebar folders */
+.sidebar-folder-node {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: calc(var(--folder-depth, 0) * 12px);
+}
+
+.sidebar-folder-node.drop-target > .sidebar-folder-row {
+  background: color-mix(in srgb, var(--orgops-brand-accent, #0ea5e9) 24%, transparent);
+  outline: 1px dashed var(--orgops-brand-accent, #0ea5e9);
+}
+
+.sidebar-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 9px;
+  padding: 3px 4px;
+  transition: background 0.12s ease;
+}
+
+.sidebar-folder-row:hover {
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.sidebar-folder-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  padding: 3px 4px;
+}
+
+.sidebar-folder-caret {
+  font-size: 11px;
+  color: #94a3b8;
+  width: 10px;
+  flex: 0 0 auto;
+}
+
+.sidebar-folder-icon {
+  width: 14px;
+  height: 14px;
+  color: #94a3b8;
+  flex: 0 0 auto;
+}
+
+.sidebar-folder-row.pinned .sidebar-folder-icon {
+  color: #fbbf24;
+}
+
+.sidebar-folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-folder-toggle em {
+  margin-left: auto;
+  font-style: normal;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.sidebar-folder-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.sidebar-folder-row:hover .sidebar-folder-actions,
+.sidebar-folder-row:focus-within .sidebar-folder-actions {
+  opacity: 1;
+}
+
+.sidebar-folder-action-btn {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+}
+
+.sidebar-folder-action-btn:hover {
+  background: rgba(148, 163, 184, 0.22);
+  color: #fff;
+}
+
+.sidebar-folder-action-btn.active {
+  color: #fbbf24;
+}
+
+.sidebar-folder-action-btn.danger:hover {
+  color: #f87171;
+}
+
+.sidebar-folder-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 8px;
+}
+
+.sidebar-folder-empty {
+  font-size: 11px;
+  color: #64748b;
+  padding: 3px 10px;
+}
+
+.sidebar-folder-empty-cta {
+  border: 1px dashed rgba(148, 163, 184, 0.3);
+  border-radius: 9px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  text-align: left;
+  width: 100%;
+}
+
+.sidebar-folder-empty-cta:hover {
+  color: #f8fafc;
+  border-color: rgba(148, 163, 184, 0.55);
+}
+
+.sidebar-folder-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px;
+}
+
+.sidebar-folder-inline-form.nested {
+  padding-left: 16px;
+}
+
+.sidebar-folder-inline-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+  font-size: 12px;
+  padding: 0 8px;
+}
+
+.sidebar-folder-inline-form button {
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--orgops-brand-primary, #2563eb);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 0 8px;
+}
+
+/* Per-channel folder picker */
+.channel-folder-picker-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.channel-folder-button {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #94a3b8;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.channel-folder-button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.channel-list-row:hover .channel-folder-button,
+.channel-folder-button:focus-visible,
+.channel-folder-button.assigned {
+  opacity: 1;
+}
+
+.channel-folder-button.assigned {
+  color: var(--orgops-brand-accent, #0ea5e9);
+}
+
+.channel-folder-button:hover {
+  background: rgba(148, 163, 184, 0.2);
+  color: #fff;
+}
+
+.channel-folder-popover {
+  position: absolute;
+  right: 0;
+  top: 28px;
+  z-index: 60;
+  min-width: 180px;
+  max-height: 240px;
+  overflow-y: auto;
+  border-radius: 10px;
+  background: #0f172a;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.45);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.channel-folder-popover-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+  padding: 4px 8px;
+}
+
+.channel-folder-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 12px;
+  padding: 6px 8px;
+  text-align: left;
+  width: 100%;
+}
+
+.channel-folder-option:hover {
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.channel-folder-option.selected {
+  color: #38bdf8;
+  font-weight: 600;
+}
+
+.channel-folder-option.remove {
+  color: #f87171;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  margin-top: 4px;
+  padding-top: 8px;
+}
+
+.sidebar-collapsed .channel-group-controls,
+.sidebar-collapsed .channel-folder-picker-wrap,
+.sidebar-collapsed .sidebar-folder-actions {
+  display: none;
+}
+
