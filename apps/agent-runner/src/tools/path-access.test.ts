@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { canCreateSymlinks } from "../../../../test-support/symlinks";
 import { resolveAgentPath } from "./path-access";
 
 describe("resolveAgentPath", () => {
@@ -24,7 +25,7 @@ describe("resolveAgentPath", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("resolves safe in-root symlinks to their canonical target", () => {
+  it.skipIf(!canCreateSymlinks)("resolves safe in-root symlinks to their canonical target", () => {
     const root = mkdtempSync(join(tmpdir(), "orgops-path-"));
     try {
       mkdirSync(join(root, "target"));
@@ -37,7 +38,7 @@ describe("resolveAgentPath", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("rejects multi-hop, broken, and cyclic symlink escapes", () => {
+  it.skipIf(!canCreateSymlinks)("rejects multi-hop, broken, and cyclic symlink escapes", () => {
     const root = mkdtempSync(join(tmpdir(), "orgops-path-"));
     const outside = mkdtempSync(join(tmpdir(), "orgops-outside-"));
     try {
@@ -59,6 +60,21 @@ describe("resolveAgentPath", () => {
     }
   });
 
+  it("rejects an escape through a linked directory", () => {
+    const root = mkdtempSync(join(tmpdir(), "orgops-path-"));
+    const outside = mkdtempSync(join(tmpdir(), "orgops-outside-"));
+    try {
+      writeFileSync(join(outside, "secret.txt"), "secret");
+      symlinkSync(outside, join(root, "escape"), "junction");
+      const agent = { workspacePath: root, allowOutsideWorkspace: false } as any;
+      expect(() => resolveAgentPath(agent, "escape/secret.txt")).toThrow();
+      expect(() => resolveAgentPath(agent, "escape/new.txt")).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it("permits long ordinary paths, enabled skill roots, and all host paths when explicitly enabled", () => {
     const root = mkdtempSync(join(tmpdir(), "orgops-path-"));
     const skill = mkdtempSync(join(tmpdir(), "orgops-skill-"));
@@ -73,7 +89,8 @@ describe("resolveAgentPath", () => {
       expect(resolveAgentPath(agent, longPath)).toBe(join(canonicalRoot, ...longParts, "file.txt"));
       expect(resolveAgentPath(agent, join(skill, "assets/tool"), [skill])).toBe(join(canonicalSkill, "assets/tool"));
       const unrestricted = { workspacePath: root, allowOutsideWorkspace: true } as any;
-      expect(resolveAgentPath(unrestricted, "/etc/hosts")).toBe(realpathSync("/etc/hosts"));
+      // The Node binary exists on every host and is often on another drive than the workspace.
+      expect(resolveAgentPath(unrestricted, process.execPath)).toBe(realpathSync(process.execPath));
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(skill, { recursive: true, force: true });

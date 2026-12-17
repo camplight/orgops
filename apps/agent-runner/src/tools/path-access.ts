@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Agent } from "../types";
 
@@ -28,7 +28,12 @@ function canonicalize(pathValue: string) {
     } catch {
       throw new Error(`Unable to resolve path: ${pathValue}`);
     }
-    return missing.length > 0 ? join(canonical, ...missing.reverse()) : canonical;
+    if (missing.length === 0) return canonical;
+    // Windows reports a path below a regular file as missing, where POSIX fails with ENOTDIR.
+    if (!statSync(canonical).isDirectory()) {
+      throw new Error(`Unable to resolve path: ${pathValue}`);
+    }
+    return join(canonical, ...missing.reverse());
   }
 }
 
@@ -53,6 +58,8 @@ export function resolveAgentPath(
   const candidate = canonicalize(
     isAbsolute(value) ? resolve(value) : resolve(workspaceRoot, value),
   );
+  // "/" is one drive on Windows, so an unrestricted agent is not checked against roots at all.
+  if (agent.allowOutsideWorkspace) return candidate;
   const allowedRoots = [
     ...getAllowedRoots(agent).map(canonicalize),
     ...extraAllowedRoots

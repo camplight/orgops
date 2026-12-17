@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRunnerTools } from "./tools";
 import { executeTool } from "./tools";
 import {
@@ -3258,9 +3258,15 @@ describe("agent runner", () => {
     };
 
     const started = (await executeTool(ctx, "shell_start", {
-      cmd: "sleep 30",
+      cmd: "echo ready; sleep 30",
     })) as { processId: string };
     expect(typeof started.processId).toBe("string");
+    // Stop a command that is really running: on Windows a shell stopped while it is still
+    // starting can leave its child process behind.
+    await vi.waitFor(
+      () => expect(requests.some((request) => request.path.endsWith("/output"))).toBe(true),
+      { timeout: 10_000 },
+    );
 
     const summary = await stopAllRunningProcesses(4000);
     expect(summary.processCount).toBeGreaterThanOrEqual(1);

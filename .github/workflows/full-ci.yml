@@ -14,6 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows-runner:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run apps/agent-runner/src/process-tree.test.ts apps/agent-runner/src/tools/path-access.test.ts apps/agent-runner/src/tools/shell.test.ts --testTimeout=30000
+
   full:
     runs-on: ubuntu-latest
     timeout-minutes: 20

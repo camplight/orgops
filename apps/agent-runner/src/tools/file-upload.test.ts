@@ -3,6 +3,7 @@ import {mkdtemp, mkdir, writeFile, rm, symlink, truncate} from 'node:fs/promises
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createApp} from '../../../api/src/app';
+import {canCreateSymlinks} from '../../../../test-support/symlinks';
 import {execute} from './fs';
 import {MAX_UPLOAD_BYTES} from './file-upload';
 import type {ExecuteContext} from './types';
@@ -27,9 +28,9 @@ it('uploads exact bytes through the real file API and returns a reusable attachm
 });
 it('rejects traversal, symlink escapes, directories, and oversized files before upload',async()=>{
   await writeFile(join(dir,'outside.txt'),'private');
-  await symlink(join(dir,'outside.txt'),join(dir,'workspace','escape.txt'));
+  if(canCreateSymlinks) await symlink(join(dir,'outside.txt'),join(dir,'workspace','escape.txt'));
   await writeFile(join(dir,'workspace','large.bin'),'');await truncate(join(dir,'workspace','large.bin'),MAX_UPLOAD_BYTES+1);
-  for(const path of ['../outside.txt','escape.txt','.', 'large.bin']) await expect(execute(ctx,'fs_upload',{path})).rejects.toThrow();
+  for(const path of ['../outside.txt',...(canCreateSymlinks?['escape.txt']:[]),'.', 'large.bin']) await expect(execute(ctx,'fs_upload',{path})).rejects.toThrow();
   expect(ctx.apiFetch).not.toHaveBeenCalled();
 });
 it('does not report a failed upload as an attachment',async()=>{

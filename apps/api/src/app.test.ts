@@ -6143,7 +6143,7 @@ describe("api app", () => {
     const cookie = loginRes.headers.get("set-cookie") ?? "";
     await createProcessTestAgent(app, cookie, "test-agent");
 
-    const child = spawn("/bin/bash", ["-lc", "sleep 30"]);
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"]);
     const processId = randomUUID();
     try {
       const createProcessRes = await app.request(
@@ -6396,7 +6396,7 @@ describe("api app", () => {
     const cookie = loginRes.headers.get("set-cookie") ?? "";
     await createProcessTestAgent(app, cookie, "test-agent");
 
-    const child = spawn("/bin/bash", ["-lc", "sleep 30"]);
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"]);
     const processId = randomUUID();
     try {
       const createProcessRes = await app.request(

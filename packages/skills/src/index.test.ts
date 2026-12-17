@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listSkills, listSkillsFromRoots, loadSkillEventShapes, resolveSkillRoots } from "./index";
 
@@ -98,9 +98,9 @@ describe("skills", () => {
   it("resolves default and extra roots from ORGOPS_SKILL_ROOTS", () => {
     const roots = resolveSkillRoots("/tmp/orgops", "skills-extra,/opt/custom-skills");
     expect(roots.map((root) => root.path)).toEqual([
-      "/tmp/orgops/skills",
-      "/tmp/orgops/skills-extra",
-      "/opt/custom-skills",
+      resolve("/tmp/orgops/skills"),
+      resolve("/tmp/orgops/skills-extra"),
+      resolve("/opt/custom-skills"),
     ]);
   });
 
