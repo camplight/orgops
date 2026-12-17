@@ -1391,3 +1391,8 @@ it on a host.
   - `/api/meetings/join`, `/api/meetings`, `/api/meetings/:id/{chat,speak,leave}`, and secret-authenticated `/api/meetings/webhook/:id` bridge self-hosted open-source Attendee, Recall.ai, custom webhook workers, or stub calls into OrgOps channels via `meeting.*` events. Provider credentials (`ATTENDEE_API_URL`, `ATTENDEE_API_KEY`, etc.) resolve live from encrypted `public` OrgOps secrets without restarting the API; `skills/meeting-agent/SKILL.md` documents the self-hosted Attendee setup playbook for agents.
 - **Billing price sync:**
   - `POST /api/billing/prices/sync` & `GET /api/billing/prices/sync/status` refresh pricing deterministically from OpenRouter + optional `ORGOPS_BILLING_PRICE_FEED_URL` with searchable/sortable billing tables in `admin-ui`.
+
+Recent-memory refreshes use the stored row version even when a context boundary
+invalidates its contents. An empty-window reset uses the same optimistic conflict
+handling as a summary write: on 409 it rereads the winning row without retrying
+the stale write; other errors still propagate.
