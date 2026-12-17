@@ -276,3 +276,32 @@ describe("generate streaming path", () => {
     warn.mockRestore();
   });
 });
+
+
+describe("tool response history reuse", () => {
+  it.each([false, true])("keeps optional tool fields JSON-safe for correction calls (stream=%s)", async (stream) => {
+    models.current = scriptedModel([toolStep, answerStep, answerStep]);
+    const output = { eventTypes: [{ type: "example", payloadExample: undefined }], values: [undefined, 1], ok: true };
+    const result = await generate("openai:test", [{ role: "user", content: "Check the registry" }], {
+      env,
+      maxSteps: 2,
+      ...(stream ? { onStream: () => {} } : {}),
+      tools: { lookup: { ...tools.lookup, execute: async () => output } },
+    });
+    const toolMessage = result.responseMessages?.find((message) => message.role === "tool");
+    expect(toolMessage?.content).toEqual(expect.arrayContaining([expect.objectContaining({
+      type: "tool-result",
+      output: { type: "json", value: { eventTypes: [{ type: "example" }], values: [null, 1], ok: true } },
+    })]));
+    expect(Object.hasOwn(output.eventTypes[0]!, "payloadExample")).toBe(true);
+    expect(output.values[0]).toBeUndefined();
+    // Real SDK prompt validation runs again, as it does on a runner correction.
+    models.current = scriptedModel([answerStep]);
+    const correction = await generate("openai:test", [
+      { role: "user", content: "Check the registry" },
+      ...result.responseMessages!,
+      { role: "user", content: "Finish with a status" },
+    ], { env });
+    expect(correction.text).toContain("WORK_FULLY_COMPLETE");
+  });
+});

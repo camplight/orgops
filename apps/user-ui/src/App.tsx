@@ -19,6 +19,10 @@ import { JsonRenderBlock } from "./JsonRenderBlock";
 import { OrgopsSecretInput } from "./OrgopsSecretInput";
 import { InlineSensitiveSpan } from "./InlineSensitiveSpan";
 import { NotificationsBell, type NotificationItem } from "./NotificationsBell";
+import { StreamDialog, StreamNav } from "./Streams";
+import {
+  canMergeStream, canWriteStream, needsStreamRefresh, slackMessage, streamNotice, streamsByOrigin, type StreamAction
+} from "./streamActions";
 import { AgentInvitesModal } from "./AgentInvitesModal";
 import { MarketplaceModal } from "./MarketplaceModal";
 import { hasJsonRenderBlock, splitJsonRenderMarkdown } from "./jsonRenderMarkdown";
@@ -665,6 +669,8 @@ function channelVisibleToUserUi(
 ) {
   const isSharedToHuman = channelHasHumanShare(channel, username);
   if (isLifecycleChannel(channel)) return false;
+  // The API has already checked view access. Bridge users need not be direct participants.
+  if (channel.kind === "INTEGRATION_BRIDGE") return true;
   if (isHumanAgentDirectChannel(channel)) {
     return channelHasHumanParticipant(channel, username) || isSharedToHuman;
   }
@@ -895,8 +901,13 @@ function mergeEventsChronologically(current: EventRow[], incoming: EventRow[]) {
   });
 }
 
+function isChatEvent(event: EventRow) {
+  return event.type === "message.created" || event.type === "agent.turn.failed" ||
+    Boolean(slackMessage(event) || streamNotice(event));
+}
+
 function isVisibleTimelineEvent(event: EventRow) {
-  return (event.type === "message.created" && !isHiddenUiActionMessage(event)) || isTraceEvent(event);
+  return (isChatEvent(event) && !isHiddenUiActionMessage(event)) || isTraceEvent(event);
 }
 
 function createLocalAttachmentId() {
@@ -1061,9 +1072,9 @@ export default function App() {
   const [notificationsRefreshSignal, setNotificationsRefreshSignal] = useState(0);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
-  const [pendingJumpTarget, setPendingJumpTarget] = useState<NotificationItem | null>(null);
-  const pendingJumpTargetRef = useRef<NotificationItem | null>(null);
-  const fetchedJumpEventIdsRef = useRef<Set<string>>(new Set());
+  type JumpTarget = Pick<NotificationItem, "channelId" | "eventId" | "channelName" | "preview" | "source" | "createdAt">;
+  const [pendingJumpTarget, setPendingJumpTarget] = useState<JumpTarget | null>(null);
+  const pendingJumpTargetRef = useRef<JumpTarget | null>(null);
   const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null);
   const highlightClearTimerRef = useRef<number | null>(null);
   const [focusedNotificationDetail, setFocusedNotificationDetail] = useState<{
@@ -1160,6 +1171,8 @@ export default function App() {
   const [showConversationDialog, setShowConversationDialog] = useState(false);
   const [showParticipantsDialog, setShowParticipantsDialog] = useState(false);
   const [showChannelManageDialog, setShowChannelManageDialog] = useState(false);
+  const [streamAction, setStreamAction] = useState<StreamAction | null>(null);
+  const streamSyncSeq = useRef(0);
   const [showAgentInvitesModal, setShowAgentInvitesModal] = useState(false);
   const [showMarketplaceModal, setShowMarketplaceModal] = useState(false);
   const [stoppingChannelTurns, setStoppingChannelTurns] = useState(false);
@@ -1308,7 +1321,7 @@ export default function App() {
     };
 
     for (const event of visibleTimelineEvents) {
-      if (event.type === "message.created" || event.type === "agent.turn.failed") {
+      if (isChatEvent(event)) {
         flushTraceBuffer();
         items.push({ kind: "message", id: event.id, event });
       } else {
@@ -1469,6 +1482,10 @@ export default function App() {
     () => visibleChannels.filter((channel) => !channel.archivedAt),
     [visibleChannels]
   );
+  const streamsById = useMemo(() => new Map(visibleChannels.map((entry) => [entry.id, entry])), [visibleChannels]);
+  const messageStreams = useMemo(() => streamsByOrigin(activeChannelId, visibleChannels), [activeChannelId, visibleChannels]);
+  const streamChannel = activeChannelId ? streamsById.get(activeChannelId) : undefined;
+  const streamLabel = (entry: Channel) => channelLabel(entry, username);
   const archivedChannels = useMemo(
     () => visibleChannels.filter((channel) => Boolean(channel.archivedAt)),
     [visibleChannels]
@@ -1782,15 +1799,14 @@ export default function App() {
   function newestMessageTime(channelEvents: EventRow[]) {
     return channelEvents.reduce((newest, event) => {
       if (isHiddenUiActionMessage(event)) return newest;
-      if (event.type !== "message.created" && event.type !== "agent.turn.failed") return newest;
+      if (!isChatEvent(event)) return newest;
       return Math.max(newest, event.createdAt ?? 0);
     }, 0);
   }
 
   function newestTimelineEventTime(channelEvents: EventRow[]) {
     return channelEvents.reduce((newest, event) => {
-      if (isHiddenUiActionMessage(event)) return newest;
-      if (event.type !== "message.created" && !isTraceEvent(event)) return newest;
+      if (!isVisibleTimelineEvent(event)) return newest;
       return Math.max(newest, event.createdAt ?? 0);
     }, 0);
   }
@@ -1978,9 +1994,11 @@ export default function App() {
   async function loadMessageNotifications(options?: { initialize?: boolean }) {
     if (!authenticated) return;
     try {
-      const nextEvents = await apiJson<EventRow[]>(
-        "/api/events?type=message.created&limit=100&order=desc"
-      );
+      const [messages, inbound] = await Promise.all([
+        apiJson<EventRow[]>("/api/events?type=message.created&limit=100&order=desc"),
+        apiJson<EventRow[]>("/api/events?type=channel.event.created&limit=100&order=desc")
+      ]);
+      const nextEvents = [...messages, ...inbound.filter(slackMessage)];
       if (options?.initialize) {
         const nextSeen = { ...lastSeenByChannelRef.current };
         for (const event of nextEvents) {
@@ -1997,7 +2015,7 @@ export default function App() {
       for (const event of nextEvents) {
         if (!event.channelId || event.channelId === activeId) continue;
         if (isHiddenUiActionMessage(event)) continue;
-        const channel = channels.find((candidate) => candidate.id === event.channelId);
+        const channel = channelsRef.current.find((candidate) => candidate.id === event.channelId);
         if (channel?.archivedAt) continue;
         if ((event.createdAt ?? 0) > (lastSeenByChannelRef.current[event.channelId] ?? 0)) {
           nextCounts[event.channelId] = (nextCounts[event.channelId] ?? 0) + 1;
@@ -2100,19 +2118,20 @@ export default function App() {
     }
 
     const cacheableRealtimeEvent = isVisibleTimelineEvent(event);
+    if (needsStreamRefresh(event, channelsRef.current)) void syncStreams();
     if (cacheableRealtimeEvent) {
       updateCachedChannelEvents(eventChannelId, [event]);
     }
 
     const currentActiveId = activeChannelIdRef.current;
-    if (eventChannelId === currentActiveId && (event.type === "message.created" || isTraceEvent(event))) {
+    if (eventChannelId === currentActiveId && (isChatEvent(event) || isTraceEvent(event))) {
       const hiddenUiAction = isHiddenUiActionMessage(event);
       const shouldAutoScroll = isMessagesPanelNearBottom();
       if (!hiddenUiAction) {
         setEvents((current) => mergeEventsChronologically(current, [event]));
         if (event.type === "message.created") enqueueAgentVoicePlayback(event);
       }
-      if (event.type === "message.created" || event.type === "agent.turn.failed") {
+      if (isChatEvent(event)) {
         const eventCreatedAt = event.createdAt ?? 0;
         if (eventCreatedAt > 0) {
           lastSeenByChannelRef.current[eventChannelId] = Math.max(
@@ -2148,7 +2167,7 @@ export default function App() {
       return;
     }
 
-    if (event.type !== "message.created") return;
+    if (!isChatEvent(event) || event.type === "agent.turn.failed") return;
     if (isHiddenUiActionMessage(event)) return;
     if (eventChannelId === currentActiveId) return;
 
@@ -2191,14 +2210,20 @@ export default function App() {
     void loadShell();
   }, [authenticated, mustChangePassword]);
 
+  function cachedTimeline(channelId: string) {
+    // Live events can populate an unopened stream before its history has loaded.
+    return Object.hasOwn(hasOlderMessagesByChannelRef.current, channelId)
+      ? channelEventsCacheRef.current[channelId] : undefined;
+  }
+
   useEffect(() => {
     messageFetchSeqRef.current += 1;
     if (liveVoiceSessionIdRef.current && activeChannelIdRef.current !== activeChannelId) {
       void stopLiveVoice("channel_changed");
     }
     activeChannelIdRef.current = activeChannelId;
-    forceScrollToBottomOnLoadRef.current = Boolean(activeChannelId);
-    const cachedEvents = activeChannelId ? channelEventsCacheRef.current[activeChannelId] : undefined;
+    forceScrollToBottomOnLoadRef.current = Boolean(activeChannelId && pendingJumpTargetRef.current?.channelId !== activeChannelId);
+    const cachedEvents = activeChannelId ? cachedTimeline(activeChannelId) : undefined;
     loadingChannelIdRef.current = activeChannelId && !cachedEvents ? activeChannelId : null;
     setEvents(cachedEvents ?? []);
     setMessagesLoading(Boolean(activeChannelId && !cachedEvents));
@@ -2208,6 +2233,7 @@ export default function App() {
     setExpandedTraceEventId(null);
     setShowParticipantsDialog(false);
     setShowChannelManageDialog(false);
+    setStreamAction(null);
     setPendingAttachments([]);
     setShareValue("");
     setShareLinkCopied(false);
@@ -2385,13 +2411,13 @@ export default function App() {
       setEvents([]);
       return;
     }
-    const cachedEvents = channelEventsCacheRef.current[activeChannelId];
+    const cachedEvents = cachedTimeline(activeChannelId);
     if (wsConnected && cachedEvents) {
       markChannelSeen(activeChannelId, cachedEvents);
       setEvents(cachedEvents);
       setHasOlderMessages(Boolean(hasOlderMessagesByChannelRef.current[activeChannelId]));
       setMessagesLoading(false);
-      scrollMessagesToBottom("auto");
+      if (pendingJumpTargetRef.current?.channelId !== activeChannelId) scrollMessagesToBottom("auto");
       return;
     }
     void loadMessages(activeChannelId, {
@@ -2446,6 +2472,7 @@ export default function App() {
       wsRef.current = ws;
       ws.onopen = () => {
         setWsConnected(true);
+        if (wsReconnectAttemptRef.current) void syncStreams();
         wsReconnectAttemptRef.current = 0;
         for (const topic of wsSubscribedTopicsRef.current) {
           ws.send(JSON.stringify({ type: "subscribe", topic }));
@@ -2470,6 +2497,9 @@ export default function App() {
             | { type: "notification.created"; data?: unknown }
             | { type: "reply_draft"; data?: unknown };
           if (parsed.type === "event" && parsed.data) {
+            // Only use the permission-filtered org feed for inbound Slack messages.
+            // The usual event-id dedupe covers overlap with channel subscriptions.
+            if (parsed.topic === "org:events" && !slackMessage(parsed.data)) return;
             handleIncomingRealtimeEvent(parsed.data);
           } else if (parsed.type === "reply_draft") {
             const draftChannelId = (parsed.data as { channelId?: unknown } | undefined)?.channelId;
@@ -2517,6 +2547,8 @@ export default function App() {
     }
     for (const channel of visibleChannels) {
       desiredTopics.add(`channel:${channel.id}`);
+      // Slack creates threads silently, before we know their channel IDs.
+      if (channel.kind === "INTEGRATION_BRIDGE") desiredTopics.add("org:events");
     }
     const ws = wsRef.current;
     for (const topic of [...wsSubscribedTopicsRef.current]) {
@@ -2553,8 +2585,7 @@ export default function App() {
     };
   }, [authenticated, mustChangePassword, wsConnected, activeChannelId]);
 
-  function handleSelectNotification(item: NotificationItem) {
-    fetchedJumpEventIdsRef.current.delete(item.eventId);
+  function handleSelectNotification(item: JumpTarget) {
     setFocusedNotificationDetail(null);
     pendingJumpTargetRef.current = item;
     setPendingJumpTarget(item);
@@ -2615,12 +2646,12 @@ export default function App() {
       }, 4500);
       pendingJumpTargetRef.current = null;
       setPendingJumpTarget(null);
-      return;
     }
+  }, [pendingJumpTarget, activeChannelId, messagesLoading, events]);
 
-    if (fetchedJumpEventIdsRef.current.has(pendingJumpTarget.eventId)) return;
-    fetchedJumpEventIdsRef.current.add(pendingJumpTarget.eventId);
-
+  useEffect(() => {
+    if (!pendingJumpTarget || pendingJumpTargetRef.current !== pendingJumpTarget ||
+      activeChannelId !== pendingJumpTarget.channelId || messagesLoading || loadingChannelIdRef.current) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -2628,6 +2659,7 @@ export default function App() {
           `/api/events/${encodeURIComponent(pendingJumpTarget.eventId)}`,
         );
         if (cancelled || activeChannelIdRef.current !== pendingJumpTarget.channelId) return;
+        if (fetched.channelId && fetched.channelId !== pendingJumpTarget.channelId) throw new Error("Wrong channel");
         if (isVisibleTimelineEvent(fetched)) {
           let contextRows: EventRow[] = [];
           if (typeof fetched.createdAt === "number" && Number.isFinite(fetched.createdAt)) {
@@ -2684,13 +2716,14 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [pendingJumpTarget, activeChannelId, messagesLoading, events]);
+  }, [pendingJumpTarget, activeChannelId, messagesLoading]);
 
   useEffect(() => {
     if (!authenticated || mustChangePassword || wsConnected) return;
     const interval = window.setInterval(() => {
       const liveChannelId = activeChannelIdRef.current;
       if (liveChannelId) void loadMessages(liveChannelId);
+      void syncStreams();
       void loadMessageNotifications();
       setNotificationsRefreshSignal((n) => n + 1);
     }, 10000);
@@ -3040,6 +3073,54 @@ export default function App() {
       writePinnedChannelIds(next);
       return next;
     });
+  }
+
+  // A handoff may be created by another participant while the user is reading.
+  // Refresh the links without changing selection, history or composer state.
+  async function syncStreams() {
+    const seq = ++streamSyncSeq.current;
+    const viewer = userIdRef.current;
+    try {
+      const next = await apiJson<Channel[]>("/api/channels?includeArchived=1");
+      if (seq === streamSyncSeq.current && viewer === userIdRef.current) setChannels(next);
+    } catch {
+      // A link stays unavailable until the next successful refresh.
+    }
+  }
+
+  async function openCreatedStream(child: Channel) {
+    setStreamAction(null);
+    if (activeChannelIdRef.current !== activeChannelId) return;
+    let next = [...channelsRef.current.filter((entry) => entry.id !== child.id), child];
+    if (!child.name || child.canPost === undefined) {
+      try {
+        next = await apiJson<Channel[]>("/api/channels?includeArchived=1");
+      } catch {
+        setError("Stream created. Reload to open it.");
+        return;
+      }
+    }
+    if (activeChannelIdRef.current !== activeChannelId) return;
+    const entry = next.find((item) => item.id === child.id);
+    if (!entry || !channelVisibleToUserUi(entry, userId, username, viewerTeamIds)) {
+      setError("Stream created, but you do not have access to open it.");
+      return;
+    }
+    ++streamSyncSeq.current;
+    setChannels(next);
+    selectChannel(child.id, { channels: next });
+    // While disconnected the parent's handoff event may not have arrived yet.
+    if (activeChannelId) delete hasOlderMessagesByChannelRef.current[activeChannelId];
+  }
+
+  function openMergedStream(targetId: string) {
+    setStreamAction(null);
+    if (activeChannelIdRef.current !== activeChannelId) return;
+    if (activeChannelId === targetId) void loadMessages(targetId, { scrollToBottom: true });
+    else {
+      delete hasOlderMessagesByChannelRef.current[targetId];
+      selectChannel(targetId);
+    }
   }
 
   async function refreshChannels(nextActiveChannelId?: string | null) {
@@ -4720,8 +4801,26 @@ export default function App() {
               </svg>
             </button>
           </div>
+          {streamChannel && (
+            <StreamNav key={streamChannel.id} channel={streamChannel} channels={visibleChannels}
+              label={streamLabel} onAction={setStreamAction}
+              onOpen={(entry, eventId, origin) => {
+                if (!eventId) return selectChannel(entry.id);
+                handleSelectNotification({
+                  channelId: entry.id, eventId, channelName: streamLabel(entry),
+                  source: origin?.source, createdAt: origin?.createdAt ?? 0,
+                  preview: "The original message is no longer available."
+                });
+              }}
+            />
+          )}
         </header>
 
+        {streamChannel && streamAction && (
+          <StreamDialog channel={streamChannel} channels={visibleChannels} label={streamLabel}
+            action={streamAction} onClose={() => setStreamAction(null)}
+            onCreated={openCreatedStream} onMerged={openMergedStream} />
+        )}
         {error ? <div className="notice error">{error}</div> : null}
         {loading ? <div className="notice">Loading OrgOps...</div> : null}
         {focusedNotificationDetail ? (
@@ -4787,6 +4886,30 @@ export default function App() {
               </div>
             ) : (
               timelineItems.map((item) => {
+                const notice = item.kind === "message" && streamNotice(item.event);
+                if (item.kind === "message" && notice) {
+                  const linked = streamsById.get(notice.channelId);
+                  return (
+                    <article key={item.id} data-event-id={item.id}
+                      className={`stream-notice${highlightedEventId === item.id ? " message-highlighted" : ""}`}>
+                      <div>
+                        <strong>{sourceLabel(item.event.source)}</strong>
+                        {notice.label}
+                        {linked ? (
+                          <button type="button" onClick={() => selectChannel(linked.id)}>{streamLabel(linked)} ↗</button>
+                        ) : <span>Unavailable stream</span>}
+                        <time>{formatTime(item.event.createdAt)}</time>
+                        {linked && streamChannel && linked.parentChannelId === streamChannel.id &&
+                          item.event.type !== "channel.merged" && canMergeStream(linked, streamChannel) && (
+                          <button type="button" onClick={() => setStreamAction({ kind: "merge", source: linked, target: streamChannel })}>
+                            Merge results here
+                          </button>
+                        )}
+                      </div>
+                      {notice.summary && <p>{notice.summary}</p>}
+                    </article>
+                  );
+                }
                 if (item.kind === "message" && item.event.type === "agent.turn.failed") {
                   const event = item.event;
                   const rawText = turnFailureText(event);
@@ -4812,6 +4935,44 @@ export default function App() {
                 }
                 if (item.kind === "message") {
                   const event = item.event;
+                  const slack = slackMessage(event);
+                  const author = slack?.identity ?? sourceLabel(event.source);
+                  const timestamp = formatTime(messageDisplayTime(event));
+                  const meta = (
+                    <div className="message-meta">
+                      <strong><bdi>{author}</bdi></strong>
+                      {streamChannel && canWriteStream(streamChannel) && (!event.channelId || event.channelId === streamChannel.id) && (
+                        <button className="stream-message-action" type="button" title="Fork or split from this message"
+                          onClick={() => setStreamAction({
+                            kind: "fork", eventId: event.id, context: `Message by ${author} · ${timestamp}`
+                          })}>
+                          Fork / split
+                        </button>
+                      )}
+                      <span>{timestamp}</span>
+                    </div>
+                  );
+                  const linked = messageStreams.get(event.id);
+                  const links = linked && (
+                    <nav aria-label="Streams from this message" className="stream-nav message-streams">
+                      {linked.map((entry) => (
+                        <button key={entry.id} type="button" title={streamLabel(entry)} onClick={() => selectChannel(entry.id)}>
+                          ↳ {entry.forkKind === "thread" ? "Thread" : entry.forkKind === "split" ? "Handoff" : "Fork"} · {streamLabel(entry)}
+                          {unreadCounts[entry.id] ? ` (${unreadCounts[entry.id]} new)` : ""}
+                        </button>
+                      ))}
+                    </nav>
+                  );
+                  if (slack) {
+                    return (
+                      <article key={item.id} data-event-id={event.id}
+                        className={`message message-slack${highlightedEventId === event.id ? " message-highlighted" : ""}`}>
+                        {meta}
+                        <p dir="auto">{slack.text || "No message text"}</p>
+                        {links}
+                      </article>
+                    );
+                  }
                   const role = messageRole(event.source);
                   const allAttachments = parseMessageAttachments(event.payload);
                   const audioAttachments = allAttachments.filter((attachment) =>
@@ -4838,10 +4999,7 @@ export default function App() {
                       data-event-id={event.id}
                       key={item.id}
                     >
-                      <div className="message-meta">
-                        <strong>{sourceLabel(event.source)}</strong>
-                        <span>{formatTime(messageDisplayTime(event))}</span>
-                      </div>
+                      {meta}
                       {voiceMeta || audioAttachments.length > 0 ? (
                         <div className={`message-voice${voiceMeta?.status === "failed" ? " is-failed" : ""}`}>
                           <span className="message-voice-badge">
@@ -5041,6 +5199,7 @@ export default function App() {
                           </ul>
                         </div>
                       ) : null}
+                      {links}
                     </article>
                   );
                 }

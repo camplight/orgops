@@ -393,6 +393,9 @@ const coreEventShapes: EventShapeDefinition[] = [
           targetAgentName: z.string().min(1),
           text: z.string().min(1),
           startedAt: z.number().int(),
+          reason: z.enum(["agent_start", "runner_restart"]).optional(),
+          runnerId: z.string().min(1).optional(),
+          runnerSessionId: z.string().uuid().optional(),
         })
         .passthrough(),
     }),
@@ -409,6 +412,9 @@ const coreEventShapes: EventShapeDefinition[] = [
           targetAgentName: z.string().min(1),
           text: z.string().min(1),
           startedAt: z.number().int(),
+          reason: z.enum(["agent_start", "runner_restart"]).optional(),
+          runnerId: z.string().min(1).optional(),
+          runnerSessionId: z.string().uuid().optional(),
         })
         .passthrough(),
     }),
@@ -726,6 +732,28 @@ const coreEventShapes: EventShapeDefinition[] = [
         reason: z.string().optional(),
       })
       .passthrough(),
+  },
+  ...["channel.forked", "channel.split"].map((type): EventShapeDefinition => ({
+    type,
+    description: type === "channel.split" ? "Continue the topic in a child channel." : "Parallel child channel created.",
+    source: "core",
+    eventSchema: z.object({
+      channelId: z.string().min(1),
+      payload: z.object({
+        childChannelId: z.string().min(1),
+        name: z.string().min(1),
+        forkEventId: z.string().min(1).nullable(),
+      }),
+    }),
+  })),
+  {
+    type: "channel.merged",
+    description: "Summary of another channel's outcome, without replaying its history.",
+    source: "core",
+    eventSchema: z.object({
+      channelId: z.string().min(1),
+      payload: z.object({ sourceChannelId: z.string().min(1), summary: z.string().min(1).max(16384) }),
+    }),
   },
   {
     type: "channel.event.created",

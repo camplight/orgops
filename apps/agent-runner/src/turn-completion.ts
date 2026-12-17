@@ -17,6 +17,7 @@ const fallbackStatusSchema = z.enum([
 export type TurnCompletionStatus = z.infer<typeof fallbackStatusSchema>;
 export type TurnCompletionOutcome = {
   status: TurnCompletionStatus;
+  noReply?: boolean;
   message?: string;
   event?: Record<string, unknown>;
   retryAfterSeconds?: number;
@@ -65,6 +66,8 @@ export function completionFromJson(
   } = parsed;
   return {
     status: statusResult.data,
+    ...(parsed.noReply === true && statusResult.data === "WORK_FULLY_COMPLETE" &&
+      !parsed.type && !parsed.message ? { noReply: true } : {}),
     ...(typeof parsed.message === "string" && parsed.message.trim()
       ? { message: parsed.message.trim() }
       : {}),
@@ -80,6 +83,9 @@ const TEXT_STATUS_PATTERN =
 export function completionFromPlainText(
   rawText: string,
 ): TurnCompletionOutcome | null {
+  if (/^ORGOPS_TURN_STATUS:\s*NO_REPLY$/i.test(rawText.trim())) {
+    return { status: "WORK_FULLY_COMPLETE", noReply: true, source: "text" };
+  }
   const match = rawText.trim().match(TEXT_STATUS_PATTERN);
   if (!match) return null;
   const statusResult = fallbackStatusSchema.safeParse(match[1]?.toUpperCase());

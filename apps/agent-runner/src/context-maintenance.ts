@@ -70,6 +70,8 @@ function isMeaningfulEvent(event: Event): boolean {
   if (excludedPrefixes.some((prefix) => event.type.startsWith(prefix))) return false;
   if (
     event.type === "noop" ||
+    event.type === "channel.forked" ||
+    event.type === "channel.split" ||
     event.type === "event.deadlettered" ||
     event.source === "system:scheduler"
   ) {
@@ -77,6 +79,7 @@ function isMeaningfulEvent(event: Event): boolean {
   }
   const source = String(event.source ?? "");
   return (
+    event.type === "channel.merged" ||
     source.startsWith("human:") ||
     source.startsWith("agent:") ||
     (!source.startsWith("system:") && event.type.includes("."))
@@ -425,15 +428,17 @@ export async function refreshChannelRecentMemory(input: {
         input.channelId,
       );
     }
-    const emptyRecord = await upsertChannelMemoryRecord(input.apiFetch, "recent", {
-      agentName: input.agent.name,
-      channelId: input.channelId,
-      summaryText: "",
-      windowStartAt,
-      lastProcessedAt: 0,
-      expectedVersion: existing?.version ?? null,
-    });
-    return emptyRecord;
+    return upsertOrKeepNewer(
+      () => upsertChannelMemoryRecord(input.apiFetch, "recent", {
+        agentName: input.agent.name,
+        channelId: input.channelId,
+        summaryText: "",
+        windowStartAt,
+        lastProcessedAt: 0,
+        expectedVersion: storedExisting?.version ?? null,
+      }),
+      () => getChannelMemoryRecord(input.apiFetch, "recent", input.agent.name, input.channelId),
+    );
   }
   const windowSignature = buildRecentWindowSignature(meaningfulEvents);
   const cached = recentWindowCache.get(cacheKey);
@@ -504,7 +509,7 @@ export async function refreshChannelRecentMemory(input: {
         ...(processedEventId
           ? { lastProcessedEventId: processedEventId }
           : {}),
-        expectedVersion: existing?.version ?? null,
+        expectedVersion: storedExisting?.version ?? null,
       }),
     () =>
       getChannelMemoryRecord(input.apiFetch, "recent", input.agent.name, input.channelId),

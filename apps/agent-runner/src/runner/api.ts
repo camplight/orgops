@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { arch, hostname, release } from "node:os";
 import { ChannelRecord, isAgentSubscribed } from "../models/channel";
@@ -72,6 +73,7 @@ function writeRunnerIdToDisk(filePath: string, runnerId: string) {
 }
 
 export function createRunnerApi(deps: RunnerApiDeps) {
+  const runnerSessionId = randomUUID();
   async function apiFetch(path: string, init?: RequestInit) {
     const headers = new Headers(init?.headers);
     if (deps.runnerToken) headers.set("x-orgops-runner-token", deps.runnerToken);
@@ -316,6 +318,11 @@ export function createRunnerApi(deps: RunnerApiDeps) {
           ? "The agent runner restarted while you were running. Check if any of your long-running host processes need to be restarted; otherwise emit noop."
           : "You just started. Review your soul, memory, and current state, then decide your next action.",
         startedAt: Date.now(),
+        reason: restarted ? "runner_restart" : "agent_start",
+        runnerSessionId,
+        ...(deps.runnerState.registeredRunnerId
+          ? { runnerId: deps.runnerState.registeredRunnerId }
+          : {}),
       },
     });
   }

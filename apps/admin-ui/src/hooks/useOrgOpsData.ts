@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, apiJson, getApiHeaders } from "../api";
 import type {
   Agent,
@@ -214,20 +214,25 @@ export function useOrgOpsData(authenticated: boolean) {
     setProcessOutput((prev) => ({ ...prev, [id]: output }));
   }, []);
 
+  const eventsRequest = useRef(0);
+  const participantsRequest = useRef(0);
   const loadChannelEvents = useCallback(async (channelId: string) => {
+    const request = ++eventsRequest.current;
     const data = await apiJson<EventRow[]>(
       `/api/events?channelId=${encodeURIComponent(channelId)}&limit=200&order=desc`,
     );
     const chronological = data.slice().reverse();
-    setChannelEvents(chronological);
+    if (request === eventsRequest.current) setChannelEvents(chronological);
     return chronological;
   }, []);
 
   const loadChannelParticipants = useCallback(async (channelId: string) => {
+    const request = ++participantsRequest.current;
+    setChannelParticipants([]);
     const data = await apiJson<ChannelParticipant[]>(
       `/api/channels/${channelId}/participants`,
     );
-    setChannelParticipants(data);
+    if (request === participantsRequest.current) setChannelParticipants(data);
   }, []);
 
   return {
