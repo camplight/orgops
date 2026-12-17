@@ -39,6 +39,7 @@ function setup(
     trigger?: Partial<Event>;
     events?: Event[];
     replyDrafts?: boolean;
+    secrets?: Record<string, string>;
   } = {},
 ) {
   const emitted: Array<{
@@ -96,7 +97,7 @@ function setup(
       }),
       getChannelParticipationValidationError: async () => null,
       ensureLifecycleChannel: async () => "lifecycle",
-      getPackageSecretsEnv: async () => ({}),
+      getPackageSecretsEnv: async () => options.secrets ?? {},
     },
   });
   return {
@@ -141,6 +142,58 @@ const stopEvent = (triggerEventId = "trigger"): Event => ({
   source: "human:ana",
   channelId: "chat",
   payload: { targetAgentName: "tester", triggerEventId, requestedBy: "human:ana" },
+});
+
+describe("turn context providers", () => {
+  it.each([
+    ["OFF", null, false],
+    ["FULL_CHANNEL_EVENTS", null, true],
+    ["FULL_CHANNEL_EVENTS", "agent.context.cleared", false],
+    ["FULL_CHANNEL_EVENTS", "agent.context.compacted", false],
+  ] as const)("composes scoped reference data before the batch (%s, %s)", async (mode, boundary, includeHistory) => {
+    const request = vi.fn(async (_url: string | URL, _init: RequestInit) =>
+      Response.json({ context: "private-preference" }));
+    vi.stubGlobal("fetch", request);
+    vi.stubEnv("ORGOPS_CONTEXT_PROVIDERS", JSON.stringify([
+      { agentName: "tester", url: "https://example.test/context", tokenEnv: "APP_TOKEN" },
+    ]));
+    try {
+      const ctx = setup({
+        secrets: { APP_TOKEN: "test-secret" },
+        agentOverrides: { memoryContextMode: mode, emitAuditEvents: true },
+        fetch: (path) => {
+          if (path === "/api/channels") {
+            const participants = [{ subscriberType: "AGENT", subscriberId: "tester" }];
+            return Response.json([
+              { id: "chat", kind: "INTEGRATION_BRIDGE", parentChannelId: "parent", participants },
+              { id: "parent", participants },
+            ]);
+          }
+          if (boundary && path.includes("typePrefix=agent.context.")) {
+            return Response.json([{ id: "boundary", type: boundary, createdAt: 100 }]);
+          }
+        },
+      });
+      vi.mocked(generate).mockResolvedValueOnce({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","noReply":true}' });
+      await ctx.run();
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(ctx.apiFetch.mock.calls.some(([path]) => path === "/api/channels/chat/context")).toBe(false);
+      expect(JSON.parse(String(request.mock.calls[0]![1].body))).toEqual({
+        agentName: "tester", channelId: "chat", includeHistory,
+      });
+      const messages = vi.mocked(generate).mock.calls[0]![1];
+      const index = messages.findIndex(m => String(m.content).includes("private-preference"));
+      expect(index).toBeGreaterThan(0);
+      expect(messages[index]?.role).toBe("user");
+      expect(messages.slice(index + 1).some(m => String(m.content).includes("question"))).toBe(true);
+      expect(JSON.stringify(messages)).not.toContain("test-secret");
+      expect(JSON.stringify(ctx.emitted)).not.toContain("private-preference");
+      expect(JSON.stringify(ctx.emitted)).toContain("context provider data omitted");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe("CLASSIC deliberate silence", () => {
