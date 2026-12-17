@@ -520,6 +520,37 @@ describe("recurring schedules", () => {
     expect(invalid.status).toBe(400);
   });
 
+  it("keeps the timezone and next run when a patch omits them", async () => {
+    const { app, cookie } = await setup();
+    const create = await app.request("http://localhost/api/schedules", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({
+        channelId: "channel-1",
+        targetAgentName: "agent-a",
+        cronExpression: "0 8 * * *",
+        timezone: "Asia/Tokyo",
+        text: "daily report",
+      }),
+    });
+    expect(create.status).toBe(201);
+    const created = (await create.json()) as { id: string; nextFireAt: number };
+
+    for (const patch of [{ text: "updated report" }, { status: "PAUSED" }, { status: "ACTIVE" }]) {
+      const response = await app.request(`http://localhost/api/schedules/${created.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify(patch),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ...patch,
+        timezone: "Asia/Tokyo",
+        nextFireAt: created.nextFireAt,
+      });
+    }
+  });
+
   it("requires access to both the existing and proposed schedule target", async () => {
     const { app, orm, cookie } = await setup();
     const create = await app.request("http://localhost/api/schedules", {

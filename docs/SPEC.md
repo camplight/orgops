@@ -814,7 +814,7 @@ Presence events (bookkeeping only):
 
 - `POST /api/schedules`
 - `GET /api/schedules` (optional `channelId`)
-- `PATCH /api/schedules/:id` (including `status: ACTIVE|PAUSED`; optional version conflict check)
+- `PATCH /api/schedules/:id` (including `status: ACTIVE|PAUSED`; omitted fields keep their values; optional version conflict check)
 - `DELETE /api/schedules/:id`
 
 Schedule mutations require channel post permission; reads require channel view
