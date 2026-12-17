@@ -4,13 +4,13 @@ import { createRunnerState } from "./state";
 
 const originalFetch = globalThis.fetch;
 
-function createSubject() {
+function createSubject(runnerState = createRunnerState()) {
   return createRunnerApi({
     apiUrl: "http://localhost:8787",
     runnerToken: "test-token",
     heartbeatIntervalMs: 5_000,
     runnerIdFile: "/tmp/orgops-runner-id-test",
-    runnerState: createRunnerState(),
+    runnerState,
   });
 }
 
@@ -83,7 +83,7 @@ describe("runner receipt api", () => {
 
 describe("runner startup lifecycle events", () => {
   it("emits agent.lifecycle.started on initial start and agent.lifecycle.restarted on runner restart", async () => {
-    const postedEvents: Array<{ type: string; source: string; payload: { text: string; targetAgentName: string } }> = [];
+    const postedEvents: Array<{ type: string; source: string; payload: { text: string; targetAgentName: string; runnerSessionId: string; runnerId?: string } }> = [];
     globalThis.fetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
       const target = String(url);
       if (target.endsWith("/api/channels")) {
@@ -108,7 +108,9 @@ describe("runner startup lifecycle events", () => {
       return new Response("{}", { status: 200 });
     }) as unknown as typeof fetch;
 
-    const api = createSubject();
+    const runnerState = createRunnerState();
+    runnerState.registeredRunnerId = "runner-1";
+    const api = createSubject(runnerState);
     const agent = {
       name: "worker",
       workspacePath: "/tmp/worker",
@@ -124,13 +126,19 @@ describe("runner startup lifecycle events", () => {
     expect(postedEvents[0]).toMatchObject({
       type: "agent.lifecycle.started",
       source: "system:runner",
-      payload: { targetAgentName: "worker" },
+      payload: { targetAgentName: "worker", reason: "agent_start", runnerId: "runner-1" },
     });
     expect(postedEvents[1]).toMatchObject({
       type: "agent.lifecycle.restarted",
       source: "system:runner",
-      payload: { targetAgentName: "worker" },
+      payload: { targetAgentName: "worker", reason: "runner_restart", runnerId: "runner-1" },
     });
     expect(postedEvents[1]?.payload.text).toContain("runner restarted");
+    expect(postedEvents[0]?.payload.runnerSessionId).toEqual(expect.any(String));
+    expect(postedEvents[1]?.payload.runnerSessionId).toBe(postedEvents[0]?.payload.runnerSessionId);
+
+    await createSubject().emitStartupEvent(agent, { restarted: true });
+    expect(postedEvents[2]?.payload.runnerSessionId).not.toBe(postedEvents[0]?.payload.runnerSessionId);
+    expect(postedEvents[2]?.payload.runnerId).toBeUndefined();
   });
 });

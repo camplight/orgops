@@ -393,6 +393,9 @@ const coreEventShapes: EventShapeDefinition[] = [
           targetAgentName: z.string().min(1),
           text: z.string().min(1),
           startedAt: z.number().int(),
+          reason: z.enum(["agent_start", "runner_restart"]).optional(),
+          runnerId: z.string().min(1).optional(),
+          runnerSessionId: z.string().uuid().optional(),
         })
         .passthrough(),
     }),
@@ -409,6 +412,9 @@ const coreEventShapes: EventShapeDefinition[] = [
           targetAgentName: z.string().min(1),
           text: z.string().min(1),
           startedAt: z.number().int(),
+          reason: z.enum(["agent_start", "runner_restart"]).optional(),
+          runnerId: z.string().min(1).optional(),
+          runnerSessionId: z.string().uuid().optional(),
         })
         .passthrough(),
     }),
