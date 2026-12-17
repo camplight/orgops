@@ -12,6 +12,7 @@ import { createMaintenanceLoop } from "./maintenance-loop";
 import { stopAllRlmChildren } from "./rlm-process";
 import { createRunnerState } from "./runner/state";
 import { createRunnerApi } from "./runner/api";
+import { createPollScheduler } from "./runner/poll-scheduler";
 import {
   createRunnerSocketClient,
   type RunnerSocketWakeup,
@@ -119,6 +120,7 @@ const api = createRunnerApi({
   runnerState: state,
 });
 const cachedAgents = new Map<string, Agent>();
+const pendingRemovals = new Set<string>();
 const pendingSocketWakeups = new Map<string, Set<string>>();
 let fullPollRequested = true;
 let wakeResolver: (() => void) | null = null;
@@ -299,6 +301,10 @@ async function ensureWorkspace(agent: Agent) {
   agent.workspacePath = workspacePath;
 }
 
+function bootstrapKeyFor(agent: Agent) {
+  return agent.mode === "WRAPPED" ? JSON.stringify(agent.wrappedConfig ?? {}) : "classic";
+}
+
 async function pollAgent(
   agent: Agent,
   options: { onlyChannelIds?: Set<string> } = {},
@@ -346,10 +352,16 @@ async function pollAgent(
     });
     state.heartbeats.set(agent.name, now);
   }
-  const bootstrapKey =
-    (agent.mode ?? "CLASSIC") === "WRAPPED"
-      ? JSON.stringify(agent.wrappedConfig ?? {})
-      : "classic";
+  const bootstrapKey = bootstrapKeyFor(agent);
+  function stillCurrent() {
+    const latest = cachedAgents.get(agent.name);
+    return (
+      latest?.desiredState === "RUNNING" &&
+      !pendingRemovals.has(agent.name) &&
+      latest.assignedRunnerId === agent.assignedRunnerId &&
+      bootstrapKeyFor(latest) === bootstrapKey
+    );
+  }
   if (
     !state.bootstrappedAgents.has(agent.name) ||
     state.bootstrappedAgentKeys.get(agent.name) !== bootstrapKey
@@ -378,6 +390,8 @@ async function pollAgent(
       console.error(`failed to emit startup event for ${agent.name}`, error);
     }
   }
+  // The roster may have changed while wrapped startup was awaiting its handshake.
+  if (!stillCurrent()) return;
   if (
     (agent.mode ?? "CLASSIC") !== "WRAPPED" &&
     resolveAgentMemoryContextMode(agent) === "PER_CHANNEL_CROSS_CHANNEL"
@@ -469,38 +483,29 @@ async function pollAgent(
     bucket.push(event);
     pendingByChannel.set(channelId, bucket);
   }
+  if (!stillCurrent()) return;
   for (const channelEvents of pendingByChannel.values()) {
     channelEvents.sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
     channelLoopManager.enqueue(agent, channelEvents);
   }
 }
 
-async function processSocketWakeups() {
-  const wakeups = [...pendingSocketWakeups.entries()];
-  pendingSocketWakeups.clear();
-  for (const [agentName, channelIds] of wakeups) {
-    const agent = cachedAgents.get(agentName);
-    if (!agent) {
-      fullPollRequested = true;
-      continue;
-    }
-    await pollAgent(agent, { onlyChannelIds: channelIds });
-  }
+async function removeAgent(agentName: string) {
+  state.heartbeats.delete(agentName);
+  state.bootstrappedAgents.delete(agentName);
+  state.bootstrappedAgentKeys.delete(agentName);
+  clearAgentIntentWatch(state.intentWatch, agentName);
+  maintenanceLoop.clearAgent(agentName);
+  turnCancellations.cancelAgent(agentName);
+  await realtimeVoice.endAgentCalls(agentName, "agent_removed");
+  await stopWrappedAgentRuntime(agentName);
 }
 
-async function reconcileRemovedAgents(activeAgents: Agent[]) {
-  const activeNames = new Set(activeAgents.map((agent) => agent.name));
-  for (const agentName of [...state.bootstrappedAgents]) {
-    if (activeNames.has(agentName)) continue;
-    state.heartbeats.delete(agentName);
-    state.bootstrappedAgents.delete(agentName);
-    state.bootstrappedAgentKeys.delete(agentName);
-    clearAgentIntentWatch(state.intentWatch, agentName);
-    maintenanceLoop.clearAgent(agentName);
-    turnCancellations.cancelAgent(agentName);
-    await realtimeVoice.endAgentCalls(agentName, "agent_removed");
-    await stopWrappedAgentRuntime(agentName);
-  }
+async function pollOrRemoveAgent(agentName: string, onlyChannelIds?: Set<string>) {
+  // Even if the name reappears during a slow startup, clean up the old runtime first.
+  if (pendingRemovals.delete(agentName)) await removeAgent(agentName);
+  const agent = cachedAgents.get(agentName);
+  if (agent) await pollAgent(agent, { onlyChannelIds });
 }
 
 function summarizeError(error: unknown) {
@@ -554,6 +559,9 @@ export async function loop() {
   }
 
   runnerSocket.start();
+  const polls = createPollScheduler(pollOrRemoveAgent, (agentName, error) => {
+    console.error("runner.poll_agent_failed", { agentName, ...summarizeError(error) });
+  });
   let nextFallbackPollAt = 0;
   let orphanedTurnsReconciled = false;
 
@@ -572,17 +580,22 @@ export async function loop() {
             agents,
           );
         }
+        const previousNames = [...cachedAgents.keys()];
         cachedAgents.clear();
         for (const agent of agents) cachedAgents.set(agent.name, agent);
-        await reconcileRemovedAgents(agents);
-        const results = await Promise.allSettled(agents.map(async (agent) => pollAgent(agent)));
-        for (const result of results) {
-          if (result.status === "rejected") {
-            console.error("runner.poll_agent_failed", summarizeError(result.reason));
+        for (const name of previousNames) {
+          if (!cachedAgents.has(name)) {
+            pendingRemovals.add(name);
+            polls.schedule(name);
           }
         }
+        for (const agent of agents) polls.schedule(agent.name);
       }
-      await processSocketWakeups();
+      for (const [name, channels] of pendingSocketWakeups) {
+        if (cachedAgents.has(name)) polls.schedule(name, channels);
+        else fullPollRequested = true;
+      }
+      pendingSocketWakeups.clear();
       if (cachedAgents.size > 0) {
         await workspacePublicationSync.sync([...cachedAgents.values()]);
       }
@@ -596,6 +609,7 @@ export async function loop() {
   }
 
   runnerSocket.stop();
+  await polls.close();
   process.off("SIGINT", onSigint);
   process.off("SIGTERM", onSigterm);
   await drainRunner(

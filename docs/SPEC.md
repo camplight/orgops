@@ -968,7 +968,11 @@ so realtime webhook push works without manually configuring reverse credentials.
 
 Runner loop:
 
-1. Poll agents from API.
+1. Poll agents from API. Fallback polls and socket wakeups run independently
+   across agents, so a slow wrapped startup does not delay another agent's
+   wakeups. Each agent has one active poll and at most one pending follow-up.
+   Channel wakeups merge, and a pending full poll covers all channels. Removal
+   cleanup runs after the agent's active poll, before any subsequent restart.
 2. Register runner identity at API on startup and persist stable runner ID locally.
 3. Select only agents assigned to this runner ID.
 4. For each `desired_state=RUNNING` agent:
