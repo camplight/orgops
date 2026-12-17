@@ -160,6 +160,12 @@ function normalizeToolsForSdk(tools?: Record<string, LlmTool>) {
         // AI SDK v6 uses inputSchema; keep backwards compatibility with parameters.
         inputSchema: (tool as { inputSchema?: unknown }).inputSchema ?? tool.parameters,
         execute: tool.execute,
+        // SDK response history is reused by correction/finalization calls. Its
+        // JSON schema rejects nested undefined values from optional tool fields.
+        toModelOutput: ({ output }: { output: unknown }) =>
+          typeof output === "string"
+            ? { type: "text" as const, value: output }
+            : { type: "json" as const, value: JSON.parse(JSON.stringify(output) ?? "null") },
       },
     ])
   ) as Record<string, any>;

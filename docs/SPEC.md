@@ -1022,6 +1022,12 @@ Shutdown behavior:
   groups get SIGTERM, then SIGKILL after 1.5 s, at once, including children left running after
   their shell exited
 
+AI SDK tool results are converted to JSON-safe model outputs before being stored
+in response history. Optional object fields with `undefined` values are omitted,
+undefined array entries become null, and string results remain text. This preserves
+valid tool history when a correction or finalization call reuses it; the original
+tool result is not mutated.
+
 ## Runner Tooling
 
 Current tool families exposed to models:
