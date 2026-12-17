@@ -183,6 +183,10 @@ export type Thread = {
 export type Channel = {
   id: string;
   name: string;
+  parentChannelId?: string | null;
+  forkEventId?: string | null;
+  forkKind?: "fork" | "split" | "thread" | null;
+  canPost?: boolean;
   description?: string;
   metadata?: Record<string, unknown> | null;
   visibility?: "PUBLIC" | "PRIVATE";

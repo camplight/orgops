@@ -16,6 +16,9 @@ export type Channel = {
   visibility?: "PUBLIC" | "PRIVATE";
   ownerHumanId?: string | null;
   archivedAt?: number | null;
+  parentChannelId?: string | null;
+  forkEventId?: string | null;
+  forkKind?: "fork" | "split" | "thread" | null;
   participants?: ChannelParticipant[];
   shares?: ChannelShare[];
   canPost?: boolean;

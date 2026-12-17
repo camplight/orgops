@@ -7,6 +7,8 @@ import { apiFetch, apiJson, getApiHeaders } from "./api";
 import { apiUrl } from "./config";
 import { AppLayout } from "./components/layout";
 import { LoginForm } from "./components/auth";
+import { isStreamEvent } from "./components/Streams";
+import { isSlackBridge, shouldDiscoverThread, slackInbound } from "./utils/slackChat";
 import { DashboardDrawers } from "./components/drawers/DashboardDrawers";
 import {
   DashboardScreen,
@@ -72,10 +74,6 @@ function isDirectMessageChannel(channel: { kind?: string; directParticipantKey?:
     channel.kind === "AGENT_AGENT_DM" ||
     channel.kind === "DIRECT_GROUP"
   );
-}
-
-function isSlackBridgeChannel(channel: { kind?: string }) {
-  return channel.kind === "INTEGRATION_BRIDGE";
 }
 
 function isAgentLifecycleChannel(channel: { name?: string }) {
@@ -297,6 +295,13 @@ export default function App() {
     if (eventMatchesChatTarget(event)) {
       setChatEvents((prev) => upsertEvent(prev, event));
     }
+    if (isStreamEvent(event) || shouldDiscoverThread(event, data.channels)) {
+      void data.refreshChannels();
+    }
+    if (activeScreen === "channels" && activeChannelId && event.channelId === activeChannelId &&
+        (isStreamEvent(event) || slackInbound(event))) {
+      void data.loadChannelEvents(activeChannelId);
+    }
     if (
       event.type === "process.started" ||
       event.type === "process.output" ||
@@ -308,6 +313,10 @@ export default function App() {
     scheduleDashboardEventsRealtimeRefresh();
   }, [
     appliedEventFilters,
+    activeScreen,
+    activeChannelId,
+    data.refreshChannels,
+    data.loadChannelEvents,
     data.channels,
     data.setEvents,
     eventMatchesChatTarget,
@@ -371,7 +380,7 @@ export default function App() {
     onDashboardChanged: scheduleDashboardDataRealtimeRefresh,
     onReplyDraft: handleReplyDraft,
     onDisconnect: handleWsDisconnect,
-    activeChannelId,
+    activeChannelId: activeScreen === "chat" ? activeChatTarget?.id ?? null : activeChannelId,
     activeProcessId
   });
 
@@ -412,11 +421,15 @@ export default function App() {
     []
   );
 
+  const latestChatRequest = useRef(0);
+  const chatSelection = useRef(0);
   const loadChatEventsForTarget = useCallback(
     async (target: ChatTarget) => {
+      const request = ++latestChatRequest.current;
       const params = new URLSearchParams();
       params.set("channelId", target.id);
-      return fetchAllEvents(params);
+      const list = await fetchAllEvents(params);
+      if (request === latestChatRequest.current) setChatEvents(list);
     },
     [fetchAllEvents]
   );
@@ -503,7 +516,7 @@ export default function App() {
       if (screen === "chat") {
         data.refreshChannels();
         if (activeChatTarget) {
-          loadChatEventsForTarget(activeChatTarget).then(setChatEvents);
+          void loadChatEventsForTarget(activeChatTarget);
         }
       }
       if (screen === "processes") data.refreshProcesses();
@@ -530,21 +543,24 @@ export default function App() {
 
   const handleSelectChatTarget = useCallback(
     async (value: string) => {
-      const [kind, id] = value.split(":", 2);
+      const kind = value.split(":", 1)[0];
+      const id = value.slice(kind.length + 1);
       if (!id || (kind !== "agent" && kind !== "channel")) return;
+      const selection = ++chatSelection.current;
       const channelId = kind === "channel" ? id : await ensureDirectChannel(id);
+      if (selection !== chatSelection.current) return;
       const nextTarget: ChatTarget = { kind: "channel", id: channelId };
       setActiveChatSelectionId(value);
-      setActiveChannelId(channelId);
+      setChatEvents([]);
       setActiveChatTarget(nextTarget);
-      const list = await loadChatEventsForTarget(nextTarget);
-      setChatEvents(list);
+      await loadChatEventsForTarget(nextTarget);
     },
     [ensureDirectChannel, loadChatEventsForTarget]
   );
 
   const handleSendMessage = useCallback(async (input?: { attachments?: ChatAttachment[] }) => {
     if (!activeChatTarget) return;
+    const selection = chatSelection.current;
     const attachments = input?.attachments ?? [];
     const trimmedText = messageText.trim();
     if (!trimmedText && attachments.length === 0) return;
@@ -565,9 +581,9 @@ export default function App() {
         channelId: activeChatTarget.id
       })
     });
+    if (selection !== chatSelection.current) return;
     setMessageText("");
-    const list = await loadChatEventsForTarget(activeChatTarget);
-    setChatEvents(list);
+    await loadChatEventsForTarget(activeChatTarget);
   }, [
     activeChatTarget,
     messageText,
@@ -577,12 +593,12 @@ export default function App() {
 
   const handleClearChatMessages = useCallback(async () => {
     if (!activeChatTarget) return;
+    const selection = chatSelection.current;
     await apiFetch(`/api/channels/${activeChatTarget.id}/messages`, {
       method: "DELETE",
       headers: getApiHeaders()
     });
-    const list = await loadChatEventsForTarget(activeChatTarget);
-    setChatEvents(list);
+    if (selection === chatSelection.current) await loadChatEventsForTarget(activeChatTarget);
   }, [activeChatTarget, loadChatEventsForTarget]);
 
   const handleApplyEventFilters = useCallback(async (nextFilters?: EventFilters) => {
@@ -1175,6 +1191,7 @@ export default function App() {
 
       {activeScreen === "channels" && (
         <ChannelsScreen
+          refreshChannels={data.refreshChannels}
           agents={data.agents}
           humans={data.humans}
           teams={data.teams}
@@ -1353,6 +1370,8 @@ export default function App() {
 
       {activeScreen === "chat" && (
         <ChatScreen
+          channels={data.channels}
+          refreshChannels={data.refreshChannels}
           targetOptions={[
             ...data.agents
               .filter(
@@ -1372,13 +1391,16 @@ export default function App() {
             ...data.channels
               .filter(
                 (channel) =>
+                  activeChatSelectionId === `channel:${channel.id}` ||
                   !isDirectMessageChannel(channel) &&
-                  !isSlackBridgeChannel(channel) &&
+                  (channel.kind !== "INTEGRATION_BRIDGE" || isSlackBridge(channel)) &&
                   !isAgentLifecycleChannel(channel)
               )
               .map((channel) => ({
                 id: `channel:${channel.id}`,
-                label: `${channel.visibility === "PRIVATE" ? "Private" : "Public"} Channel: ${
+                label: `${channel.visibility === "PRIVATE" ? "Private" : "Public"} ${
+                  isSlackBridge(channel) ? (channel.forkKind === "thread" ? "Slack thread" : "Slack channel") : "Channel"
+                }: ${
                   channel.name
                 }`,
                 meta: channel.description ?? undefined,
@@ -1407,6 +1429,13 @@ export default function App() {
 
       {activeScreen === "events" && (
         <EventsScreen
+          streamNavigation={{
+            refreshChannels: data.refreshChannels,
+            open: (id) => {
+              setActiveChannelId(id);
+              setActiveScreen("channels");
+            }
+          }}
           events={data.events}
           channels={data.channels}
           eventTypes={data.eventTypes}

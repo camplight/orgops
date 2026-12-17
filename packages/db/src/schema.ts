@@ -1,5 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnySQLiteColumn,
+  check,
   index,
   integer,
   primaryKey,
@@ -292,10 +294,20 @@ export const channels = sqliteTable("channels", {
   visibility: text("visibility").notNull().default(CHANNEL_VISIBILITY.PUBLIC),
   owner_human_id: text("owner_human_id"),
   kind: text("kind").notNull().default(CHANNEL_KINDS.GROUP),
+  parent_channel_id: text("parent_channel_id").references((): AnySQLiteColumn => channels.id, { onDelete: "set null" }),
+  fork_event_id: text("fork_event_id").references(() => events.id, { onDelete: "set null" }),
+  fork_kind: text("fork_kind", { enum: ["fork", "split", "thread"] }),
+  thread_ts: text("thread_ts"),
   direct_participant_key: text("direct_participant_key"),
   created_at: integer("created_at").notNull(),
   archived_at: integer("archived_at")
 }, (table) => ({
+  checkForkKind: check("check_channels_fork_kind", sql`${table.fork_kind} IN ('fork', 'split', 'thread')`),
+  idxChannelsParent: index("idx_channels_parent").on(table.parent_channel_id),
+  idxChannelsForkEvent: index("idx_channels_fork_event").on(table.fork_event_id),
+  uidxChannelsParentThread: uniqueIndex("uidx_channels_parent_thread")
+    .on(table.parent_channel_id, table.thread_ts)
+    .where(sql`${table.thread_ts} IS NOT NULL`),
   uidxChannelsDirectKey: uniqueIndex("uidx_channels_direct_participant_key")
     .on(table.direct_participant_key)
     .where(sql`${table.direct_participant_key} IS NOT NULL`)

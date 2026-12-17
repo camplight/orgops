@@ -3,12 +3,14 @@ import type { Agent, Channel, ChannelParticipant, EventRow, Human, Team } from "
 import { Button, Card, Input, Select } from "../components/ui";
 import { useEscapeKey } from "../hooks/useEscapeKey";
 import { formatTimestamp } from "../utils/formatTimestamp";
+import { BranchEvent, StreamOutcome, StreamPanel } from "../components/Streams";
 
 type ChannelsScreenProps = {
   agents: Agent[];
   humans: Human[];
   teams: Team[];
   channels: Channel[];
+  refreshChannels: () => Promise<void>;
   channelEvents: EventRow[];
   channelParticipants: ChannelParticipant[];
   activeChannelId: string | null;
@@ -32,7 +34,8 @@ export function ChannelsScreen({
   humans,
   teams,
   channels,
-  channelEvents,
+  channelEvents: allEvents,
+  refreshChannels,
   channelParticipants,
   activeChannelId,
   onSelectChannel,
@@ -63,6 +66,7 @@ export function ChannelsScreen({
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selectedChannel = channels.find((channel) => channel.id === activeChannelId) ?? null;
+  const channelEvents = allEvents.filter((event) => event.channelId === activeChannelId);
   const selectedEvent = channelEvents.find((event) => event.id === selectedEventId) ?? null;
   const publicChannels = channels.filter((channel) => channel.visibility !== "PRIVATE");
   const privateChannels = channels.filter((channel) => channel.visibility === "PRIVATE");
@@ -84,7 +88,13 @@ export function ChannelsScreen({
 
   useEffect(() => {
     setSelectedEventId(null);
-  }, [activeChannelId]);
+    setError(null);
+    if (!activeChannelId) return;
+    let current = true;
+    Promise.all([loadChannelEvents(activeChannelId), loadChannelParticipants(activeChannelId)])
+      .catch(() => { if (current) setError("Could not load channel details."); });
+    return () => { current = false; };
+  }, [activeChannelId, loadChannelEvents, loadChannelParticipants]);
 
   const formatParticipantLabel = (participant: ChannelParticipant) => {
     if (participant.subscriberType === "HUMAN") {
@@ -108,9 +118,8 @@ export function ChannelsScreen({
 
   const handleChannelClick = (id: string) => {
     onSelectChannel(id);
-    loadChannelEvents(id);
-    loadChannelParticipants(id);
   };
+  const stream = selectedChannel && { channels, channel: selectedChannel, refreshChannels, open: handleChannelClick };
 
   const handleSubscribe = async () => {
     setError(null);
@@ -266,7 +275,12 @@ export function ChannelsScreen({
           {renderVisibilityBadge(channel)}
         </td>
         <td className="whitespace-nowrap px-2 py-2 text-slate-200">
-          {channel.name}
+          <button className="hover:underline">{channel.name}</button>
+          {channel.parentChannelId && (
+            <div className="text-xs text-sky-300">
+              ↳ {channel.forkKind ?? "branch"} from {channels.find((row) => row.id === channel.parentChannelId)?.name ?? "unavailable stream"}
+            </div>
+          )}
         </td>
         <td className="max-w-[520px] px-2 py-2 text-slate-400">
           {channelSubtitle(channel)}
@@ -506,7 +520,8 @@ export function ChannelsScreen({
             </div>
           </div>
 
-          <div className="grid min-h-0 flex-1 gap-4 overflow-auto px-4 py-4 lg:grid-cols-2">
+          <div key={activeChannelId} className="grid min-h-0 flex-1 content-start gap-4 overflow-auto px-4 py-4 lg:grid-cols-2">
+            {stream && <div className="min-w-0 lg:col-span-2"><StreamPanel {...stream} /></div>}
             <div className="space-y-4">
               <div className="space-y-3 rounded border border-slate-800 bg-slate-950 p-3">
                 <h3 className="text-sm text-slate-300">Add Participant</h3>
@@ -587,15 +602,16 @@ export function ChannelsScreen({
               </div>
             </div>
 
-            <div className="space-y-2 rounded border border-slate-800 bg-slate-950 p-3">
+            <div className="min-w-0 space-y-2 rounded border border-slate-800 bg-slate-950 p-3">
               <h3 className="text-sm text-slate-300">Channel Events</h3>
-              <div className="max-h-full space-y-2 overflow-auto pr-1 text-sm">
+              <div className="max-h-[55vh] space-y-2 overflow-auto pr-1 text-sm">
                 {selectedChannel ? (
-                  channelEvents.map((event) => (
+                  channelEvents.slice().reverse().map((event) => (
+                    <div key={event.id} className="space-y-1 border-b border-slate-800 pb-2">
+                    <StreamOutcome channels={channels} open={handleChannelClick} event={event} />
                     <button
-                      key={event.id}
                       type="button"
-                      className="w-full border-b border-slate-800 pb-2 text-left hover:bg-slate-900/40"
+                      className="w-full text-left hover:bg-slate-900/40"
                       onClick={() => setSelectedEventId(event.id)}
                     >
                       <div className="text-slate-300">{event.type}</div>
@@ -603,6 +619,8 @@ export function ChannelsScreen({
                         {event.source} • {formatTimestamp(event.createdAt)}
                       </div>
                     </button>
+                    {stream && <BranchEvent {...stream} event={event} />}
+                    </div>
                   ))
                 ) : (
                   <div className="text-sm text-slate-500">Select a channel to view events.</div>
@@ -651,6 +669,8 @@ export function ChannelsScreen({
 
               {selectedEvent ? (
                 <div className="min-h-0 flex-1 space-y-3 overflow-auto px-4 py-4 text-sm">
+                  {stream && <BranchEvent {...stream} event={selectedEvent} />}
+                  <StreamOutcome channels={channels} open={handleChannelClick} event={selectedEvent} />
                   <div className="rounded border border-slate-800 bg-slate-950 p-3">
                     <div className="text-xs uppercase tracking-wide text-slate-500">Type</div>
                     <div className="mt-1 text-slate-200">{selectedEvent.type}</div>
