@@ -70,6 +70,8 @@ function isMeaningfulEvent(event: Event): boolean {
   if (excludedPrefixes.some((prefix) => event.type.startsWith(prefix))) return false;
   if (
     event.type === "noop" ||
+    event.type === "channel.forked" ||
+    event.type === "channel.split" ||
     event.type === "event.deadlettered" ||
     event.source === "system:scheduler"
   ) {
@@ -77,6 +79,7 @@ function isMeaningfulEvent(event: Event): boolean {
   }
   const source = String(event.source ?? "");
   return (
+    event.type === "channel.merged" ||
     source.startsWith("human:") ||
     source.startsWith("agent:") ||
     (!source.startsWith("system:") && event.type.includes("."))

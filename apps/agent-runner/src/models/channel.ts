@@ -7,6 +7,10 @@ export type ChannelRecord = {
   id: string;
   name?: string;
   kind?: string;
+  visibility?: string;
+  parentChannelId?: string | null;
+  forkEventId?: string | null;
+  forkKind?: "fork" | "split" | "thread" | null;
   description?: string;
   metadata?: Record<string, unknown> | null;
   participants?: ChannelParticipant[];

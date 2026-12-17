@@ -4,6 +4,7 @@ import { createWrapExecute, toolDefToLlmTool, type ToolDef } from "./types";
 import { shellToolDefs, execute as executeShell } from "./shell";
 import { fsToolDefs, execute as executeFs } from "./fs";
 import { eventsToolDefs, execute as executeEvents } from "./events";
+import { channelToolDefs, execute as executeChannels } from "./channels";
 import { memoryToolDefs, execute as executeMemory } from "./memory";
 import { agentsToolDefs, execute as executeAgents } from "./agents";
 import type { ExecuteContext, RunnerToolDeps } from "./types";
@@ -13,6 +14,7 @@ const builtinToolDefs: ToolDef[] = [
   ...shellToolDefs,
   ...fsToolDefs,
   ...eventsToolDefs,
+  ...channelToolDefs,
   ...agentsToolDefs,
   ...memoryToolDefs,
 ];
@@ -65,6 +67,7 @@ export async function executeTool(
   if (tool.startsWith("shell_")) return executeShell(ctx, tool, args);
   if (tool.startsWith("fs_")) return executeFs(ctx, tool, args);
   if (tool.startsWith("events_")) return executeEvents(ctx, tool, args);
+  if (tool.startsWith("channels_")) return executeChannels(ctx, tool, args);
   if (tool.startsWith("agents_")) return executeAgents(ctx, tool, args);
   if (tool.startsWith("memory_")) return executeMemory(ctx, tool, args);
 

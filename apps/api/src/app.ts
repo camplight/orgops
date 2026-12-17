@@ -581,7 +581,7 @@ export function createApp(config: AppConfig = {}) {
     eventObservers.add(observer);
   }
 
-  function insertEvent(input: any) {
+  function insertEvent(input: any, writeRelatedRows?: () => void) {
     const resolveRecipientAgents = (): string[] => {
       const recipients = new Set<string>();
 
@@ -667,6 +667,8 @@ export function createApp(config: AppConfig = {}) {
     }
     try {
       const writeRows = db.transaction(() => {
+        // Commit related changes with the event before notifying any listeners.
+        writeRelatedRows?.();
         orm
           .insert(schema.events)
           .values({
@@ -842,7 +844,7 @@ export function createApp(config: AppConfig = {}) {
     transferToPeer,
   });
 
-  registerCollabRoutes(app as any, { orm, jsonResponse, access });
+  registerCollabRoutes(app as any, { orm, jsonResponse, access, requireAuth, insertEvent, eventRowToApi });
 
   registerEventsRoutes(app as any, {
     orm,

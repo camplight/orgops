@@ -89,7 +89,7 @@ function setup(
       emitEvent: async (event) => {
         emitted.push(event as { type?: string; payload?: Record<string, unknown> });
       },
-      listChannels: async () => [],
+      listChannels: async () => (await apiFetch("/api/channels")).json(),
       getChannelRecord: async () => ({
         id: "chat",
         participants: [{ subscriberType: "AGENT", subscriberId: "tester" }],
@@ -141,6 +141,67 @@ const stopEvent = (triggerEventId = "trigger"): Event => ({
   source: "human:ana",
   channelId: "chat",
   payload: { targetAgentName: "tester", triggerEventId, requestedBy: "human:ana" },
+});
+
+describe("CLASSIC deliberate silence", () => {
+  it("bounds channel enrichment and distinguishes participation from subscription", async () => {
+    const participants = [{ subscriberType: "AGENT", subscriberId: "tester" }];
+    const ctx = setup({
+      agentOverrides: { memoryContextMode: "FULL_CHANNEL_EVENTS" },
+      pendingEventBatches: [[], [{ ...trigger, id: "prior", source: "agent:tester", createdAt: 1 }], []],
+      fetch: (path) => {
+        if (path === "/api/channels") return Response.json([
+          { id: "chat", parentChannelId: "root", forkKind: "thread", participants, metadata: { large: "z".repeat(50000) } },
+          { id: "root", participants },
+          { id: "private-sibling", parentChannelId: "root", visibility: "PRIVATE" },
+        ]);
+        if (path === "/api/channels/chat/context") {
+          return Response.json({ origin: { id: "origin-event", channelId: "root", payload: { text: "y".repeat(50000) } } });
+        }
+      },
+      trigger: {
+        type: "channel.event.created", source: "channel:slack:tester",
+        payload: { channel: { provider: "slack", threadId: "thread-1" }, data: { mentioned: false, channelType: "im" } },
+      },
+    });
+    vi.mocked(generate).mockImplementationOnce(async (_model, messages) => {
+      const prompt = messages.map(({ content }) => String(content)).join("\n");
+      expect(prompt).toContain('"priorParticipationInLoadedHistory":true');
+      expect(prompt).toContain('"mentioned":false,"channelType":"im","direct":true,"threadId":"thread-1"');
+      expect(prompt).toContain("origin-event");
+      expect(prompt).not.toContain("private-sibling");
+      expect(prompt).not.toContain("z".repeat(1000));
+      expect(prompt).not.toContain("y".repeat(1000));
+      return { text: "", toolCalls: [{ toolName: "noop" }] };
+    });
+    await ctx.run();
+  });
+
+  it.each([
+    ["json", '{"turnStatus":"WORK_FULLY_COMPLETE","noReply":true}'],
+    ["plain-text", "ORGOPS_TURN_STATUS: NO_REPLY"],
+  ] as const)("ends %s human turns without a corrective attempt or fallback", async (replyContract, text) => {
+    const ctx = setup({ agentOverrides: { modelCapabilities: { replyContract } } });
+    vi.mocked(generate).mockImplementationOnce(async (_model, _messages, options) => {
+      expect(options?.tools?.noop).toBeDefined();
+      expect(options?.tools?.noop?.execute).toBeUndefined();
+      return { text, toolCalls: [], toolResults: [] };
+    });
+    await ctx.run();
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(ctx.emitted.some((event) => event.type === "message.created")).toBe(false);
+    expect(ctx.emitted.at(-1)).toMatchObject({ type: "agent.turn.completed", payload: { noReply: true } });
+  });
+
+  it("still handles a late request after deciding to stay silent", async () => {
+    const ctx = setup({ pendingEventBatches: [[{ ...trigger, id: "late" }]] });
+    vi.mocked(generate)
+      .mockResolvedValueOnce({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","noReply":true}' })
+      .mockResolvedValueOnce({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","message":"answer"}' });
+    expect(await ctx.run()).toEqual({ handledEventIds: ["trigger", "late"] });
+    expect(ctx.emitted.filter((event) => event.type === "message.created"))
+      .toMatchObject([{ payload: { text: "answer" } }]);
+  });
 });
 
 describe("CLASSIC turn cancellation", () => {

@@ -30,6 +30,8 @@ function makeTempStatePath(name = "state.json"): string {
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -385,14 +387,27 @@ describe("Slack socket-listen native thinking indicator lifecycle", () => {
       status: "is running a command...",
     });
 
-    // 3. Agent posts reply + turn completes -> reply goes to the active thread_ts and clears active thread
+    // 3. Parent event ties the reply to the same thread as the status.
     clock = 15_000;
     await pollOutboundMessages("worker1", "xoxb-test", store, {
+      getEvent: async (id) => ({
+        id,
+        type: "channel.event.created",
+        channelId: "ch-slack-dm",
+        source: "channel:slack:worker1",
+        payload: {
+          channel: {
+            provider: "slack", connection: "worker1", workspaceId: "T123",
+            spaceId: "D456", messageId: "1710000000.000400",
+          },
+        },
+      }),
       listEventsAfter: async (type) =>
         type === "message.created"
           ? [
               {
                 id: "ev-reply-1",
+                parentEventId: "ev-inbound",
                 type: "message.created",
                 source: "agent:worker1",
                 channelId: "ch-slack-dm",
@@ -523,6 +538,7 @@ describe("Slack socket-listen inbound filtering, deduplication & symlink entrypo
       expect.objectContaining({
         type: "channel.event.created",
         idempotencyKey: inboundDedupeKey("worker1", "T123", "C789", "1710000000.000200"),
+        payload: expect.objectContaining({ data: expect.objectContaining({ mentioned: true }) }),
       }),
     );
   });
@@ -578,5 +594,176 @@ describe("Slack socket-listen inbound filtering, deduplication & symlink entrypo
 
     expect(isMainModule(pathToFileURL(fs.realpathSync(realFile)).href, symlinkFile)).toBe(true);
     expect(isMainModule(pathToFileURL(fs.realpathSync(realFile)).href, path.join(dir, "other.ts"))).toBe(false);
+  });
+});
+
+describe("Slack thread mapping", () => {
+  const bridge = { provider: "slack", connection: "worker1", teamId: "T123", channelId: "C789" };
+  const listChannels = async () => [
+    { id: "root", metadata: { integrationBridge: bridge } },
+    { id: "child", metadata: { integrationBridge: { ...bridge, threadTs: "11.01" } } },
+  ];
+  const parent = (id: string, messageId: string) => ({
+    id, type: "channel.event.created", channelId: "root", source: "channel:slack:worker1",
+    payload: {
+      channel: {
+        provider: "slack", connection: "worker1", workspaceId: "T123", spaceId: "C789", messageId,
+      },
+    },
+  });
+  const reply = {
+    id: "reply", source: "agent:worker1", type: "message.created", channelId: "root",
+    parentEventId: "inbound", payload: { text: "ok" }, createdAt: 2,
+  };
+  const inbound = (event: Record<string, unknown>) => ({
+    team_id: "T123", event: { type: "message", channel: "C789", user: "U2", text: "hi", ...event },
+  });
+
+  it("routes a root and its follow-up through the real API without thinking state", async () => {
+    const { createApp } = await import("../../../apps/api/src/app");
+    const { openDb } = await import("@orgops/db");
+    const db = openDb(":memory:");
+    try {
+      const { app } = createApp({ db, dataDir: makeTempDir(), runnerToken: "test" });
+      db.exec(`INSERT INTO agents (id,name,model_id,workspace_path,created_at,updated_at)
+        VALUES ('worker','worker1','openai:test','/tmp/worker1',1,1)`);
+      vi.stubEnv("ORGOPS_API_URL", "http://orgops.test");
+      vi.stubEnv("ORGOPS_RUNNER_TOKEN", "test");
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => app.request(url, init));
+      const deps = { enableThinkingStatus: false, dedupeCache: createRecentKeyCache() };
+      const rootTs = "1797448873.279889";
+      for (const message of [{ ts: rootTs }, { ts: "1797449529.235799", thread_ts: rootTs }]) {
+        await handleSlackEventWithIdentity("worker1", { userId: "U1" }, inbound(message), deps);
+      }
+      const rows = db.prepare(`SELECT e.id, e.channel_id, c.fork_event_id FROM events e
+        JOIN channels c ON e.channel_id=c.id WHERE e.type='channel.event.created' ORDER BY e.created_at`)
+        .all() as { id: string; channel_id: string; fork_event_id: string | null }[];
+      expect(rows).toHaveLength(2);
+      expect(rows[1].channel_id).not.toBe(rows[0].channel_id);
+      expect(rows[1].fork_event_id).toBe(rows[0].id);
+      for (const row of rows) {
+        const response = await app.request("/api/events", {
+          method: "POST",
+          headers: { "x-orgops-runner-token": "test", "content-type": "application/json" },
+          body: JSON.stringify({
+            type: "message.created", source: "agent:worker1", channelId: row.channel_id,
+            parentEventId: row.id, payload: { text: "reply" },
+          }),
+        });
+        expect(response.ok, await response.text()).toBe(true);
+      }
+      const callSlackApi = vi.fn(async () => ({ ok: true }));
+      await pollOutboundMessages("worker1", "token", createOutboundCursorStore({ now: () => 1 }), {
+        enableThinkingStatus: false, callSlackApi,
+      });
+      expect(callSlackApi.mock.calls).toEqual(Array(2).fill([
+        "token", "chat.postMessage", { channel: "C789", thread_ts: rootTs, text: "reply" },
+      ]));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps roots in the bridge and forks actual replies, including app_mention first", async () => {
+    vi.stubEnv("ORGOPS_API_URL", "http://orgops.test");
+    vi.stubEnv("ORGOPS_RUNNER_TOKEN", "test");
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ id: "child" }));
+    vi.stubGlobal("fetch", fetch);
+    const emitEvent = vi.fn(async (_event: unknown) => ({}));
+    const deps = {
+      ensureChannelSubscription: vi.fn(async () => "root"), emitEvent,
+      dedupeCache: createRecentKeyCache(), enableThinkingStatus: false,
+    };
+    const send = (event: Record<string, unknown>) =>
+      handleSlackEventWithIdentity("worker1", { userId: "U1" }, inbound(event), deps);
+    await send({ ts: "11.01", thread_ts: "11.01" });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(deps.ensureChannelSubscription).toHaveBeenCalledWith({
+      agentName: "worker1", channelId: "slack:T123:C789", metadata: { integrationBridge: bridge },
+    });
+    const thread = { ts: "12.01", thread_ts: "11.01" };
+    await Promise.all([send({ ...thread, type: "app_mention" }), send(thread)]);
+    await send({ ...thread, ts: "13.01" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toBe("http://orgops.test/api/channels/root/fork");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(String(init.body))).toEqual({
+        kind: "thread", name: "slack:T123:C789:11.01", threadTs: "11.01",
+      });
+    }
+    expect(emitEvent.mock.calls.map(([event]) => event)).toMatchObject([
+      { channelId: "root", payload: { data: { mentioned: false } } },
+      { channelId: "child", payload: { data: { mentioned: true }, channel: { threadId: "11.01" } } },
+      { channelId: "child", payload: { data: { mentioned: false } } },
+    ]);
+  });
+
+  it("rejects both overlapping envelopes on fork failure and accepts redelivery", async () => {
+    const deps = {
+      ensureChannelSubscription: async () => "root",
+      forkThread: vi.fn(async () => "child").mockRejectedValueOnce(new Error("offline")),
+      emitEvent: vi.fn(async () => ({})), dedupeCache: createRecentKeyCache(),
+    };
+    const send = () => handleSlackEventWithIdentity("worker1", { userId: "U1" },
+      inbound({ ts: "12.01", thread_ts: "11.01" }), deps);
+    expect(await Promise.allSettled([send(), send()])).toMatchObject([
+      { status: "rejected" }, { status: "rejected" },
+    ]);
+    expect(deps.emitEvent).not.toHaveBeenCalled();
+    await send();
+    expect(deps.emitEvent).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("routes by parent and child metadata with status=%s", async (enabled) => {
+    vi.stubEnv("ORGOPS_API_URL", "http://orgops.test");
+    vi.stubEnv("ORGOPS_RUNNER_TOKEN", "test");
+    const fetch = vi.fn(async () => Response.json(parent("inbound", "10.01")));
+    vi.stubGlobal("fetch", fetch);
+    const activeThreads = createActiveThreadTracker(() => 1);
+    if (enabled) activeThreads.set("root", {
+      threadTs: "99.99", slackChannelId: "C789", startedAt: 1, lastStatusSentAt: 1,
+      lastStatus: "thinking", statusActive: true,
+    });
+    const callSlackApi = vi.fn(async () => ({}));
+    const statePath = makeTempStatePath();
+    createOutboundCursorStore({ statePath, now: () => 1 });
+    const store = createOutboundCursorStore({ statePath, now: () => 3 });
+    await pollOutboundMessages("worker1", "token", store, {
+      listChannels, callSlackApi, activeThreads, enableThinkingStatus: enabled, now: () => 3,
+      listLifecycleEventsAfter: async () => [],
+      listEventsAfter: async (type, after) => type === "message.created" && after < 2 ? [
+        reply,
+        { ...reply, id: "other", channelId: "child", payload: { text: "child", threadTs: "wrong" } },
+      ] : [],
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith("http://orgops.test/api/events/inbound", expect.anything());
+    expect(callSlackApi.mock.calls).toEqual([
+      ["token", "chat.postMessage", { channel: "C789", thread_ts: "10.01", text: "ok" }],
+      ["token", "chat.postMessage", { channel: "C789", thread_ts: "11.01", text: "child" }],
+    ]);
+  });
+
+  it("never falls back to a public post for missing, unavailable or unrelated parents", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const callSlackApi = vi.fn(async () => ({}));
+    try {
+      await pollOutboundMessages("worker1", "token", createOutboundCursorStore({ now: () => 1 }), {
+        listChannels, callSlackApi, maxAttempts: 1, enableThinkingStatus: false,
+        getEvent: async (id) => {
+          if (id === "inbound") throw new Error("offline");
+          return { ...parent(id, "10.01"), channelId: "another" };
+        },
+        listEventsAfter: async (type) => type === "message.created" ? [
+          reply, { ...reply, id: "2", parentEventId: undefined },
+          { ...reply, id: "3", parentEventId: "unrelated" },
+        ] : [],
+      });
+      expect(error).toHaveBeenCalledTimes(3);
+      expect(callSlackApi).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
   });
 });

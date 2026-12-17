@@ -14,12 +14,14 @@ import {
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { EventRow } from "../types";
+import { BranchEvent, isStreamEvent, StreamOutcome, StreamPanel, type StreamNavigation } from "../components/Streams";
 import { apiFetch, apiJson, getApiHeaders } from "../api";
 import { Button, Card, SelectAutocomplete, Textarea } from "../components/ui";
 import { formatTimestamp } from "../utils/formatTimestamp";
 import { replyDraftPlainText, type ReplyDraft } from "../utils/replyDrafts";
+import { slackInbound } from "../utils/slackChat";
 
-type ChatScreenProps = {
+type ChatScreenProps = Omit<StreamNavigation, "open"> & {
   targetOptions: {
     id: string;
     label: string;
@@ -676,6 +678,8 @@ function SecretInputCard({ spec, agentName }: { spec: SecretInputSpec; agentName
 }
 
 export function ChatScreen({
+  channels,
+  refreshChannels,
   targetOptions,
   activeChannelId,
   activeTargetId,
@@ -690,7 +694,8 @@ export function ChatScreen({
   const chatLines = useMemo(
     () =>
       events
-        .filter((event) => event.type === "message.created" || event.type === "agent.turn.failed")
+        .filter((event) => event.type === "message.created" || event.type === "agent.turn.failed" ||
+          isStreamEvent(event) || slackInbound(event))
         .sort((left, right) => {
           const leftTs = eventOrderTimestamp(left);
           const rightTs = eventOrderTimestamp(right);
@@ -703,6 +708,9 @@ export function ChatScreen({
     [events]
   );
   const activeTarget = targetOptions.find((target) => target.id === activeTargetId) ?? null;
+  const channel = channels.find((row) => row.id === activeChannelId);
+  const open = (id: string) => onSelectTarget(`channel:${id}`);
+  const stream = channel && { channel, channels, refreshChannels, open };
   const activeAgentNames = useMemo(() => {
     if (!activeTargetId) return [];
     if (activeTargetId.startsWith("agent:")) {
@@ -1057,6 +1065,7 @@ export function ChatScreen({
 
         {activeTarget && (
           <div className="space-y-4">
+            {stream && <StreamPanel key={stream.channel.id} {...stream} />}
             {activeChannelParticipants && (
               <div className="rounded border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-300">
                 <span className="text-slate-400">Participants:</span>{" "}
@@ -1087,6 +1096,9 @@ export function ChatScreen({
                 </div>
               )}
               {visibleChatLines.map((event) => {
+                if (isStreamEvent(event)) {
+                  return <StreamOutcome key={event.id} event={event} channels={channels} open={open} />;
+                }
                 if (event.type === "agent.turn.failed") {
                   return (
                     <div key={event.id} className="rounded-lg border border-rose-900/60 bg-rose-950/30 px-3 py-2">
@@ -1097,10 +1109,36 @@ export function ChatScreen({
                         <span>{formatTimestamp(event.createdAt)}</span>
                       </div>
                       <div className="mt-1 text-sm text-rose-200">{getAgentTurnFailedMessage(event)}</div>
+                      {stream && <BranchEvent {...stream} event={event} />}
                     </div>
                   );
                 }
 
+                // External text must never reach Markdown, secret inputs or attachment parsing.
+                const inbound = slackInbound(event);
+                if (inbound) {
+                  const thread = channels.find((row) => row.parentChannelId === event.channelId &&
+                    row.forkKind === "thread" && row.forkEventId === event.id);
+                  return (
+                    <div key={event.id} className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                        <span className="rounded bg-teal-950 px-1.5 py-0.5 text-teal-200">
+                          Slack · <bdi>{inbound.user}</bdi>
+                        </span>
+                        <span>{formatTimestamp(event.createdAt)}</span>
+                        {stream && <BranchEvent {...stream} event={event} />}
+                        {thread && (
+                          <button className="text-teal-300 hover:underline chat-print-hide" onClick={() => open(thread.id)}>
+                            Open Slack thread ↗
+                          </button>
+                        )}
+                      </div>
+                      <div dir="auto" className="w-fit max-w-[85%] whitespace-pre-wrap break-words rounded-2xl border border-teal-800/70 bg-teal-950/30 px-3 py-2 text-slate-200">
+                        {inbound.text}
+                      </div>
+                    </div>
+                  );
+                }
                 const messageAttachments = parseMessageAttachments(event.payload);
                 const role = getMessageRole(event);
                 const messageText = (event.payload as { text?: string })?.text ?? "";
@@ -1115,7 +1153,7 @@ export function ChatScreen({
                     className="space-y-1"
                   >
                     <div
-                      className={`flex items-center gap-2 text-xs text-slate-400 ${
+                      className={`flex flex-wrap items-center gap-2 text-xs text-slate-400 ${
                         role === "human" ? "justify-end" : "justify-start"
                       }`}
                     >
@@ -1123,6 +1161,7 @@ export function ChatScreen({
                         {event.source}
                       </span>
                       <span>{formatTimestamp(event.createdAt)}</span>
+                      {stream && <BranchEvent {...stream} event={event} />}
                     </div>
                     <div
                       className={`flex ${role === "human" ? "justify-end" : "justify-start"}`}

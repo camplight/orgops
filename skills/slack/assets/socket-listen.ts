@@ -39,6 +39,7 @@ export type OrgOpsEvent = {
   type: string;
   source?: string;
   channelId?: string;
+  parentEventId?: string;
   createdAt?: number;
   payload?: Record<string, unknown>;
   status?: string;
@@ -102,11 +103,13 @@ export type BridgeChannelInfo = {
 
 export type ResolvedBridgeTarget = {
   channelId: string;
+  teamId?: string;
   threadTs?: string;
   connection?: string;
 };
 
 export type OutboundDeps = {
+  getEvent: (id: string) => Promise<OrgOpsEvent>;
   listEventsAfter: (
     type: "message.created" | "channel.command.requested",
     afterMs: number,
@@ -133,6 +136,7 @@ export type OutboundDeps = {
 };
 
 export type InboundDeps = {
+  forkThread: (parentId: string, name: string, threadTs: string) => Promise<string>;
   ensureChannelSubscription: (input: {
     channelId: string;
     agentName: string;
@@ -158,7 +162,7 @@ export type InboundDeps = {
 };
 
 export type RecentKeyCache = {
-  markSeen(key: string): boolean;
+  runOnce(key: string, persist: () => Promise<void>): Promise<void>;
 };
 
 const DEFAULT_MAX_DELIVERED_IDS = 500;
@@ -187,16 +191,22 @@ export function formatToolStatus(toolName: string): string {
 }
 
 export function createRecentKeyCache(maxSize = 1000): RecentKeyCache {
-  const keys = new Set<string>();
+  const keys = new Map<string, Promise<void>>();
   return {
-    markSeen(key: string): boolean {
-      if (keys.has(key)) return false;
-      keys.add(key);
+    runOnce(key, persist) {
+      // Overlapping envelopes must both wait for persistence before acknowledging.
+      const existing = keys.get(key);
+      if (existing) return existing;
+      const pending = persist().catch((error) => {
+        if (keys.get(key) === pending) keys.delete(key);
+        throw error;
+      });
+      keys.set(key, pending);
       if (keys.size > maxSize) {
-        const oldest = keys.values().next().value;
+        const oldest = keys.keys().next().value;
         if (oldest !== undefined) keys.delete(oldest);
       }
-      return true;
+      return pending;
     },
   };
 }
@@ -533,6 +543,24 @@ async function orgopsApiFetch(urlPath: string, init?: RequestInit) {
   return response;
 }
 
+async function forkThread(parentId: string, name: string, threadTs: string): Promise<string> {
+  // The backend can resolve the origin by the root's inbound idempotency key,
+  // including threads whose root predates this listener process.
+  const response = await orgopsApiFetch(`/api/channels/${encodeURIComponent(parentId)}/fork`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ kind: "thread", name, threadTs }),
+  });
+  const { id } = await response.json() as BridgeChannelInfo;
+  if (!id || id === parentId) throw new Error("Invalid Slack thread channel");
+  return id;
+}
+
+async function getEvent(id: string): Promise<OrgOpsEvent> {
+  const response = await orgopsApiFetch(`/api/events/${encodeURIComponent(id)}`);
+  return await response.json() as OrgOpsEvent;
+}
+
 function buildBridgeTargetMap(
   channels: BridgeChannelInfo[],
 ): Map<string, ResolvedBridgeTarget> {
@@ -543,6 +571,7 @@ function buildBridgeTargetMap(
     if (integrationBridge?.provider === "slack" && integrationBridge.channelId) {
       targets.set(bridge.id, {
         channelId: integrationBridge.channelId,
+        teamId: integrationBridge.teamId,
         ...(integrationBridge.threadTs ? { threadTs: integrationBridge.threadTs } : {}),
         ...(integrationBridge.connection
           ? { connection: integrationBridge.connection }
@@ -553,7 +582,7 @@ function buildBridgeTargetMap(
     const fromName = String(bridge.name ?? "");
     const parts = fromName.split(":");
     if (parts.length === 3 && parts[0] === "slack" && parts[2]) {
-      targets.set(bridge.id, { channelId: parts[2] });
+      targets.set(bridge.id, { channelId: parts[2], teamId: parts[1] });
     }
   }
   return targets;
@@ -562,6 +591,38 @@ function buildBridgeTargetMap(
 function toRecord(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   return value as Record<string, unknown>;
+}
+
+async function resolveReplyThread(
+  event: OrgOpsEvent,
+  target: ResolvedBridgeTarget,
+  agent: string,
+  loadEvent: OutboundDeps["getEvent"],
+  explicit: unknown,
+): Promise<string | undefined> {
+  if (target.threadTs) return target.threadTs;
+  if (!event.parentEventId) {
+    if (typeof explicit === "string" && explicit.trim()) return explicit.trim();
+    if (target.channelId.startsWith("D")) return undefined;
+    throw new Error("Missing Slack reply parent or explicit thread timestamp");
+  }
+  const parent = await loadEvent(event.parentEventId);
+  const channel = toRecord(parent.payload?.channel);
+  const timestamp = channel.threadId ?? channel.messageId;
+  if (
+    parent.id !== event.parentEventId ||
+    parent.channelId !== event.channelId ||
+    parent.type !== "channel.event.created" ||
+    parent.source !== `channel:slack:${agent}` ||
+    channel.provider !== "slack" ||
+    channel.connection !== agent ||
+    channel.spaceId !== target.channelId ||
+    (target.teamId && channel.workspaceId !== target.teamId) ||
+    typeof timestamp !== "string" || !timestamp.trim()
+  ) {
+    throw new Error("Cannot resolve inbound Slack reply parent");
+  }
+  return timestamp.trim();
 }
 
 function parseRequestedCommand(payload: Record<string, unknown>): OutboundChannelCommand | null {
@@ -699,6 +760,7 @@ export async function pollOutboundMessages(
   const activeThreads = depsOverrides?.activeThreads ?? defaultActiveThreads;
 
   const deps: OutboundDeps = {
+    getEvent: depsOverrides?.getEvent ?? getEvent,
     listEventsAfter: depsOverrides?.listEventsAfter ?? listOutboundEventsAfter,
     listLifecycleEventsAfter:
       depsOverrides?.listLifecycleEventsAfter ?? listLifecycleEventsAfter,
@@ -757,23 +819,15 @@ export async function pollOutboundMessages(
       }
 
       const activeThread = enableThinkingStatus ? activeThreads.get(eventChannelId) : undefined;
-      const explicitThreadTs =
-        typeof payload.threadTs === "string" && payload.threadTs.trim()
-          ? payload.threadTs.trim()
-          : typeof payload.thread_ts === "string" && payload.thread_ts.trim()
-            ? payload.thread_ts.trim()
-            : undefined;
-      const threadTs = explicitThreadTs ?? target.threadTs ?? activeThread?.threadTs;
-      const requestBody: Record<string, unknown> = {
-        channel: target.channelId,
-        text,
-      };
-      if (threadTs) {
-        requestBody.thread_ts = threadTs;
-      }
-
       try {
-        await deps.callSlackApi(botToken, "chat.postMessage", requestBody);
+        const threadTs = await resolveReplyThread(
+          event, target, agent, deps.getEvent, payload.threadTs ?? payload.thread_ts,
+        );
+        await deps.callSlackApi(botToken, "chat.postMessage", {
+          channel: target.channelId,
+          text,
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+        });
         if (
           activeThread &&
           activeThread.slackChannelId === target.channelId &&
@@ -890,12 +944,13 @@ export async function pollOutboundMessages(
       if (!commandPayload.channel) {
         commandPayload.channel = target.channelId;
       }
-      const fallbackThreadTs = target.threadTs ?? activeThread?.threadTs;
-      if (fallbackThreadTs && !commandPayload.thread_ts) {
-        commandPayload.thread_ts = fallbackThreadTs;
-      }
-
       try {
+        if (command.action === "chat.postMessage" && commandPayload.channel === target.channelId) {
+          const threadTs = await resolveReplyThread(
+            event, target, agent, deps.getEvent, commandPayload.thread_ts,
+          );
+          if (threadTs) commandPayload.thread_ts = threadTs;
+        }
         const result = await deps.callSlackApi(botToken, command.action, commandPayload);
         if (
           command.action === "chat.postMessage" &&
@@ -1035,7 +1090,7 @@ async function emitSlackEventToOrgOps(
   deps: InboundDeps,
 ) {
   const orgopsChannelId = toOrgOpsChannelId(input.teamId, input.slackChannelId);
-  const canonicalOrgOpsChannelId = await deps.ensureChannelSubscription({
+  const rootId = await deps.ensureChannelSubscription({
     channelId: orgopsChannelId,
     agentName: agent,
     metadata: {
@@ -1049,6 +1104,9 @@ async function emitSlackEventToOrgOps(
   });
   const slackTs = String(input.payload.ts ?? "").trim() || undefined;
   const slackThreadTs = String(input.payload.threadTs ?? "").trim() || undefined;
+  const canonicalOrgOpsChannelId = slackThreadTs && slackThreadTs !== slackTs
+    ? await deps.forkThread(rootId, `${orgopsChannelId}:${slackThreadTs}`, slackThreadTs)
+    : rootId;
   const slackUserId = String(input.payload.userId ?? "").trim() || undefined;
   const text = String(input.payload.text ?? "");
   const inboundAction = input.type === "slack.app_mention" ? "app_mention" : "message_created";
@@ -1118,6 +1176,7 @@ export async function handleSlackEventWithIdentity(
   depsOverrides?: Partial<InboundDeps>,
 ) {
   const deps: InboundDeps = {
+    forkThread: depsOverrides?.forkThread ?? forkThread,
     ensureChannelSubscription:
       depsOverrides?.ensureChannelSubscription ?? ensureOrgOpsChannelSubscription,
     emitEvent: depsOverrides?.emitEvent ?? emitOrgOpsEvent,
@@ -1135,39 +1194,33 @@ export async function handleSlackEventWithIdentity(
   const inner = event?.event;
   if (!teamId || !inner) return;
 
+  if (inner.type !== "message" && inner.type !== "app_mention") return;
+  const mentioned = inner.type === "app_mention" || messageMentionsSelf(inner, identity.userId);
   if (inner.type === "message") {
     const subtype = String(inner.subtype ?? "").trim();
     if (!ALLOWED_MESSAGE_SUBTYPES.has(subtype)) return;
-
-    const isBotMessage = subtype === "bot_message" || Boolean(inner.bot_id);
-    const senderUserId = String(inner.user ?? "").trim();
-    const senderBotId = String(inner.bot_id ?? "").trim();
-    const isSelfMessage =
-      senderUserId === identity.userId ||
-      (Boolean(identity.botId) && senderBotId === identity.botId);
-
-    if (isSelfMessage) return;
-    if (isBotMessage && !messageMentionsSelf(inner, identity.userId)) return;
-
-    const channelId = String(inner.channel ?? "").trim();
-    const text = String(inner.text ?? "");
-    const ts = String(inner.ts ?? "").trim();
-    const threadTs = inner.thread_ts ? String(inner.thread_ts).trim() : undefined;
-    const userId = senderUserId || senderBotId;
-
-    if (!channelId || !userId || !ts) return;
-    if (!deps.dedupeCache!.markSeen(inboundDedupeKey(agent, teamId, channelId, ts))) return;
-
-    await emitSlackEventToOrgOps(
+    if (inner.bot_id && !mentioned) return;
+  }
+  const channelId = String(inner.channel ?? "").trim();
+  const senderBotId = String(inner.bot_id ?? "").trim();
+  const userId = String(inner.user ?? "").trim() || senderBotId;
+  const text = String(inner.text ?? "");
+  const ts = String(inner.ts ?? "").trim();
+  const threadTs = inner.thread_ts ? String(inner.thread_ts).trim() : undefined;
+  if (!channelId || !userId || !ts) return;
+  if (userId === identity.userId || (identity.botId && senderBotId === identity.botId)) return;
+  return deps.dedupeCache!.runOnce(inboundDedupeKey(agent, teamId, channelId, ts), () =>
+    emitSlackEventToOrgOps(
       agent,
       {
-        type: "slack.message.created",
+        type: inner.type === "app_mention" ? "slack.app_mention" : "slack.message.created",
         teamId,
         slackChannelId: channelId,
         payload: {
           teamId,
           channelId,
-          channelType: inner.channel_type ?? undefined,
+          channelType: inner.channel_type,
+          mentioned,
           userId,
           text,
           ts,
@@ -1176,39 +1229,8 @@ export async function handleSlackEventWithIdentity(
         },
       },
       deps,
-    );
-    return;
-  }
-
-  if (inner.type === "app_mention") {
-    const channelId = String(inner.channel ?? "").trim();
-    const userId = String(inner.user ?? "").trim();
-    const text = String(inner.text ?? "");
-    const ts = String(inner.ts ?? "").trim();
-    const threadTs = inner.thread_ts ? String(inner.thread_ts).trim() : undefined;
-    if (!channelId || !userId || !ts) return;
-    if (userId === identity.userId) return;
-    if (!deps.dedupeCache!.markSeen(inboundDedupeKey(agent, teamId, channelId, ts))) return;
-
-    await emitSlackEventToOrgOps(
-      agent,
-      {
-        type: "slack.app_mention",
-        teamId,
-        slackChannelId: channelId,
-        payload: {
-          teamId,
-          channelId,
-          userId,
-          text,
-          ts,
-          threadTs,
-          raw: inner,
-        },
-      },
-      deps,
-    );
-  }
+    ),
+  );
 }
 
 export function isMainModule(

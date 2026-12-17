@@ -45,6 +45,8 @@ export function shouldHandleEventForAgent(agent: Agent, event: Event): boolean {
   if (isRealtimeVoiceTranscript(event.payload)) return false;
   // Explicit no-op events are observable but should never trigger work.
   if (event.type === "noop") return false;
+  // Branch creation is parent bookkeeping; channel.merged carries actionable work.
+  if (event.type === "channel.forked" || event.type === "channel.split") return false;
   const payloadTargetAgentName = getPayloadTargetAgentName(event.payload);
   if (payloadTargetAgentName && payloadTargetAgentName !== agent.name) {
     return false;
