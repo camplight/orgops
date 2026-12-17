@@ -552,6 +552,56 @@ describe("context-boundary memory maintenance", () => {
     expect(putCount).toBe(4);
   });
 
+  it.each([409, 500])("handles empty recent-window write status %i without overwriting a concurrent writer", async (status) => {
+    const winner = { agentName: "worker", channelId: "empty-race", summaryText: "newer", lastProcessedAt: 100, version: 59 };
+    let reads = 0;
+    let writes = 0;
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) return Response.json({ id: "empty-race", archivedAt: null });
+      if (path.startsWith("/api/events?")) return Response.json([]);
+      if (path.startsWith("/api/memory/channel/recent?")) return Response.json({ record: ++reads === 1 ? null : winner });
+      if (init?.method === "PUT") {
+        writes++;
+        expect(JSON.parse(String(init.body)).expectedVersion).toBeNull();
+        throw new Error(`API /api/memory/channel/recent failed: ${status}`);
+      }
+      throw new Error(`Unexpected API call ${path}`);
+    });
+    const refresh = refreshChannelRecentMemory({ agent, channelId: "empty-race", apiFetch, getEnv: async () => ({}) });
+    if (status === 409) {
+      await expect(refresh).resolves.toEqual(winner);
+      expect(reads).toBe(2);
+    } else {
+      await expect(refresh).rejects.toThrow("failed: 500");
+      expect(reads).toBe(1);
+    }
+    expect(writes).toBe(1);
+  });
+
+  it("uses the stored recent-memory version after a context boundary invalidates its contents", async () => {
+    const writes: Record<string, unknown>[] = [];
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) return Response.json({ id: "boundary-recent", archivedAt: null });
+      if (path.startsWith("/api/memory/channel/recent?")) return Response.json({ record: {
+        agentName: "worker", channelId: "boundary-recent", summaryText: "stale", lastProcessedAt: 10, version: 59,
+      } });
+      if (path.includes("typePrefix=agent.context.")) return Response.json([{
+        id: "clear", type: "agent.context.cleared", source: "agent:worker", channelId: "boundary-recent",
+        payload: { targetAgentName: "worker", cutoffAt: 50 }, createdAt: 60,
+      }]);
+      if (path.startsWith("/api/events?")) return Response.json([]);
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        return Response.json({ record: { ...body, version: 60 } });
+      }
+      throw new Error(`Unexpected API call ${path}`);
+    });
+    await refreshChannelRecentMemory({ agent, channelId: "boundary-recent", apiFetch, getEnv: async () => ({}) });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ expectedVersion: 59, summaryText: "", lastProcessedAt: 0 });
+  });
+
   it("caps oversized event payloads before sending them to memory summarization", async () => {
     const now = Date.now();
     const hugeText = `HEAD_MARKER_${"x".repeat(60_000)}_TAIL_MARKER`;

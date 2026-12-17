@@ -428,15 +428,17 @@ export async function refreshChannelRecentMemory(input: {
         input.channelId,
       );
     }
-    const emptyRecord = await upsertChannelMemoryRecord(input.apiFetch, "recent", {
-      agentName: input.agent.name,
-      channelId: input.channelId,
-      summaryText: "",
-      windowStartAt,
-      lastProcessedAt: 0,
-      expectedVersion: existing?.version ?? null,
-    });
-    return emptyRecord;
+    return upsertOrKeepNewer(
+      () => upsertChannelMemoryRecord(input.apiFetch, "recent", {
+        agentName: input.agent.name,
+        channelId: input.channelId,
+        summaryText: "",
+        windowStartAt,
+        lastProcessedAt: 0,
+        expectedVersion: storedExisting?.version ?? null,
+      }),
+      () => getChannelMemoryRecord(input.apiFetch, "recent", input.agent.name, input.channelId),
+    );
   }
   const windowSignature = buildRecentWindowSignature(meaningfulEvents);
   const cached = recentWindowCache.get(cacheKey);
@@ -507,7 +509,7 @@ export async function refreshChannelRecentMemory(input: {
         ...(processedEventId
           ? { lastProcessedEventId: processedEventId }
           : {}),
-        expectedVersion: existing?.version ?? null,
+        expectedVersion: storedExisting?.version ?? null,
       }),
     () =>
       getChannelMemoryRecord(input.apiFetch, "recent", input.agent.name, input.channelId),
