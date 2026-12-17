@@ -126,6 +126,27 @@ function resolveRecipientFromUser(
 export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDeps) {
   const { orm, bus, access, jsonResponse, requireAuth, registerEventObserver, isHumanViewingChannel } = deps;
 
+  const publishNotificationsRead = (
+    recipientType: "HUMAN" | "AGENT",
+    recipientId: string,
+    channelId: string | null,
+    readAt: number,
+  ) => {
+    const topic =
+      recipientType === "HUMAN" ? `human:${recipientId}` : `agent:${recipientId}`;
+    const payload = {
+      recipientType,
+      recipientId,
+      channelId,
+      readAt,
+    };
+    bus.publish(topic, {
+      type: "notifications.read",
+      topic,
+      data: payload,
+    });
+  };
+
   registerEventObserver((input, row) => {
     const channelId = typeof row?.channel_id === "string" ? row.channel_id : "";
     const eventType = typeof row?.type === "string" ? row.type : "";
@@ -552,6 +573,12 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
         .set({ read_at: readAt })
         .where(eq(schema.notifications.id, id))
         .run();
+      publishNotificationsRead(
+        recipient.recipientType,
+        recipient.recipientId,
+        existing.channel_id ?? null,
+        readAt,
+      );
     }
     return jsonResponse(c, {
       id: existing.id,
@@ -579,11 +606,19 @@ export function registerNotificationRoutes(app: Hono, deps: NotificationRouteDep
       clauses.push(eq(schema.notifications.channel_id, parsed.data.channelId));
     }
     const readAt = Date.now();
-    orm
+    const updated = orm
       .update(schema.notifications)
       .set({ read_at: readAt })
       .where(and(...clauses))
       .run();
+    if ((updated as { changes?: number } | undefined)?.changes) {
+      publishNotificationsRead(
+        recipient.recipientType,
+        recipient.recipientId,
+        parsed.data.channelId ?? null,
+        readAt,
+      );
+    }
     return jsonResponse(c, { ok: true, readAt });
   });
 
