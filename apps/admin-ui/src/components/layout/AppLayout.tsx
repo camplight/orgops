@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import type { Screen } from "../../types";
+import type { InstanceBranding } from "../../branding";
 import { PageHeader } from "./PageHeader";
 import { Sidebar } from "./Sidebar";
 
@@ -8,6 +9,7 @@ type AppLayoutProps = {
   onScreenChange: (screen: Screen) => void;
   onScreenFocus?: (screen: Screen) => void;
   username?: string | null;
+  branding?: InstanceBranding;
   onOpenProfile?: () => void;
   onLogout?: () => void;
   children: ReactNode;
@@ -18,6 +20,7 @@ export function AppLayout({
   onScreenChange,
   onScreenFocus,
   username,
+  branding,
   onOpenProfile,
   onLogout,
   children
@@ -43,10 +46,14 @@ export function AppLayout({
         onScreenFocus={onScreenFocus}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
+        branding={branding}
       />
       <div className="flex-1 min-w-0">
         <PageHeader
           title={activeScreen}
+          subtitle={`${branding?.appName || "OrgOps"} control plane`}
+          topbarBgColor={branding?.topbarBgColor}
+          topbarTextColor={branding?.topbarTextColor}
           username={username}
           onOpenProfile={onOpenProfile}
           onLogout={onLogout}

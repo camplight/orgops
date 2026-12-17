@@ -10,17 +10,26 @@ Manage OrgOps scoped secrets. Agents can **write** key-value pairs, **list** sec
 
 When you need a user to provide a secret, **do not ask them to paste the secret value in plain chat text**.
 
-Return a single HTML component. Omit `package`. The UI stores the value as a **private secret for you**, the agent that posted the form. Other agents do not receive it.
+Return a single HTML component. Omit `package`. By default, the UI stores the value as a **private secret for you**, the agent that posted the form. To collect a secret on behalf of **another agent** (for example when `system` is configuring `assista-dev`), set `target-agent="<agentName>"` (or `scope-type="private" scope-id="<agentName>"`) — the human saves the secret directly to that agent without exposing the raw value to you.
 
 ```html
 <orgops-secret-input key="ATLE_OPENAI_API_KEY" label="Set OpenAI API key for ATLE" submit-label="Save secret" description="Stored only for this agent. The value is sent to the secrets API and is not posted in chat."></orgops-secret-input>
 ```
 
+Collecting a secret for another agent (delegated capture):
+
+```html
+<orgops-secret-input key="EMAILOCTOPUS_API_KEY" target-agent="assista-dev" label="Set EmailOctopus API key for assista-dev" submit-label="Save secret" description="Stored privately for assista-dev."></orgops-secret-input>
+```
+
+When the human saves the form, OrgOps posts a `secret.provided` confirmation event (key name and scope only — never the value) to the channel so you wake up automatically. Secrets scoped to you (or team/public) are immediately injected into `process.env` on subsequent turns and tool runs.
+
 Rules:
 
 - Return only the component as the full message body (no surrounding markdown/code fences/text).
 - Set `key` to the name you were asked to store.
-- Do not set `package`. New package secrets are rejected. The form stores a private secret for this agent.
+- Optionally set `target-agent="<agentName>"` (or `scope-type` + `scope-id`) when collecting a secret for a different agent, team, or public scope.
+- Do not set `package`. New package secrets are rejected.
 - Never echo back secret values.
 - If this component is available, prefer it over requesting plain-text secrets.
 

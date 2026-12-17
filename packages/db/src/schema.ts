@@ -923,6 +923,83 @@ export const marketplaceHires = sqliteTable(
   }),
 );
 
+export const humanSidebarFolders = sqliteTable(
+  "human_sidebar_folders",
+  {
+    id: text("id").primaryKey(),
+    human_id: text("human_id").notNull(),
+    parent_folder_id: text("parent_folder_id"),
+    name: text("name").notNull(),
+    pinned: integer("pinned").notNull().default(0),
+    sort_order: integer("sort_order").notNull().default(0),
+    collapsed: integer("collapsed").notNull().default(0),
+    created_at: integer("created_at").notNull(),
+    updated_at: integer("updated_at").notNull(),
+  },
+  (table) => ({
+    idxHuman: index("idx_human_sidebar_folders_human").on(
+      table.human_id,
+      table.parent_folder_id,
+      table.sort_order,
+    ),
+  }),
+);
+
+export const humanSidebarFolderChannels = sqliteTable(
+  "human_sidebar_folder_channels",
+  {
+    human_id: text("human_id").notNull(),
+    channel_id: text("channel_id").notNull(),
+    folder_id: text("folder_id").notNull(),
+    sort_order: integer("sort_order").notNull().default(0),
+    created_at: integer("created_at").notNull(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.human_id, table.channel_id] }),
+    idxFolder: index("idx_human_sidebar_folder_channels_folder").on(
+      table.human_id,
+      table.folder_id,
+      table.sort_order,
+    ),
+  }),
+);
+
+export const humanSidebarPreferences = sqliteTable("human_sidebar_preferences", {
+  human_id: text("human_id").primaryKey(),
+  group_order_json: text("group_order_json")
+    .notNull()
+    .default('["pinned","recents","folders","direct","channels","shared"]'),
+  collapsed_groups_json: text("collapsed_groups_json").notNull().default("{}"),
+  pinned_channel_ids_json: text("pinned_channel_ids_json").notNull().default("[]"),
+  recent_channel_ids_json: text("recent_channel_ids_json").notNull().default("[]"),
+  updated_at: integer("updated_at").notNull(),
+});
+
+export const instanceBrandingSettings = sqliteTable("instance_branding_settings", {
+  id: integer("id").primaryKey(),
+  app_name: text("app_name").notNull().default("OrgOps"),
+  subtitle: text("subtitle").notNull().default("User workspace"),
+  primary_color: text("primary_color").notNull().default("#2563eb"),
+  accent_color: text("accent_color").notNull().default("#0ea5e9"),
+  topbar_bg_color: text("topbar_bg_color").notNull().default(""),
+  topbar_text_color: text("topbar_text_color").notNull().default(""),
+  sidebar_bg_color: text("sidebar_bg_color").notNull().default(""),
+  icon_url: text("icon_url").notNull().default(""),
+  icon_data_url: text("icon_data_url").notNull().default(""),
+  updated_at: integer("updated_at").notNull(),
+});
+
+export const errorEscalationSettings = sqliteTable("error_escalation_settings", {
+  id: integer("id").primaryKey(),
+  enabled: integer("enabled").notNull().default(0),
+  target_agent_name: text("target_agent_name").notNull().default("system"),
+  target_channel_id: text("target_channel_id"),
+  escalate_turn_failed: integer("escalate_turn_failed").notNull().default(1),
+  escalate_deadlettered: integer("escalate_deadlettered").notNull().default(1),
+  cooldown_ms: integer("cooldown_ms").notNull().default(300000),
+  updated_at: integer("updated_at").notNull(),
+});
+
 export const schema = {
   migrations,
   agents,
@@ -934,6 +1011,11 @@ export const schema = {
   humans,
   humanIdentities,
   humanSessions,
+  humanSidebarFolders,
+  humanSidebarFolderChannels,
+  humanSidebarPreferences,
+  instanceBrandingSettings,
+  errorEscalationSettings,
   googleAuthSettings,
   integrationKeys,
   agentInvites,

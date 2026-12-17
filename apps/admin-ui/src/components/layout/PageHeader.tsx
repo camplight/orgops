@@ -1,6 +1,8 @@
 type PageHeaderProps = {
   title: string;
   subtitle?: string;
+  topbarBgColor?: string;
+  topbarTextColor?: string;
   username?: string | null;
   onOpenProfile?: () => void;
   onLogout?: () => void;
@@ -10,13 +12,21 @@ type PageHeaderProps = {
 export function PageHeader({
   title,
   subtitle = "OrgOps control plane",
+  topbarBgColor,
+  topbarTextColor,
   username,
   onOpenProfile,
   onLogout,
   onOpenMobileNav
 }: PageHeaderProps) {
   return (
-    <header className="border-b border-slate-800 p-3 md:p-6 flex flex-col sm:flex-row items-start justify-between gap-3 md:gap-4 min-w-0">
+    <header
+      className="border-b border-slate-800 p-3 md:p-6 flex flex-col sm:flex-row items-start justify-between gap-3 md:gap-4 min-w-0"
+      style={{
+        ...(topbarBgColor ? { backgroundColor: topbarBgColor } : {}),
+        ...(topbarTextColor ? { color: topbarTextColor } : {}),
+      }}
+    >
       <div className="w-full sm:w-auto min-w-0">
         <div className="flex items-start justify-between gap-3 min-w-0">
           <h1 className="text-xl md:text-2xl font-semibold capitalize text-slate-100 min-w-0 truncate">

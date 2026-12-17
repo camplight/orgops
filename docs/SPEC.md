@@ -891,12 +891,13 @@ idempotency keys `schedule:<scheduleId>:<scheduledFor>`.
 
 - secrets:
   - `GET /api/secrets`
-  - `POST /api/secrets`
+  - `POST /api/secrets` (supports `targetAgent` alias for `private` scope delegation and optional `channelId`/`notifyAgentName` to emit `secret.provided`)
+  - `PATCH /api/secrets/:id` (rotate/update an existing secret's encrypted value in place without deleting; optional `channelId`/`notifyAgentName` emits `secret.provided`)
   - `DELETE /api/secrets/:id`
   - `DELETE /api/secrets` (by key/scope tuple)
   - `GET /api/secrets/env` (runner auth only)
   - scope types: `public`, `team`, `private`, `human`. `package` is no longer accepted for writes. Existing package rows remain listable, deletable, and injected.
-  - chat secret forms (`<orgops-secret-input>` and json-render `SecretInput`) store a `private` secret for the agent that posted the form
+  - chat secret forms (`<orgops-secret-input>` and json-render `SecretInput`) store a `private` secret for the posting agent by default, or for a delegated `target-agent` / `scope-id` (and emit `secret.provided` to the channel so the waiting agent wakes up without ever seeing raw secret values)
   - env resolution precedence: `private > human > team > public > package`
 - skills:
   - `GET /api/skills` (authenticated humans and runners)
@@ -1446,6 +1447,19 @@ it on a host.
   - `/api/meetings/join`, `/api/meetings`, `/api/meetings/:id/{chat,speak,leave}`, and secret-authenticated `/api/meetings/webhook/:id` bridge self-hosted open-source Attendee, Recall.ai, custom webhook workers, or stub calls into OrgOps channels via `meeting.*` events. Provider credentials (`ATTENDEE_API_URL`, `ATTENDEE_API_KEY`, etc.) resolve live from encrypted `public` OrgOps secrets without restarting the API; `skills/meeting-agent/SKILL.md` documents the self-hosted Attendee setup playbook for agents.
 - **Billing price sync:**
   - `POST /api/billing/prices/sync` & `GET /api/billing/prices/sync/status` refresh pricing deterministically from OpenRouter + optional `ORGOPS_BILLING_PRICE_FEED_URL` with searchable/sortable billing tables in `admin-ui`.
+- **Personal sidebar folders, pins, recents & group ordering (migration `068_human_sidebar_preferences.sql`):**
+  - `human_sidebar_folders` (self-referencing `parent_folder_id` with cycle validation & parent promotion on delete, plus `pinned` and `collapsed` flags), `human_sidebar_folder_channels`, and `human_sidebar_preferences` (`group_order_json`, `pinned_channel_ids_json`, `recent_channel_ids_json`).
+  - Exposed via `GET /api/me/sidebar`, `PUT /api/me/sidebar/preferences`, `POST /api/me/sidebar/folders`, `PATCH /api/me/sidebar/folders/:id`, `DELETE /api/me/sidebar/folders/:id`, and `PUT /api/me/sidebar/folders/assign`.
+  - `user-ui` supports pinning a session directly from its title bar, a `Recents` sidebar group, drag-and-drop / button-based sidebar group reordering, nested folders/subfolders with drag-and-drop and folder picker assignment, and pinning folders into the `Pinned` section.
+- **Cross-tab unread sync & notification read broadcasts:**
+  - `notifications.ts` broadcasts `notifications.read` WS events on `human:<username>` when notifications are marked read; `user-ui` ignores self-authored (`human:<username>`) events for unread counters, suppresses unread on active/visible channels, and synchronizes channel-seen timestamps across browser tabs via `BroadcastChannel` + `localStorage`.
+- **Error escalation & shared instance branding (migration `069_instance_settings.sql`):**
+  - `error_escalation_settings` (`GET/PUT /api/admin/error-escalation`): observes `agent.turn.failed` and `event.deadlettered` and emits structured `support.incident.created` events targeting the configured System/Support agent (with recursion guards when the target agent itself fails and per-signature cooldown deduplication).
+  - `instance_branding_settings` (`GET /api/branding`, `GET /api/branding/icon` public; `PUT /api/admin/branding` admin-only): stores custom app name, subtitle, primary/accent/topbar/sidebar colors, and icon URL or uploaded icon image applied across `user-ui`, `admin-ui`, login screens, favicons, and embedded hosts.
+  - Both are managed from the **Settings** screen in `admin-ui`.
+- **Multi-secret inline redaction & delegated secret capture:**
+  - `inlineSensitiveMarkdown` in both `user-ui` and `admin-ui` replaces all sensitive token/key-value matches in a message with unique placeholders prior to markdown rendering, preserving markdown structure while turning every match into an individually toggleable/copyable secret chip.
+  - ACP wrapper harness (`apps/agent-runner/src/wrapper-harness/acp.ts`) hashes resolved secrets into its connection config key so live secret updates cleanly respawn ACP sessions with fresh environment variables; CLASSIC turns include available secret key names in the system prompt.
 
 Recent-memory refreshes use the stored row version even when a context boundary
 invalidates its contents. An empty-window reset uses the same optimistic conflict

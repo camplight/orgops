@@ -5,6 +5,7 @@ import type { SecretInputSpec } from "./secretInputMarkdown";
 type OrgopsSecretInputProps = {
   spec: SecretInputSpec;
   agentName?: string;
+  channelId?: string | null;
 };
 
 function errorText(error: unknown) {
@@ -20,14 +21,28 @@ function errorText(error: unknown) {
 
 type SubmitTone = "success" | "error";
 
-export function OrgopsSecretInput({ spec, agentName = "" }: OrgopsSecretInputProps) {
+export function OrgopsSecretInput({ spec, agentName = "", channelId = null }: OrgopsSecretInputProps) {
   const [value, setValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [status, setStatus] = useState<{ tone: SubmitTone; text: string } | null>(null);
 
   const agent = agentName.trim();
-  const explicitScope = spec.scopeType.trim().length > 0 && spec.scopeType !== "package";
-  const canSubmit = spec.key.trim().length > 0 && (explicitScope || agent.length > 0);
+  const normalizedScopeId = spec.scopeId.trim();
+  const normalizedScopeType =
+    spec.scopeType.trim() && spec.scopeType.trim() !== "package"
+      ? spec.scopeType.trim()
+      : normalizedScopeId
+        ? "private"
+        : "";
+  const explicitScope = normalizedScopeType.length > 0;
+  const resolvedScopeType = explicitScope ? normalizedScopeType : "private";
+  const resolvedScopeId =
+    resolvedScopeType === "public"
+      ? ""
+      : normalizedScopeId || (resolvedScopeType === "private" ? agent : "");
+  const canSubmit =
+    spec.key.trim().length > 0 &&
+    (resolvedScopeType === "public" || resolvedScopeType === "human" || resolvedScopeId.length > 0);
   const label = spec.label || `Set secret ${spec.key}`;
   const submitLabel = spec.submitLabel || "Save secret";
 
@@ -44,22 +59,24 @@ export function OrgopsSecretInput({ spec, agentName = "" }: OrgopsSecretInputPro
       const body: Record<string, string> = {
         key: spec.key,
         value,
+        scopeType: resolvedScopeType,
       };
-      if (explicitScope) {
-        body.scopeType = spec.scopeType;
-        if (spec.scopeId) body.scopeId = spec.scopeId;
-        else if (spec.scopeType === "private" && agent) body.scopeId = agent;
-      } else {
-        body.scopeType = "private";
-        body.scopeId = agent;
-      }
+      if (resolvedScopeId) body.scopeId = resolvedScopeId;
+      if (channelId && channelId.trim()) body.channelId = channelId.trim();
+      if (agent) body.notifyAgentName = agent;
       await apiFetch("/api/secrets", {
         method: "POST",
         headers: getApiHeaders(),
         body: JSON.stringify(body),
       });
       setValue("");
-      setStatus({ tone: "success", text: `Saved ${spec.key}.` });
+      const scopeDesc =
+        resolvedScopeType === "private" && resolvedScopeId
+          ? ` for ${resolvedScopeId}`
+          : resolvedScopeType === "team" && resolvedScopeId
+            ? ` for team ${resolvedScopeId}`
+            : ` (${resolvedScopeType})`;
+      setStatus({ tone: "success", text: `Saved ${spec.key}${scopeDesc}.` });
     } catch (error) {
       setStatus({ tone: "error", text: errorText(error) });
     } finally {
@@ -72,9 +89,9 @@ export function OrgopsSecretInput({ spec, agentName = "" }: OrgopsSecretInputPro
       <div className="orgops-secret-input-head">
         <strong>{label}</strong>
         <code>
-          {explicitScope
-            ? `${spec.scopeType}${spec.scopeId ? `/${spec.scopeId}` : ""}/${spec.key}`
-            : `only ${agent || "this agent"} · ${spec.key}`}
+          {resolvedScopeType === "private"
+            ? `for agent ${resolvedScopeId || "this agent"} · ${spec.key}`
+            : `${resolvedScopeType}${resolvedScopeId ? `/${resolvedScopeId}` : ""} · ${spec.key}`}
         </code>
       </div>
       {spec.description ? <p>{spec.description}</p> : null}

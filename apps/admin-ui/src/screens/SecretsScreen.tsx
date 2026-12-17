@@ -16,6 +16,7 @@ type SecretsScreenProps = {
     scopeId: string | null;
     value: string;
   }) => Promise<void>;
+  onUpdateSecret: (id: string, value: string) => Promise<void>;
   onDeleteSecret: (id: string) => Promise<void>;
 };
 
@@ -24,6 +25,7 @@ export function SecretsScreen({
   agents,
   teams,
   onAddSecret,
+  onUpdateSecret,
   onDeleteSecret,
 }: SecretsScreenProps) {
   const [newSecret, setNewSecret] = useState<{
@@ -37,7 +39,12 @@ export function SecretsScreen({
     scopeId: "",
     value: "",
   });
+  const [showCreateValue, setShowCreateValue] = useState(false);
   const [activeSecretId, setActiveSecretId] = useState<string | null>(null);
+  const [updateValue, setUpdateValue] = useState("");
+  const [showUpdateValue, setShowUpdateValue] = useState(false);
+  const [updatingSecretId, setUpdatingSecretId] = useState<string | null>(null);
+  const [updateSuccess, setUpdateSuccess] = useState<string | null>(null);
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
   const [deletingSecretId, setDeletingSecretId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,6 +98,34 @@ export function SecretsScreen({
     }
   };
 
+  const handleUpdateSecret = async (secret: SecretRow) => {
+    setError(null);
+    setUpdateSuccess(null);
+    if (!updateValue) {
+      setError("New secret value is required.");
+      return;
+    }
+    setUpdatingSecretId(secret.id);
+    try {
+      await onUpdateSecret(secret.id, updateValue);
+      setUpdateValue("");
+      setShowUpdateValue(false);
+      setUpdateSuccess(`Updated "${secret.name}".`);
+    } catch (updateError) {
+      const raw = updateError instanceof Error ? updateError.message : "Failed to update secret.";
+      let message = raw;
+      try {
+        const parsed = JSON.parse(raw) as { error?: unknown };
+        if (typeof parsed.error === "string" && parsed.error.trim()) message = parsed.error;
+      } catch {
+        // Response body is already plain text.
+      }
+      setError(message);
+    } finally {
+      setUpdatingSecretId(null);
+    }
+  };
+
   const handleDeleteSecret = async (secret: SecretRow) => {
     setError(null);
     const confirmed = window.confirm(
@@ -137,7 +172,13 @@ export function SecretsScreen({
                   className={`cursor-pointer border-b border-slate-900 align-top hover:bg-slate-900/40 ${
                     activeSecretId === secret.id ? "bg-slate-900/70" : ""
                   }`}
-                  onClick={() => setActiveSecretId(secret.id)}
+                  onClick={() => {
+                    setActiveSecretId(secret.id);
+                    setUpdateValue("");
+                    setShowUpdateValue(false);
+                    setUpdateSuccess(null);
+                    setError(null);
+                  }}
                 >
                   <td className="whitespace-nowrap px-2 py-2 text-slate-200">{secret.name}</td>
                   <td className="whitespace-nowrap px-2 py-2 text-slate-400">
@@ -238,11 +279,24 @@ export function SecretsScreen({
               </Select>
             ) : null}
 
-            <Input
-              placeholder="Value"
-              value={newSecret.value}
-              onChange={(e) => setNewSecret({ ...newSecret, value: e.target.value })}
-            />
+            <div className="flex items-center gap-2">
+              <Input
+                type={showCreateValue ? "text" : "password"}
+                placeholder="Value"
+                value={newSecret.value}
+                onChange={(e) => setNewSecret({ ...newSecret, value: e.target.value })}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                className="shrink-0 px-2 py-1 text-xs"
+                onClick={() => setShowCreateValue((v) => !v)}
+              >
+                {showCreateValue ? "Hide" : "Show"}
+              </Button>
+            </div>
             {error && <div className="text-sm text-rose-400">{error}</div>}
           </div>
           <div className="mt-auto border-t border-slate-800 px-4 py-3">
@@ -296,23 +350,64 @@ export function SecretsScreen({
           </div>
           <div className="grid min-h-0 flex-1 gap-4 overflow-auto px-4 py-4">
             {selectedSecret ? (
-              <div className="space-y-3 rounded border border-slate-800 bg-slate-950 p-3 text-sm text-slate-300">
-                <h3 className="text-sm text-slate-300">Secret Details</h3>
-                <div>
-                  <span className="text-slate-500">Name:</span> {selectedSecret.name}
+              <div className="space-y-4">
+                <div className="space-y-3 rounded border border-slate-800 bg-slate-950 p-3 text-sm text-slate-300">
+                  <h3 className="text-sm text-slate-300">Secret Details</h3>
+                  <div>
+                    <span className="text-slate-500">Name:</span> {selectedSecret.name}
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Scope:</span> {selectedSecret.scope_type}
+                  </div>
+                  <div className="break-all">
+                    <span className="text-slate-500">Scope ID:</span> {selectedSecret.scope_id ?? "-"}
+                  </div>
+                  <div className="break-all">
+                    <span className="text-slate-500">ID:</span> {selectedSecret.id}
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Last updated:</span>{" "}
+                    {formatTimestamp(selectedSecret.created_at)}
+                  </div>
                 </div>
-                <div>
-                  <span className="text-slate-500">Scope:</span> {selectedSecret.scope_type}
-                </div>
-                <div className="break-all">
-                  <span className="text-slate-500">Scope ID:</span> {selectedSecret.scope_id ?? "-"}
-                </div>
-                <div className="break-all">
-                  <span className="text-slate-500">ID:</span> {selectedSecret.id}
-                </div>
-                <div>
-                  <span className="text-slate-500">Created:</span>{" "}
-                  {formatTimestamp(selectedSecret.created_at)}
+                <div className="space-y-3 rounded border border-slate-800 bg-slate-950 p-3 text-sm text-slate-300">
+                  <h3 className="text-sm font-medium text-slate-200">Update Secret Value</h3>
+                  <p className="text-xs text-slate-500">
+                    Existing secret values are never displayed. Enter a new value below to rotate or replace it.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type={showUpdateValue ? "text" : "password"}
+                      placeholder="Enter new secret value"
+                      value={updateValue}
+                      onChange={(e) => {
+                        setUpdateValue(e.target.value);
+                        setUpdateSuccess(null);
+                      }}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      className="shrink-0 px-2 py-1 text-xs"
+                      onClick={() => setShowUpdateValue((v) => !v)}
+                    >
+                      {showUpdateValue ? "Hide" : "Show"}
+                    </Button>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <Button
+                      type="button"
+                      onClick={() => void handleUpdateSecret(selectedSecret)}
+                      disabled={updatingSecretId === selectedSecret.id || !updateValue}
+                    >
+                      {updatingSecretId === selectedSecret.id ? "Updating..." : "Update Value"}
+                    </Button>
+                    {updateSuccess ? (
+                      <span className="text-xs text-emerald-400">{updateSuccess}</span>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             ) : (

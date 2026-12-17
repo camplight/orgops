@@ -40,14 +40,19 @@ function parseSpec(rawAttrs: string): SecretInputSpec | null {
   const packageId = readAttr(attrs, "package", "packageid");
   const key = readAttr(attrs, "key", "name");
   if (!key) return null;
+  const targetAgent = readAttr(attrs, "target-agent", "targetagent", "agent");
+  const rawScopeType = readAttr(attrs, "scope-type", "scopetype");
+  const rawScopeId = readAttr(attrs, "scope-id", "scopeid");
+  const scopeId = rawScopeId || targetAgent;
+  const scopeType = rawScopeType || (scopeId ? "private" : "");
   return {
     packageId,
     key,
     label: readAttr(attrs, "label"),
     submitLabel: readAttr(attrs, "submit-label", "submitlabel"),
     description: readAttr(attrs, "description"),
-    scopeType: readAttr(attrs, "scope-type", "scopetype"),
-    scopeId: readAttr(attrs, "scope-id", "scopeid"),
+    scopeType,
+    scopeId,
   };
 }
 

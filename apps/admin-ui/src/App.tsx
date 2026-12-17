@@ -25,10 +25,17 @@ import {
   SchedulesScreen,
   SkillsScreen,
   SecretsScreen,
+  SettingsScreen,
   IntegrationKeysScreen,
   HumansScreen,
   ProfileScreen
 } from "./screens";
+import {
+  applyAdminBrandingToDocument,
+  DEFAULT_INSTANCE_BRANDING,
+  fetchPublicBranding,
+  type InstanceBranding
+} from "./branding";
 import { useAuth, useOrgOpsData, useWebSocket } from "./hooks";
 import {
   applyReplyDraft,
@@ -171,6 +178,14 @@ export default function App() {
 
   const { authChecked, authenticated, username, userId, mustChangePassword, refreshAuth, logout } = useAuth();
   const data = useOrgOpsData(authenticated && !mustChangePassword);
+  const [branding, setBranding] = useState<InstanceBranding>(DEFAULT_INSTANCE_BRANDING);
+
+  useEffect(() => {
+    void fetchPublicBranding().then((nextBranding) => {
+      setBranding(nextBranding);
+      applyAdminBrandingToDocument(nextBranding);
+    });
+  }, []);
 
   useEffect(() => {
     if (mustChangePassword) {
@@ -682,7 +697,7 @@ export default function App() {
   }
 
   if (!authenticated) {
-    return <LoginForm onSuccess={refreshAuth} />;
+    return <LoginForm onSuccess={refreshAuth} branding={branding} />;
   }
 
   return (
@@ -691,6 +706,7 @@ export default function App() {
       onScreenChange={setActiveScreen}
       onScreenFocus={onScreenFocus}
       username={username}
+      branding={branding}
       onOpenProfile={() => setActiveScreen("profile")}
       onLogout={logout}
     >
@@ -1521,6 +1537,14 @@ export default function App() {
             });
             await data.refreshSecrets();
           }}
+          onUpdateSecret={async (id, value) => {
+            await data.apiFetch(`/api/secrets/${id}`, {
+              method: "PATCH",
+              headers: data.getApiHeaders(),
+              body: JSON.stringify({ value })
+            });
+            await data.refreshSecrets();
+          }}
           onDeleteSecret={async (id) => {
             await data.apiFetch(`/api/secrets/${id}`, { method: "DELETE" });
             await data.refreshSecrets();
@@ -1681,6 +1705,17 @@ export default function App() {
           onRefresh={async () => {
             await data.refreshHumans();
             await data.refreshChannels();
+          }}
+        />
+      )}
+      {activeScreen === "settings" && (
+        <SettingsScreen
+          agents={data.agents}
+          channels={data.channels}
+          branding={branding}
+          onBrandingSaved={(nextBranding) => {
+            setBranding(nextBranding);
+            applyAdminBrandingToDocument(nextBranding);
           }}
         />
       )}

@@ -938,6 +938,37 @@ const coreEventShapes: EventShapeDefinition[] = [
     }),
   },
   {
+    type: "secret.provided",
+    description:
+      "Channel confirmation emitted when a secret is saved via a secure input (metadata only, never includes the secret value).",
+    source: "core",
+    payloadSchema: z.object({
+      name: z.string().min(1),
+      scopeType: z.string().min(1),
+      scopeId: z.string().nullable().optional(),
+      updated: z.boolean().optional(),
+      providedBy: z.string().min(1).optional(),
+      targetAgentName: z.string().min(1).optional(),
+    }),
+  },
+  {
+    type: "support.incident.created",
+    description:
+      "Error escalation incident routed to the configured Support or System agent when a turn fails or an event is dead-lettered.",
+    source: "core",
+    payloadSchema: z.object({
+      incidentId: z.string().min(1),
+      kind: z.enum(["agent.turn.failed", "event.deadlettered"]),
+      sourceChannelId: z.string().nullable().optional(),
+      sourceEventId: z.string().min(1),
+      failedAgentName: z.string().nullable().optional(),
+      summary: z.string().min(1),
+      error: z.string().optional(),
+      code: z.string().optional(),
+      targetAgentName: z.string().min(1),
+    }),
+  },
+  {
     type: "audit.events.cleared",
     description: "Audit record for event clear operation.",
     source: "core",

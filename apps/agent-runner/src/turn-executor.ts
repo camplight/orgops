@@ -929,6 +929,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         ];
       }
     }
+    const availableSecretKeys = Object.keys(injectionEnv).sort();
     const separatedBatch = separateCurrentBatchFromHistory(events, eventHistory);
     eventHistory = separatedBatch.eventHistory;
     let context = channelRecord ? channelContext(channelRecord, visible) : null;
@@ -969,6 +970,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       `OrgOps system path:\n${input.projectRoot}\n`,
       `Participation signals:\n${truncateToBudget(JSON.stringify(participation(agent.name, channelRecord, eventHistory, events)), 2000)}`,
       `Current channel context:\n${formatChannelContext(channelId, channelRecord?.metadata, context)}`,
+      availableSecretKeys.length > 0
+        ? `Available secret environment variables injected into your shell tools (names only; values are injected into process.env):\n${availableSecretKeys.join(", ")}`
+        : "",
       soul ? `Your soul:\n${soul}` : "",
       "Your skills:\n" + skillIndex,
       preloadedSkillsContext

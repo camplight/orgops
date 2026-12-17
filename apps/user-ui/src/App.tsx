@@ -36,7 +36,30 @@ import {
   type ReplyDrafts
 } from "./replyDrafts";
 import { hasSecretInputBlock, splitSecretInputMarkdown } from "./secretInputMarkdown";
-import { hasInlineSensitiveData, splitInlineSensitiveText } from "./inlineSensitiveMarkdown";
+import {
+  hasInlineSensitiveData,
+  splitInlineSensitiveText
+} from "./inlineSensitiveMarkdown";
+import { SensitiveMarkdown } from "./SensitiveMarkdown";
+import { SidebarNavigation } from "./SidebarNavigation";
+import {
+  buildFolderTree,
+  DEFAULT_SIDEBAR_GROUP_ORDER,
+  moveGroupByOffset,
+  normalizeGroupOrder,
+  reorderGroupList,
+  selectRecentChannels,
+  type SidebarFolder,
+  type SidebarGroupId,
+  type SidebarPreferencesPayload
+} from "./sidebarModel";
+import {
+  applyBrandingToDocument,
+  brandingInitials,
+  DEFAULT_INSTANCE_BRANDING,
+  fetchPublicBranding,
+  type InstanceBranding
+} from "./branding";
 import {
   createLevelMeter,
   pickVoiceMimeType,
@@ -47,7 +70,7 @@ import remarkGfm from "remark-gfm";
 import { Room, RoomEvent, Track } from "livekit-client";
 
 const MARKDOWN_HINT_RE =
-  /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|`{1,3}[^`]|(\*\*|__)[^*_]+(\*\*|__)|(\*|_)[^*_]+(\*|_)|\[[^\]]+\]\([^)]+\)|!\[[^\]]*\]\([^)]+\)|(^|\n)\|.+\|/m;
+  /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|`{1,3}[^`]|(\*\*|__)[^*_]+(\*\*|__)|(\*|_)[^*_]+(\*|_)|\[[^\]]+\]\([^)]+\)|!\[[^\]]*\]\([^)]+\)|(^|\n)\|(?!\|)[^|\n]+\|(?!\|)/m;
 const URL_RE = /(https?:\/\/[^\s<]+)/i;
 const TIMELINE_PAGE_MIN_EVENTS = 200;
 
@@ -79,6 +102,19 @@ function messageText(event: EventRow) {
   if (event.type === "agent.turn.failed") {
     const error = (payload as { error?: unknown }).error;
     return typeof error === "string" ? `Agent error: ${error}` : "Agent failed to respond.";
+  }
+  if (event.type === "support.incident.created") {
+    const summary = (payload as { summary?: unknown }).summary;
+    const error = (payload as { error?: unknown }).error;
+    const failedAgent = (payload as { failedAgentName?: unknown }).failedAgentName;
+    const header = typeof summary === "string" && summary ? summary : "Escalated incident";
+    const details = [
+      typeof failedAgent === "string" && failedAgent ? `Agent: ${failedAgent}` : "",
+      typeof error === "string" && error ? error : ""
+    ]
+      .filter(Boolean)
+      .join(" — ");
+    return details ? `🚨 ${header}\n\n${details}` : `🚨 ${header}`;
   }
   const text = (payload as { text?: unknown }).text;
   return typeof text === "string" ? text : "";
@@ -147,6 +183,7 @@ const CHANNEL_GROUPS = [
 ] as const;
 const PINNED_CHANNELS_STORAGE_KEY = "orgops.user-ui.pinnedChannels";
 const RECENT_CHANNELS_STORAGE_KEY = "orgops.user-ui.recentChannels";
+const SIDEBAR_GROUP_ORDER_STORAGE_KEY = "orgops.user-ui.sidebarGroupOrder";
 const RECENT_CHANNELS_LIMIT = 20;
 const LAYOUT_STORAGE_KEY = "orgops.user-ui.layout";
 const SIDEBAR_DEFAULT_WIDTH = 280;
@@ -321,6 +358,7 @@ function isTraceEvent(event: EventRow) {
     event.type === "tool.started" ||
     event.type === "tool.executed" ||
     event.type === "tool.failed" ||
+    event.type === "secret.provided" ||
     event.type === "telemetry.context.window.updated"
   );
 }
@@ -365,6 +403,16 @@ function traceTitle(event: EventRow) {
   if (event.type === "agent.turn.phase") {
     const phase = typeof payload.phase === "string" ? payload.phase : "progress";
     return `Agent phase: ${phase}`;
+  }
+  if (event.type === "secret.provided") {
+    const name = typeof payload.name === "string" ? payload.name : "secret";
+    const scopeType = typeof payload.scopeType === "string" ? payload.scopeType : "private";
+    const scopeId = typeof payload.scopeId === "string" && payload.scopeId ? `:${payload.scopeId}` : "";
+    return `Secret ${name} saved (${scopeType}${scopeId})`;
+  }
+  if (event.type === "support.incident.created") {
+    const target = typeof payload.targetAgentName === "string" ? payload.targetAgentName : "support";
+    return `Escalated error to ${target}`;
   }
   if (event.type === "telemetry.context.window.updated") {
     const used = typeof payload.estimatedUsedTokens === "number" ? payload.estimatedUsedTokens : null;
@@ -776,6 +824,23 @@ function writeRecentChannelIds(channelIds: string[]) {
   }
 }
 
+function readSidebarGroupOrder(): SidebarGroupId[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SIDEBAR_GROUP_ORDER_STORAGE_KEY) ?? "[]") as unknown;
+    return normalizeGroupOrder(parsed);
+  } catch {
+    return DEFAULT_SIDEBAR_GROUP_ORDER;
+  }
+}
+
+function writeSidebarGroupOrder(groupOrder: SidebarGroupId[]) {
+  try {
+    localStorage.setItem(SIDEBAR_GROUP_ORDER_STORAGE_KEY, JSON.stringify(groupOrder));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 type LayoutPrefs = {
   sidebarWidth: number;
   sidebarCollapsed: boolean;
@@ -902,8 +967,12 @@ function mergeEventsChronologically(current: EventRow[], incoming: EventRow[]) {
 }
 
 function isChatEvent(event: EventRow) {
-  return event.type === "message.created" || event.type === "agent.turn.failed" ||
-    Boolean(slackMessage(event) || streamNotice(event));
+  return (
+    event.type === "message.created" ||
+    event.type === "agent.turn.failed" ||
+    event.type === "support.incident.created" ||
+    Boolean(slackMessage(event) || streamNotice(event))
+  );
 }
 
 function isVisibleTimelineEvent(event: EventRow) {
@@ -1126,6 +1195,13 @@ export default function App() {
   const hasOlderMessagesByChannelRef = useRef<Record<string, boolean>>({});
   const oldestLoadedEventAtByChannelRef = useRef<Record<string, number>>({});
   const lastSeenByChannelRef = useRef<Record<string, number>>({});
+  const lastServerReadMarkedRef = useRef<Record<string, number>>({});
+  const channelReadBroadcastRef = useRef<BroadcastChannel | null>(null);
+  const tabIdRef = useRef<string>(
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `tab-${Math.random().toString(36).slice(2)}`
+  );
   const lastLoadedMessageAtByChannelRef = useRef<Record<string, number>>({});
   const lastLoadedTimelineAtByChannelRef = useRef<Record<string, number>>({});
   const channelsRef = useRef<Channel[]>([]);
@@ -1148,11 +1224,18 @@ export default function App() {
   const [events, setEvents] = useState<EventRow[]>([]);
   const [activeChannelId, setActiveChannelId] = useState<string | null>(null);
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
-  const [collapsedChannelGroups, setCollapsedChannelGroups] = useState<Record<ChannelGroupId, boolean>>({
+  const [collapsedChannelGroups, setCollapsedChannelGroups] = useState<Partial<Record<SidebarGroupId, boolean>>>({
+    pinned: false,
+    recents: false,
+    folders: false,
     channels: false,
     direct: false,
     shared: false
   });
+  const [sidebarGroupOrder, setSidebarGroupOrder] = useState<SidebarGroupId[]>(() => readSidebarGroupOrder());
+  const [sidebarFolders, setSidebarFolders] = useState<SidebarFolder[]>([]);
+  const [channelFolderMap, setChannelFolderMap] = useState<Record<string, string>>({});
+  const [branding, setBranding] = useState<InstanceBranding>(DEFAULT_INSTANCE_BRANDING);
   const [hasNewMessagesBelow, setHasNewMessagesBelow] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [recentChannelIds, setRecentChannelIds] = useState<string[]>(() => readRecentChannelIds());
@@ -1507,18 +1590,40 @@ export default function App() {
   );
 
   const pinnedChannelIdSet = useMemo(() => new Set(pinnedChannelIds), [pinnedChannelIds]);
-  const sortChannelsForDisplay = (items: Channel[]) =>
-    [...items].sort((left, right) => {
-      const leftPinned = pinnedChannelIdSet.has(left.id) ? 1 : 0;
-      const rightPinned = pinnedChannelIdSet.has(right.id) ? 1 : 0;
-      if (leftPinned !== rightPinned) return rightPinned - leftPinned;
-      const leftUnread = unreadCounts[left.id] ? 1 : 0;
-      const rightUnread = unreadCounts[right.id] ? 1 : 0;
-      if (leftUnread !== rightUnread) return rightUnread - leftUnread;
-      const leftName = channelDisplayName(left, username).toLowerCase();
-      const rightName = channelDisplayName(right, username).toLowerCase();
-      return leftName.localeCompare(rightName);
-    });
+  const sortChannelsForDisplay = useCallback(
+    (items: Channel[]) =>
+      [...items].sort((left, right) => {
+        const leftPinned = pinnedChannelIdSet.has(left.id) ? 1 : 0;
+        const rightPinned = pinnedChannelIdSet.has(right.id) ? 1 : 0;
+        if (leftPinned !== rightPinned) return rightPinned - leftPinned;
+        const leftUnread = unreadCounts[left.id] ? 1 : 0;
+        const rightUnread = unreadCounts[right.id] ? 1 : 0;
+        if (leftUnread !== rightUnread) return rightUnread - leftUnread;
+        const leftName = channelDisplayName(left, username).toLowerCase();
+        const rightName = channelDisplayName(right, username).toLowerCase();
+        return leftName.localeCompare(rightName);
+      }),
+    [pinnedChannelIdSet, unreadCounts, username]
+  );
+
+  const pinnedSidebarChannels = useMemo(
+    () =>
+      pinnedChannelIds
+        .map((id) => activeChannels.find((channel) => channel.id === id) ?? null)
+        .filter((channel): channel is Channel => Boolean(channel)),
+    [activeChannels, pinnedChannelIds]
+  );
+
+  const recentSidebarChannels = useMemo(
+    () => selectRecentChannels(activeChannels, recentChannelIds, 6),
+    [activeChannels, recentChannelIds]
+  );
+
+  const folderTree = useMemo(
+    () => buildFolderTree(sidebarFolders, channelFolderMap, activeChannels, sortChannelsForDisplay),
+    [sidebarFolders, channelFolderMap, activeChannels, sortChannelsForDisplay]
+  );
+
   const groupedChannels = useMemo(
     () => {
       return CHANNEL_GROUPS.map((group) => ({
@@ -1539,7 +1644,20 @@ export default function App() {
         }))
       })).filter((group) => group.channels.length > 0);
     },
-    [activeChannels, pinnedChannelIdSet, unreadCounts, username]
+    [activeChannels, sortChannelsForDisplay, username]
+  );
+
+  const directSidebarChannels = useMemo(
+    () => groupedChannels.find((g) => g.id === "direct")?.channels ?? [],
+    [groupedChannels]
+  );
+  const standardSidebarChannels = useMemo(
+    () => groupedChannels.find((g) => g.id === "channels")?.channels ?? [],
+    [groupedChannels]
+  );
+  const sharedSidebarChannels = useMemo(
+    () => groupedChannels.find((g) => g.id === "shared")?.channels ?? [],
+    [groupedChannels]
   );
 
   const paletteChannels = useMemo<PaletteChannel[]>(
@@ -1659,6 +1777,93 @@ export default function App() {
     });
   }
 
+  function isOwnHumanSource(source: string | undefined | null, currentUsername: string): boolean {
+    if (!source || !currentUsername) return false;
+    return source.trim().toLowerCase() === `human:${currentUsername.trim().toLowerCase()}`;
+  }
+
+  function syncChannelSeen(
+    channelId: string | null | undefined,
+    readAt = Date.now(),
+    options?: { broadcast?: boolean; markServerRead?: boolean }
+  ) {
+    if (!channelId) return;
+    const prev = lastSeenByChannelRef.current[channelId] ?? 0;
+    const nextReadAt = Math.max(prev, readAt);
+    lastSeenByChannelRef.current[channelId] = nextReadAt;
+    setUnreadCounts((current) => {
+      if (!current[channelId]) return current;
+      const next = { ...current };
+      delete next[channelId];
+      return next;
+    });
+    if (options?.broadcast !== false) {
+      const payload = {
+        type: "channel.seen",
+        channelId,
+        readAt: nextReadAt,
+        tabId: tabIdRef.current
+      };
+      try {
+        channelReadBroadcastRef.current?.postMessage(payload);
+      } catch {
+        // Ignore broadcast errors in restricted environments.
+      }
+      try {
+        window.localStorage.setItem(
+          "orgops.user-ui.channel-seen-sync",
+          JSON.stringify(payload)
+        );
+      } catch {
+        // Ignore storage quota errors.
+      }
+    }
+    if (options?.markServerRead !== false && authenticated) {
+      const lastMarked = lastServerReadMarkedRef.current[channelId] ?? 0;
+      if (nextReadAt > lastMarked) {
+        lastServerReadMarkedRef.current[channelId] = nextReadAt;
+        void apiFetch("/api/notifications/read-all", {
+          method: "POST",
+          headers: getApiHeaders(),
+          body: JSON.stringify({ channelId })
+        })
+          .then(() => setNotificationsRefreshSignal((n) => n + 1))
+          .catch(() => {
+            // Best-effort read sync.
+          });
+      }
+    }
+  }
+
+  function applySidebarPayload(payload: SidebarPreferencesPayload) {
+    setSidebarFolders(payload.folders ?? []);
+    setChannelFolderMap(payload.channelFolderMap ?? {});
+    const normalizedOrder = normalizeGroupOrder(payload.groupOrder);
+    setSidebarGroupOrder(normalizedOrder);
+    writeSidebarGroupOrder(normalizedOrder);
+    if (Array.isArray(payload.pinnedChannelIds)) {
+      setPinnedChannelIds(payload.pinnedChannelIds);
+      writePinnedChannelIds(payload.pinnedChannelIds);
+    }
+    if (Array.isArray(payload.recentChannelIds) && payload.recentChannelIds.length > 0) {
+      setRecentChannelIds(payload.recentChannelIds);
+      writeRecentChannelIds(payload.recentChannelIds);
+    }
+  }
+
+  function persistSidebarPreferences(patch: {
+    groupOrder?: SidebarGroupId[];
+    pinnedChannelIds?: string[];
+    recentChannelIds?: string[];
+  }) {
+    if (!authenticated) return;
+    void apiJson<SidebarPreferencesPayload>("/api/me/sidebar/preferences", {
+      method: "PUT",
+      headers: getApiHeaders(),
+      body: JSON.stringify(patch)
+    }).catch(() => undefined);
+  }
+
   function selectChannel(channelId: string | null, options?: { replace?: boolean; channels?: Channel[] }) {
     const nextChannels = options?.channels ?? channelsRef.current;
     const channel = channelId ? nextChannels.find((candidate) => candidate.id === channelId) ?? null : null;
@@ -1666,10 +1871,12 @@ export default function App() {
     setMobileSidebarOpen(false);
     updateChannelDeepLink(channelId, options?.replace, channel, usernameRef.current);
     if (channelId) {
+      syncChannelSeen(channelId, Date.now(), { broadcast: true, markServerRead: true });
       setRecentChannelIds((current) => {
         if (current[0] === channelId) return current;
         const next = [channelId, ...current.filter((id) => id !== channelId)].slice(0, RECENT_CHANNELS_LIMIT);
         writeRecentChannelIds(next);
+        persistSidebarPreferences({ recentChannelIds: next });
         return next;
       });
     }
@@ -1723,16 +1930,40 @@ export default function App() {
           );
         }
       }
-      const [nextChannels, nextAgents, nextHumans, nextTeams] = await Promise.all([
+      const [nextChannels, nextAgents, nextHumans, nextTeams, sidebarState] = await Promise.all([
         apiJson<Channel[]>("/api/channels?includeArchived=1"),
         apiJson<Agent[]>("/api/agents"),
         apiJson<Array<{ username: string }>>("/api/humans").catch(() => []),
-        apiJson<Team[]>("/api/teams/me").catch(() => [])
+        apiJson<Team[]>("/api/teams/me").catch(() => []),
+        apiJson<SidebarPreferencesPayload>("/api/me/sidebar").catch(() => null)
       ]);
       setChannels(nextChannels);
       setAgents(nextAgents);
       setHumans(nextHumans);
       setTeams(nextTeams);
+      if (sidebarState) {
+        // Merge any pre-existing localStorage pins/recents on first sync if server has none yet
+        const localPins = readPinnedChannelIds();
+        const localRecents = readRecentChannelIds();
+        const mergedPins =
+          sidebarState.pinnedChannelIds.length > 0 ? sidebarState.pinnedChannelIds : localPins;
+        const mergedRecents =
+          sidebarState.recentChannelIds.length > 0 ? sidebarState.recentChannelIds : localRecents;
+        applySidebarPayload({
+          ...sidebarState,
+          pinnedChannelIds: mergedPins,
+          recentChannelIds: mergedRecents
+        });
+        if (
+          (sidebarState.pinnedChannelIds.length === 0 && localPins.length > 0) ||
+          (sidebarState.recentChannelIds.length === 0 && localRecents.length > 0)
+        ) {
+          persistSidebarPreferences({
+            pinnedChannelIds: mergedPins,
+            recentChannelIds: mergedRecents
+          });
+        }
+      }
       const nextViewerTeamIds = new Set(nextTeams.map((team) => team.id));
       const visibleChannels = nextChannels.filter((channel) =>
         channelVisibleToUserUi(channel, userId, username, nextViewerTeamIds)
@@ -1813,17 +2044,9 @@ export default function App() {
 
   function markChannelSeen(channelId: string, channelEvents: EventRow[]) {
     const newestMessageAt = newestMessageTime(channelEvents);
-    if (newestMessageAt > 0) {
-      lastSeenByChannelRef.current[channelId] = Math.max(
-        lastSeenByChannelRef.current[channelId] ?? 0,
-        newestMessageAt
-      );
-    }
-    setUnreadCounts((current) => {
-      if (!current[channelId]) return current;
-      const next = { ...current };
-      delete next[channelId];
-      return next;
+    syncChannelSeen(channelId, newestMessageAt > 0 ? newestMessageAt : Date.now(), {
+      broadcast: true,
+      markServerRead: true
     });
   }
 
@@ -2015,6 +2238,13 @@ export default function App() {
       for (const event of nextEvents) {
         if (!event.channelId || event.channelId === activeId) continue;
         if (isHiddenUiActionMessage(event)) continue;
+        if (isOwnHumanSource(event.source, usernameRef.current)) {
+          lastSeenByChannelRef.current[event.channelId] = Math.max(
+            lastSeenByChannelRef.current[event.channelId] ?? 0,
+            event.createdAt ?? 0
+          );
+          continue;
+        }
         const channel = channelsRef.current.find((candidate) => candidate.id === event.channelId);
         if (channel?.archivedAt) continue;
         if ((event.createdAt ?? 0) > (lastSeenByChannelRef.current[event.channelId] ?? 0)) {
@@ -2134,14 +2364,21 @@ export default function App() {
       if (isChatEvent(event)) {
         const eventCreatedAt = event.createdAt ?? 0;
         if (eventCreatedAt > 0) {
-          lastSeenByChannelRef.current[eventChannelId] = Math.max(
-            lastSeenByChannelRef.current[eventChannelId] ?? 0,
-            eventCreatedAt
-          );
           lastLoadedMessageAtByChannelRef.current[eventChannelId] = Math.max(
             lastLoadedMessageAtByChannelRef.current[eventChannelId] ?? 0,
             eventCreatedAt
           );
+          if (document.visibilityState === "visible") {
+            syncChannelSeen(eventChannelId, eventCreatedAt, {
+              broadcast: true,
+              markServerRead: true
+            });
+          } else {
+            lastSeenByChannelRef.current[eventChannelId] = Math.max(
+              lastSeenByChannelRef.current[eventChannelId] ?? 0,
+              eventCreatedAt
+            );
+          }
         }
       }
       const timelineCreatedAt = event.createdAt ?? 0;
@@ -2171,6 +2408,15 @@ export default function App() {
     if (isHiddenUiActionMessage(event)) return;
     if (eventChannelId === currentActiveId) return;
 
+    if (isOwnHumanSource(event.source, usernameRef.current)) {
+      // User posted from another tab or device in this channel — mark it seen here too.
+      syncChannelSeen(eventChannelId, event.createdAt ?? Date.now(), {
+        broadcast: false,
+        markServerRead: false
+      });
+      return;
+    }
+
     const channel = channelsRef.current.find((candidate) => candidate.id === eventChannelId);
     if (!channel || channel.archivedAt) return;
     if (
@@ -2193,17 +2439,21 @@ export default function App() {
   }
 
   useEffect(() => {
-    document.title = "OrgOps User UI";
+    void fetchPublicBranding().then((nextBranding) => {
+      setBranding(nextBranding);
+      applyBrandingToDocument(nextBranding);
+    });
     void loadSession();
   }, []);
 
   useEffect(() => {
+    const appTitle = branding.appName || "OrgOps";
     const label = activeChannel ? channelLabel(activeChannel, username) : "";
-    document.title = label ? `${label} - OrgOps` : "OrgOps User UI";
+    document.title = label ? `${label} - ${appTitle}` : `${appTitle} ${branding.subtitle || "User UI"}`;
     if (activeChannelId) {
       updateChannelDeepLink(activeChannelId, true, activeChannel, username);
     }
-  }, [activeChannel, activeChannelId, username]);
+  }, [activeChannel, activeChannelId, username, branding]);
 
   useEffect(() => {
     if (!authenticated || mustChangePassword) return;
@@ -2495,6 +2745,7 @@ export default function App() {
           const parsed = JSON.parse(String(raw.data)) as
             | WsServerEventMessage
             | { type: "notification.created"; data?: unknown }
+            | { type: "notifications.read"; data?: { channelId?: string | null; readAt?: number } }
             | { type: "reply_draft"; data?: unknown };
           if (parsed.type === "event" && parsed.data) {
             // Only use the permission-filtered org feed for inbound Slack messages.
@@ -2509,6 +2760,15 @@ export default function App() {
             if (followDraft) window.requestAnimationFrame(() => scrollMessagesToBottom("auto"));
           } else if (parsed.type === "notification.created") {
             setNotificationsRefreshSignal((n) => n + 1);
+          } else if (parsed.type === "notifications.read") {
+            setNotificationsRefreshSignal((n) => n + 1);
+            const readChannelId = parsed.data?.channelId;
+            if (typeof readChannelId === "string" && readChannelId) {
+              syncChannelSeen(readChannelId, parsed.data?.readAt ?? Date.now(), {
+                broadcast: false,
+                markServerRead: false
+              });
+            }
           }
         } catch {
           // Ignore malformed payloads from background topics.
@@ -2571,17 +2831,79 @@ export default function App() {
 
   useEffect(() => {
     if (!authenticated || mustChangePassword) return;
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        bc = new BroadcastChannel("orgops.user-ui.channel-read");
+        channelReadBroadcastRef.current = bc;
+        bc.onmessage = (event) => {
+          const data = event.data as
+            | { type?: string; channelId?: string; readAt?: number; tabId?: string }
+            | undefined;
+          if (!data || data.tabId === tabIdRef.current) return;
+          if (data.type === "channel.seen" && typeof data.channelId === "string") {
+            syncChannelSeen(data.channelId, data.readAt ?? Date.now(), {
+              broadcast: false,
+              markServerRead: false
+            });
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== "orgops.user-ui.channel-seen-sync" || !event.newValue) return;
+      try {
+        const data = JSON.parse(event.newValue) as {
+          type?: string;
+          channelId?: string;
+          readAt?: number;
+          tabId?: string;
+        };
+        if (!data || data.tabId === tabIdRef.current) return;
+        if (data.type === "channel.seen" && typeof data.channelId === "string") {
+          syncChannelSeen(data.channelId, data.readAt ?? Date.now(), {
+            broadcast: false,
+            markServerRead: false
+          });
+        }
+      } catch {
+        // Ignore malformed cross-tab sync payloads.
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      if (bc) {
+        bc.close();
+        if (channelReadBroadcastRef.current === bc) channelReadBroadcastRef.current = null;
+      }
+    };
+  }, [authenticated, mustChangePassword]);
+
+  useEffect(() => {
+    if (!authenticated || mustChangePassword) return;
     const publishPresence = () => {
       const ws = wsRef.current;
-      if (ws?.readyState !== WebSocket.OPEN) return;
       const visibleChannelId =
         document.visibilityState === "visible" ? activeChannelIdRef.current : null;
-      ws.send(JSON.stringify({ type: "presence", activeChannelId: visibleChannelId }));
+      if (ws?.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "presence", activeChannelId: visibleChannelId }));
+      }
+      if (visibleChannelId) {
+        syncChannelSeen(visibleChannelId, Date.now(), {
+          broadcast: true,
+          markServerRead: true
+        });
+      }
     };
     publishPresence();
     document.addEventListener("visibilitychange", publishPresence);
+    window.addEventListener("focus", publishPresence);
     return () => {
       document.removeEventListener("visibilitychange", publishPresence);
+      window.removeEventListener("focus", publishPresence);
     };
   }, [authenticated, mustChangePassword, wsConnected, activeChannelId]);
 
@@ -2906,6 +3228,10 @@ export default function App() {
           channelId: activeChannelId
         })
       });
+      syncChannelSeen(activeChannelId, Date.now(), {
+        broadcast: true,
+        markServerRead: true
+      });
       draftRef.current = "";
       writeStoredChannelDraft(activeChannelId, "");
       if (composerTextareaRef.current) {
@@ -3071,8 +3397,74 @@ export default function App() {
         ? current.filter((id) => id !== channelId)
         : [channelId, ...current];
       writePinnedChannelIds(next);
+      persistSidebarPreferences({ pinnedChannelIds: next });
       return next;
     });
+  }
+
+  function handleReorderSidebarGroups(draggedId: SidebarGroupId, targetId: SidebarGroupId) {
+    setSidebarGroupOrder((current) => {
+      const next = reorderGroupList(current, draggedId, targetId);
+      writeSidebarGroupOrder(next);
+      persistSidebarPreferences({ groupOrder: next });
+      return next;
+    });
+  }
+
+  function handleMoveSidebarGroupOffset(groupId: SidebarGroupId, delta: -1 | 1) {
+    setSidebarGroupOrder((current) => {
+      const next = moveGroupByOffset(current, groupId, delta);
+      writeSidebarGroupOrder(next);
+      persistSidebarPreferences({ groupOrder: next });
+      return next;
+    });
+  }
+
+  async function handleCreateSidebarFolder(name: string, parentFolderId: string | null) {
+    const res = await apiJson<{ sidebar: SidebarPreferencesPayload }>("/api/me/sidebar/folders", {
+      method: "POST",
+      headers: getApiHeaders(),
+      body: JSON.stringify({ name, parentFolderId })
+    });
+    if (res.sidebar) applySidebarPayload(res.sidebar);
+  }
+
+  async function handleUpdateSidebarFolder(
+    folderId: string,
+    patch: { name?: string; parentFolderId?: string | null; pinned?: boolean; collapsed?: boolean }
+  ) {
+    const res = await apiJson<{ sidebar: SidebarPreferencesPayload }>(
+      `/api/me/sidebar/folders/${encodeURIComponent(folderId)}`,
+      {
+        method: "PATCH",
+        headers: getApiHeaders(),
+        body: JSON.stringify(patch)
+      }
+    );
+    if (res.sidebar) applySidebarPayload(res.sidebar);
+  }
+
+  async function handleDeleteSidebarFolder(folderId: string) {
+    const res = await apiJson<{ sidebar: SidebarPreferencesPayload }>(
+      `/api/me/sidebar/folders/${encodeURIComponent(folderId)}`,
+      {
+        method: "DELETE",
+        headers: getApiHeaders()
+      }
+    );
+    if (res.sidebar) applySidebarPayload(res.sidebar);
+  }
+
+  async function handleAssignChannelToFolder(channelId: string, folderId: string | null) {
+    const res = await apiJson<{ sidebar: SidebarPreferencesPayload }>(
+      "/api/me/sidebar/folders/assign",
+      {
+        method: "PUT",
+        headers: getApiHeaders(),
+        body: JSON.stringify({ channelId, folderId })
+      }
+    );
+    if (res.sidebar) applySidebarPayload(res.sidebar);
   }
 
   // A handoff may be created by another participant while the user is reading.
@@ -4325,16 +4717,22 @@ export default function App() {
     </>
   );
 
+  const brandBadgeContent = branding.iconUrl ? (
+    <img src={branding.iconUrl} alt={branding.appName} className="brand-mark-image" />
+  ) : (
+    brandingInitials(branding.appName)
+  );
+
   if (authLoading && !authenticated) {
-    return <main className="loading-screen">Loading OrgOps...</main>;
+    return <main className="loading-screen">Loading {branding.appName || "OrgOps"}...</main>;
   }
 
   if (!authenticated) {
     return (
       <main className="login-screen">
         <section className="login-copy">
-          <div className="brand-mark large">OO</div>
-          <p>OrgOps User Workspace</p>
+          <div className="brand-mark large">{brandBadgeContent}</div>
+          <p>{branding.appName} {branding.subtitle || "User Workspace"}</p>
           <h1>Welcome back</h1>
           <span>Sign in to talk to your team and agents.</span>
         </section>
@@ -4342,7 +4740,7 @@ export default function App() {
         <form className="login-card" onSubmit={handleLogin}>
           <div>
             <span>Sign in</span>
-            <strong>OrgOps</strong>
+            <strong>{branding.appName}</strong>
           </div>
           {error ? <div className="notice error">{error}</div> : null}
           <label>
@@ -4374,8 +4772,8 @@ export default function App() {
     return (
       <main className="login-screen">
         <section className="login-copy">
-          <div className="brand-mark large">OO</div>
-          <p>OrgOps User Workspace</p>
+          <div className="brand-mark large">{brandBadgeContent}</div>
+          <p>{branding.appName} {branding.subtitle || "User Workspace"}</p>
           <h1>Set a new password</h1>
           <span>Finish first-time setup before opening your workspace.</span>
         </section>
@@ -4383,7 +4781,7 @@ export default function App() {
         <form className="login-card" onSubmit={handlePasswordUpdate}>
           <div>
             <span>First login</span>
-            <strong>{username || "OrgOps"}</strong>
+            <strong>{username || branding.appName}</strong>
           </div>
           <p className="login-hint">
             Your temporary password worked. Choose a new password with at least 8 characters.
@@ -4446,10 +4844,10 @@ export default function App() {
             <span>Menu</span>
           </button>
           <div className="topbar-brand">
-            <div className="brand-mark topbar-brand-mark">OO</div>
+            <div className="brand-mark topbar-brand-mark">{brandBadgeContent}</div>
             <div className="topbar-brand-copy">
-              <strong>OrgOps</strong>
-              <span>User workspace</span>
+              <strong>{branding.appName}</strong>
+              <span>{branding.subtitle || "User workspace"}</span>
             </div>
           </div>
           <button
@@ -4614,121 +5012,51 @@ export default function App() {
         </button>
 
         <section className="sidebar-section">
-          <div className="channel-list">
-            {groupedChannels.map((group) => {
-              const isCollapsed = collapsedChannelGroups[group.id];
-              return (
-                <section className="channel-group" key={group.id}>
-                  <button
-                    type="button"
-                    className="channel-group-toggle"
-                    aria-expanded={!isCollapsed}
-                    onClick={() =>
-                      setCollapsedChannelGroups((current) => ({
-                        ...current,
-                        [group.id]: !current[group.id]
-                      }))
-                    }
-                  >
-                    <span>{group.label}</span>
-                    <em>{group.channels.length}</em>
-                    <strong>{isCollapsed ? "+" : "-"}</strong>
-                  </button>
-
-                  {!isCollapsed ? (
-                    <div className="channel-group-items">
-                      {group.channels.map((channel) => {
-                        const pinned = pinnedChannelIdSet.has(channel.id);
-                        const label = channelLabel(channel, username);
-                        const name = channelDisplayName(channel, username);
-                        const unread = unreadCounts[channel.id];
-                        return (
-                          <div
-                            className={[
-                              "channel-list-row",
-                              channel.id === activeChannelId ? "active" : "",
-                              pinned ? "pinned" : "",
-                              unread ? "unread" : ""
-                            ]
-                              .filter(Boolean)
-                              .join(" ")}
-                            key={channel.id}
-                          >
-                            <button
-                              className="channel-select-button"
-                              onClick={() => selectChannel(channel.id)}
-                              title={label}
-                              type="button"
-                            >
-                              <span className="channel-rail-avatar" aria-hidden="true">
-                                {channelInitials(name)}
-                              </span>
-                              <ChannelGlyph channel={channel} pinned={pinned} />
-                              <span className="channel-name">{name}</span>
-                              {unread ? <em>{unread}</em> : null}
-                            </button>
-                            <button
-                              aria-label={pinned ? "Unpin channel" : "Pin channel"}
-                              className="channel-pin-button"
-                              onClick={() => togglePinnedChannel(channel.id)}
-                              title={pinned ? "Unpin channel" : "Pin channel"}
-                              type="button"
-                            >
-                              <svg viewBox="0 0 16 16" aria-hidden="true">
-                                {pinned ? (
-                                  <path d="M3 3l10 10M10.2 1.8l4 4-1.6 1.6-.9 3.3-5.4-5.4 3.3-.9zM6.3 9.7l-3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-                                ) : (
-                                  <path d="M10.2 1.8l4 4-1.6 1.6-.9 3.3-5.4-5.4 3.3-.9zM6.3 9.7l-3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-                                )}
-                              </svg>
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                </section>
-              );
-            })}
-            {archivedChannels.length > 0 ? (
-              <section className="channel-group">
-                <button
-                  type="button"
-                  className="channel-group-toggle"
-                  aria-expanded={showArchivedChannels}
-                  onClick={() => setShowArchivedChannels((current) => !current)}
-                >
-                  <span>Archived</span>
-                  <em>{archivedChannels.length}</em>
-                  <strong>{showArchivedChannels ? "-" : "+"}</strong>
-                </button>
-
-                {showArchivedChannels ? (
-                  <div className="channel-group-items archived-channel-items">
-                    {archivedChannels.map((channel) => (
-                      <div
-                        className={`channel-list-row archived-channel-row${channel.id === activeChannelId ? " active" : ""}`}
-                        key={channel.id}
-                      >
-                        <button
-                          className="channel-select-button"
-                          onClick={() => selectChannel(channel.id)}
-                          title={channelLabel(channel, username)}
-                          type="button"
-                        >
-                          <span className="channel-rail-avatar" aria-hidden="true">
-                            {channelInitials(channelDisplayName(channel, username))}
-                          </span>
-                          <ChannelGlyph channel={channel} pinned={false} />
-                          <span className="channel-name">{channelDisplayName(channel, username)}</span>
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
-          </div>
+          <SidebarNavigation
+            groupOrder={sidebarGroupOrder}
+            collapsedGroups={collapsedChannelGroups}
+            onToggleGroupCollapse={(groupId) =>
+              setCollapsedChannelGroups((current) => ({
+                ...current,
+                [groupId]: !current[groupId]
+              }))
+            }
+            onReorderGroups={handleReorderSidebarGroups}
+            onMoveGroupOffset={handleMoveSidebarGroupOffset}
+            activeChannelId={activeChannelId}
+            pinnedChannels={pinnedSidebarChannels}
+            recentChannels={recentSidebarChannels}
+            directChannels={directSidebarChannels}
+            standardChannels={standardSidebarChannels}
+            sharedChannels={sharedSidebarChannels}
+            archivedChannels={archivedChannels}
+            showArchivedChannels={showArchivedChannels}
+            onToggleArchivedChannels={() => setShowArchivedChannels((current) => !current)}
+            folders={sidebarFolders}
+            folderRoots={folderTree.roots}
+            pinnedFolderNodes={folderTree.pinnedNodes}
+            channelFolderMap={channelFolderMap}
+            renderChannelMeta={(channel) => {
+              const pinned = pinnedChannelIdSet.has(channel.id);
+              const name = channelDisplayName(channel, username);
+              return {
+                id: channel.id,
+                name,
+                label: channelLabel(channel, username),
+                initials: channelInitials(name),
+                pinned,
+                unread: unreadCounts[channel.id] ?? 0,
+                archived: Boolean(channel.archivedAt),
+                glyph: <ChannelGlyph channel={channel} pinned={pinned && !channel.archivedAt} />
+              };
+            }}
+            onSelectChannel={(id) => selectChannel(id)}
+            onTogglePinChannel={(id) => togglePinnedChannel(id)}
+            onCreateFolder={handleCreateSidebarFolder}
+            onUpdateFolder={handleUpdateSidebarFolder}
+            onDeleteFolder={handleDeleteSidebarFolder}
+            onAssignChannelToFolder={handleAssignChannelToFolder}
+          />
         </section>
         <div
           className="sidebar-resize-handle"
@@ -4757,6 +5085,39 @@ export default function App() {
             <span>Workspace</span>
             <div className="workspace-title-row">
               <h1 title={channelLabel(activeChannel, username)}>{channelLabel(activeChannel, username)}</h1>
+              {activeChannel && !activeChannel.archivedAt ? (
+                <button
+                  type="button"
+                  className={`workspace-title-pin-button${pinnedChannelIdSet.has(activeChannel.id) ? " pinned" : ""}`}
+                  aria-label={pinnedChannelIdSet.has(activeChannel.id) ? "Unpin session" : "Pin session"}
+                  aria-pressed={pinnedChannelIdSet.has(activeChannel.id)}
+                  title={pinnedChannelIdSet.has(activeChannel.id) ? "Unpin session from sidebar" : "Pin session to sidebar"}
+                  onClick={() => togglePinnedChannel(activeChannel.id)}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    {pinnedChannelIdSet.has(activeChannel.id) ? (
+                      <path
+                        d="M3 3l10 10M10.2 1.8l4 4-1.6 1.6-.9 3.3-5.4-5.4 3.3-.9zM6.3 9.7l-3 3"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    ) : (
+                      <path
+                        d="M10.2 1.8l4 4-1.6 1.6-.9 3.3-5.4-5.4 3.3-.9zM6.3 9.7l-3 3"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    )}
+                  </svg>
+                  <span>{pinnedChannelIdSet.has(activeChannel.id) ? "Pinned" : "Pin"}</span>
+                </button>
+              ) : null}
             </div>
             <p>
               {activeChannel?.archivedAt
@@ -5042,31 +5403,16 @@ export default function App() {
                                 secretPart.kind === "secret-input" ? (
                                   <OrgopsSecretInput
                                     agentName={postingAgentName}
+                                    channelId={event.channelId ?? activeChannelId ?? undefined}
                                     key={`${event.id}-secret-input-${jsonIndex}-${secretIndex}`}
                                     spec={secretPart.spec}
                                   />
                                 ) : (
-                                  splitInlineSensitiveText(secretPart.text).map((inlinePart, inlineIndex) =>
-                                    inlinePart.kind === "sensitive" ? (
-                                      <InlineSensitiveSpan
-                                        key={`${event.id}-inline-sensitive-${jsonIndex}-${secretIndex}-${inlineIndex}`}
-                                        value={inlinePart.value}
-                                        label={inlinePart.label}
-                                      />
-                                    ) : (
-                                      <ReactMarkdown
-                                        remarkPlugins={[remarkGfm]}
-                                        components={{
-                                          a: ({ node: _node, ...props }) => (
-                                            <a {...props} target="_blank" rel="noreferrer" />
-                                          )
-                                        }}
-                                        key={`${event.id}-markdown-${jsonIndex}-${secretIndex}-${inlineIndex}`}
-                                      >
-                                        {inlinePart.text}
-                                      </ReactMarkdown>
-                                    )
-                                  )
+                                  <SensitiveMarkdown
+                                    key={`${event.id}-markdown-${jsonIndex}-${secretIndex}`}
+                                    keyPrefix={`${event.id}-${jsonIndex}-${secretIndex}`}
+                                    text={secretPart.text}
+                                  />
                                 )
                               )
                             )
