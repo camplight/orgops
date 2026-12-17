@@ -220,6 +220,9 @@ of truth for ordering and policy.
 - `events`: append-only event log (`type`, `payload_json`, `source`, `channel_id`, `deliver_at`, `status`, failure counters, idempotency key)
 - `event_payload_blobs`: file-backed storage metadata for oversized event payload JSON spilled out of SQLite
 - `event_receipts`: per-agent delivery state (`PENDING`/`DELIVERED`/`DEAD`) with durable attempt count, last error, bounded exponential `retry_at`, and acknowledgement timestamps. Polling is non-destructive; successful handling acknowledges after the turn.
+- Migration 067 marks legacy channel-less `event.deadlettered` bookkeeping as
+  `DELIVERED` only when it has no receipts. This closes misleading pending rows
+  without replaying human messages or altering receipt-backed delivery.
 - `recurring_schedules`: API-owned cron schedules with channel/target, IANA timezone, payload, active/paused state, misfire policy, next fire, last occurrence/error, creator metadata, and optimistic version/timestamps
 
 ### Memory Summaries
