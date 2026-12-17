@@ -296,6 +296,7 @@ describe("tool response history reuse", () => {
     expect(Object.hasOwn(output.eventTypes[0]!, "payloadExample")).toBe(true);
     expect(output.values[0]).toBeUndefined();
     // Real SDK prompt validation runs again, as it does on a runner correction.
+    models.current = scriptedModel([answerStep]);
     const correction = await generate("openai:test", [
       { role: "user", content: "Check the registry" },
       ...result.responseMessages!,
