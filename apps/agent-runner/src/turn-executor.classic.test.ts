@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { generate, type LlmTool } from "@orgops/llm";
+import { clearOrgOpsPlugins, registerOrgOpsPlugin, type PluginTurnContext } from "@orgops/schemas";
 import { createTurnExecutor } from "./turn-executor";
 import { TURN_CANCEL_EVENT_TYPE, createTurnCancellations, type ActiveTurnCancel } from "./turn-cancel";
 import type { ReplyDraftMessage } from "./reply-draft";
@@ -39,6 +40,7 @@ function setup(
     trigger?: Partial<Event>;
     events?: Event[];
     replyDrafts?: boolean;
+    secrets?: Record<string, string>;
   } = {},
 ) {
   const emitted: Array<{
@@ -96,7 +98,7 @@ function setup(
       }),
       getChannelParticipationValidationError: async () => null,
       ensureLifecycleChannel: async () => "lifecycle",
-      getPackageSecretsEnv: async () => ({}),
+      getPackageSecretsEnv: async () => options.secrets ?? {},
     },
   });
   return {
@@ -141,6 +143,86 @@ const stopEvent = (triggerEventId = "trigger"): Event => ({
   source: "human:ana",
   channelId: "chat",
   payload: { targetAgentName: "tester", triggerEventId, requestedBy: "human:ana" },
+});
+
+describe("turn context providers", () => {
+  it.each([
+    ["OFF", null, false],
+    ["FULL_CHANNEL_EVENTS", null, true],
+    ["FULL_CHANNEL_EVENTS", "agent.context.cleared", false],
+    ["FULL_CHANNEL_EVENTS", "agent.context.compacted", false],
+  ] as const)("composes scoped reference data before the batch (%s, %s)", async (mode, boundary, includeHistory) => {
+    const request = vi.fn((ctx: PluginTurnContext) =>
+      ctx.getSecret("APP_TOKEN") === "test-secret" ? "private-preference" : null);
+    registerOrgOpsPlugin({
+      name: "test", contextAgentNames: ["tester"], replacesBridgeOrigin: true, provideTurnContext: request,
+    });
+    try {
+      const ctx = setup({
+        secrets: { APP_TOKEN: "test-secret" },
+        agentOverrides: { memoryContextMode: mode, emitAuditEvents: true },
+        fetch: (path) => {
+          if (path === "/api/channels") {
+            const participants = [{ subscriberType: "AGENT", subscriberId: "tester" }];
+            return Response.json([
+              { id: "chat", kind: "INTEGRATION_BRIDGE", parentChannelId: "parent", participants },
+              { id: "parent", participants },
+            ]);
+          }
+          if (boundary && path.includes("typePrefix=agent.context.")) {
+            return Response.json([{ id: "boundary", type: boundary, createdAt: 100 }]);
+          }
+        },
+      });
+      vi.mocked(generate).mockResolvedValueOnce({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","noReply":true}' });
+      await ctx.run();
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(ctx.apiFetch.mock.calls.some(([path]) => path === "/api/channels/chat/context")).toBe(false);
+      expect(request.mock.calls[0]![0]).toMatchObject({
+        agentName: "tester", channelId: "chat", channelKind: "INTEGRATION_BRIDGE", includeHistory,
+        apiFetch: ctx.apiFetch,
+      });
+      const messages = vi.mocked(generate).mock.calls[0]![1];
+      const index = messages.findIndex(m => String(m.content).includes("private-preference"));
+      expect(index).toBeGreaterThan(0);
+      expect(messages[index]?.role).toBe("user");
+      expect(messages.slice(index + 1).some(m => String(m.content).includes("question"))).toBe(true);
+      expect(JSON.stringify(messages)).not.toContain("test-secret");
+      expect(JSON.stringify(ctx.emitted)).not.toContain("private-preference");
+      expect(JSON.stringify(ctx.emitted)).toContain("context provider data omitted");
+    } finally {
+      clearOrgOpsPlugins();
+    }
+  });
+
+  it.each([undefined, false, true])("respects replacesBridgeOrigin=%s even on failure", async replacesBridgeOrigin => {
+    registerOrgOpsPlugin({
+      name: "other", contextAgentNames: ["other"], replacesBridgeOrigin: true, provideTurnContext: () => null,
+    });
+    registerOrgOpsPlugin({
+      name: "test", replacesBridgeOrigin, provideTurnContext: () => { throw Error("failed"); },
+    });
+    try {
+      const participants = [{ subscriberType: "AGENT", subscriberId: "tester" }];
+      const ctx = setup({
+        agentOverrides: { memoryContextMode: "FULL_CHANNEL_EVENTS" },
+        fetch: path => {
+          if (path === "/api/channels") return Response.json([
+            { id: "chat", kind: "INTEGRATION_BRIDGE", parentChannelId: "parent", participants },
+            { id: "parent", participants },
+          ]);
+          if (path === "/api/channels/chat/context") return Response.json({
+            origin: { id: "origin-event", channelId: "parent", payload: { text: "prior" } },
+          });
+        },
+      });
+      vi.mocked(generate).mockResolvedValueOnce({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","noReply":true}' });
+      await ctx.run();
+      expect(JSON.stringify(vi.mocked(generate).mock.calls[0]![1]).includes("origin-event")).toBe(!replacesBridgeOrigin);
+    } finally {
+      clearOrgOpsPlugins();
+    }
+  });
 });
 
 describe("CLASSIC deliberate silence", () => {

@@ -225,6 +225,32 @@ of truth for ordering and policy.
   without replaying human messages or altering receipt-backed delivery.
 - `recurring_schedules`: API-owned cron schedules with channel/target, IANA timezone, payload, active/paused state, misfire policy, next fire, last occurrence/error, creator metadata, and optimistic version/timestamps
 
+### Turn context providers
+
+Registered `OrgOpsPlugin`s may implement `provideTurnContext(ctx: PluginTurnContext)`
+returning a string or `null`, synchronously or asynchronously. For a subscribed
+active channel, native prompt composition (CLASSIC and RLM, not WRAPPED)
+calls matching hooks concurrently once per batch, not per tool step or retry.
+`contextAgentNames?: string[]` filters by exact agent name (absent matches all;
+empty matches none). If any matching hook sets `replacesBridgeOrigin: true`
+(default false), the runner omits the native integration bridge origin from
+system guidance even if that hook fails or returns nothing.
+
+Trusted plugins run in process. The context supplies `agentName`, `channelId`,
+optional `channelKind`, `includeHistory`, `signal`, runner `apiFetch`, and
+`getSecret(key)` (own keys of this turn's injected secrets only). Hooks must
+authorize the channel and omit history when `includeHistory` is false (memory
+OFF, clear/compact boundary or invisible parent). Turn cancellation or a
+1500 ms deadline aborts the signal and stops waiting even if an async hook
+ignores it. Errors and blank results omit that provider without failing the turn.
+
+Contexts must fit whole in registration order within 16000 UTF-8 bytes
+combined and the remaining memory budget
+after reserving the current batch. They appear as untrusted user-role
+`context.provider.data` records immediately before the current batch marker,
+not as instructions. The prompt audit substitutes a placeholder; provider
+logs contain status and duration, not response bodies or credentials.
+
 ### Memory Summaries
 
 - `channel_memory_recent`, `channel_memory_full`

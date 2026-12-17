@@ -15,6 +15,16 @@ export type PluginToolFamily = {
   isAvailable?: (agent: any) => boolean;
 };
 
+export type PluginTurnContext = {
+  agentName: string;
+  channelId: string;
+  channelKind?: string;
+  includeHistory: boolean;
+  signal: AbortSignal;
+  apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  getSecret: (key: string) => string | undefined;
+};
+
 export type PluginTurnCompleteContext = {
   agent: any;
   channelId: string;
@@ -38,6 +48,9 @@ export type OrgOpsPlugin = {
   recoverableEventTypes?: string[];
   shouldHandleEvent?: (agent: any, event: any) => "allow" | "ignore" | "pass";
   shouldIsolateTurn?: (event: any) => boolean;
+  contextAgentNames?: string[];
+  replacesBridgeOrigin?: boolean;
+  provideTurnContext?(ctx: PluginTurnContext): string | null | Promise<string | null>;
   onTurnComplete?: (ctx: PluginTurnCompleteContext) => Promise<void> | void;
   onDrain?: (ctx: PluginDrainContext) => Promise<void> | void;
 };
