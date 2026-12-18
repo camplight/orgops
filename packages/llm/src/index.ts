@@ -10,10 +10,12 @@ import {
   splitRealtimeInstructions,
 } from "./openai-realtime";
 import { generateWithBedrock } from "./bedrock";
+import { claudeModelRejectsTemperature } from "./claude-models";
 
 export { isOpenAIRealtimeModel } from "./openai-realtime";
 export { parsePartialJson } from "ai";
 export { signAwsV4Request, buildBedrockCanonicalUri, generateWithBedrock } from "./bedrock";
+export { claudeModelRejectsTemperature } from "./claude-models";
 
 export type LlmMessage = ModelMessage;
 
@@ -589,7 +591,8 @@ export async function generate(
     !(
       (provider === "openai" || provider === "openrouter") &&
       isOpenAIReasoningModel(modelName)
-    );
+    ) &&
+    !claudeModelRejectsTemperature(modelName);
 
   const callArgs = {
     model,
