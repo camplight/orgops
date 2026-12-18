@@ -33,6 +33,7 @@ lists them with comments.
 | `ORGOPS_API_URL` | `http://localhost:8787` | API base URL |
 | `ORGOPS_RUNNER_ID_FILE` | `.agent-runner-id` | Where the stable runner ID is stored |
 | `ORGOPS_RUNNER_NAME` | — | Display name on registration |
+| `ORGOPS_RUNNER_API_TIMEOUT_MS` | `60000` | Deadline for each runner → API request; `0` disables it |
 | `ORGOPS_LLM_STUB` | — | `1` stubs all LLM calls |
 | `ORGOPS_LLM_CALL_TIMEOUT_MS` | `10800000` | Default LLM call timeout |
 | `ORGOPS_HISTORY_MAX_EVENTS` / `ORGOPS_HISTORY_MAX_CHARS` | `250` / `120000` | Upper bounds for prompt history |

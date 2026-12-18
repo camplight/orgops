@@ -29,6 +29,8 @@ export type WrapperCommandConfig = {
   args?: unknown;
   cwd?: unknown;
   timeoutMs?: unknown;
+  /** Time between SIGTERM and SIGKILL when the command is stopped (default 2000 ms). */
+  killGraceMs?: unknown;
   env?: unknown;
   parse?: unknown;
 };

@@ -18,9 +18,14 @@ type NormalizedCommand = {
   args?: string[];
   cwd?: string;
   timeoutMs: number;
+  killGraceMs: number;
   env: Record<string, string>;
   parse?: "text" | "json-payloads";
 };
+
+const DEFAULT_KILL_GRACE_MS = 2_000;
+// A stopped command must not be able to hold its turn open indefinitely.
+const MAX_KILL_GRACE_MS = 5 * 60_000;
 
 type CommandResult = {
   exitCode: number | null;
@@ -155,6 +160,7 @@ function normalizeCommand(
     args: readStringArray(config?.args),
     cwd: resolveCommandCwd(config?.cwd, fallbackCwd, projectRoot),
     timeoutMs,
+    killGraceMs: Math.min(readPositiveInt(config?.killGraceMs, DEFAULT_KILL_GRACE_MS), MAX_KILL_GRACE_MS),
     env: readStringEnv(config?.env),
     parse: parse === "json-payloads" ? "json-payloads" : parse === "text" ? "text" : undefined,
   };
@@ -353,7 +359,7 @@ async function runCommand(
           child.stderr?.destroy();
           settleResult(exitedCode, exitedSignal ?? "SIGKILL");
         }, 1000);
-      }, 2000);
+      }, commandConfig.killGraceMs);
     };
     const onAbort = () => {
       terminateChild();
@@ -392,7 +398,12 @@ async function runCommand(
     child.on("exit", (exitCode, signal) => {
       exitedCode = exitCode;
       exitedSignal = signal;
-      if (killRequested && !settled && !closeGraceTimeout) {
+      // With a configured longer kill grace, the shell may exit on SIGTERM while the real
+      // command is still shutting down; let the force-kill timer decide instead of the
+      // short close grace below.
+      const waitForKillGrace =
+        commandConfig.killGraceMs > DEFAULT_KILL_GRACE_MS && forceKillTimeout !== null;
+      if (killRequested && !settled && !closeGraceTimeout && !waitForKillGrace) {
         closeGraceTimeout = setTimeout(() => {
           if (settled) return;
           child.stdout?.destroy();
@@ -678,6 +689,7 @@ async function ensureSourceCheckout(
         args: cloneCommand,
         cwd: workspacePath,
         timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+        killGraceMs: DEFAULT_KILL_GRACE_MS,
         env: {},
       },
       baseEnv,
@@ -695,6 +707,7 @@ async function ensureSourceCheckout(
         args: fetchOrPull,
         cwd: targetDir,
         timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+        killGraceMs: DEFAULT_KILL_GRACE_MS,
         env: {},
       },
       baseEnv,
@@ -709,6 +722,7 @@ async function ensureSourceCheckout(
           args: ["checkout", "FETCH_HEAD"],
           cwd: targetDir,
           timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+          killGraceMs: DEFAULT_KILL_GRACE_MS,
           env: {},
         },
         baseEnv,
