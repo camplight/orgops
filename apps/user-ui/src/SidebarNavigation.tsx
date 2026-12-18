@@ -544,9 +544,11 @@ export function SidebarNavigation<TChannel extends { id: string }>({
                 <span className="channel-group-drag-grip" aria-hidden="true">
                   ⋮⋮
                 </span>
-                <span>{SIDEBAR_GROUP_LABELS[groupId]}</span>
-                <em>{count}</em>
-                <strong>{isCollapsed ? "+" : "-"}</strong>
+                <svg className="channel-group-chevron" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+                  <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span className="channel-group-label">{SIDEBAR_GROUP_LABELS[groupId]}</span>
+                <em className="channel-group-count">{count}</em>
               </button>
 
               <div className="channel-group-controls">
@@ -672,9 +674,11 @@ export function SidebarNavigation<TChannel extends { id: string }>({
               aria-expanded={showArchivedChannels}
               onClick={onToggleArchivedChannels}
             >
-              <span>Archived</span>
-              <em>{archivedChannels.length}</em>
-              <strong>{showArchivedChannels ? "-" : "+"}</strong>
+              <svg className="channel-group-chevron" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+                <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span className="channel-group-label">Archived</span>
+              <em className="channel-group-count">{archivedChannels.length}</em>
             </button>
           </div>
 
