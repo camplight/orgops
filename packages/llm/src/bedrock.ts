@@ -1,13 +1,45 @@
 import { createHash, createHmac } from "node:crypto";
 import type { GenerateOptions, GenerateResult, LlmMessage, LlmTool, LlmUsage } from "./index";
+import { claudeModelRejectsTemperature } from "./claude-models";
 
 export type BedrockEnv = Record<string, string | undefined>;
+
+export type AwsCredentials = {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+};
 
 export type BedrockGenerateDeps = {
   toolJsonSchema: (tool: LlmTool) => Promise<Record<string, unknown>>;
   fetchImpl?: typeof fetch;
   now?: () => Date;
+  /** Overrides the AWS default credential chain (used when no bearer token or static keys are set). */
+  defaultCredentials?: () => Promise<AwsCredentials>;
 };
+
+let defaultChainProvider: (() => Promise<AwsCredentials>) | null = null;
+
+/**
+ * AWS default credential chain: env, shared config/SSO, web identity (EKS IRSA),
+ * container credentials (ECS / EKS Pod Identity) and EC2 instance role. The provider
+ * caches credentials and refreshes them shortly before they expire.
+ */
+async function resolveDefaultChainCredentials(): Promise<AwsCredentials> {
+  if (!defaultChainProvider) {
+    const { defaultProvider } = await import("@aws-sdk/credential-provider-node");
+    defaultChainProvider = defaultProvider() as () => Promise<AwsCredentials>;
+  }
+  return defaultChainProvider();
+}
+
+const BEDROCK_TOOL_NAME_MAX = 64;
+
+/** Bedrock only accepts tool names matching [a-zA-Z0-9_-]{1,64}; anything else fails the whole request. */
+export function sanitizeBedrockToolName(name: string): string {
+  const cleaned = name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, BEDROCK_TOOL_NAME_MAX);
+  return cleaned || "tool";
+}
 
 type BedrockContentBlock =
   | { text: string }
@@ -254,7 +286,7 @@ function toBedrockMessages(messages: LlmMessage[]): {
             blocks.push({
               toolUse: {
                 toolUseId: String(part.toolCallId ?? ""),
-                name: String(part.toolName ?? ""),
+                name: sanitizeBedrockToolName(String(part.toolName ?? "")),
                 input,
               },
             });
@@ -344,11 +376,23 @@ export async function generateWithBedrock(
   const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
   const sessionToken = env.AWS_SESSION_TOKEN?.trim();
 
-  if (!bearerToken && (!accessKeyId || !secretAccessKey)) {
-    throw new Error(
-      "AWS Bedrock requires either AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY.",
-    );
-  }
+  const staticCredentials: AwsCredentials | null =
+    accessKeyId && secretAccessKey ? { accessKeyId, secretAccessKey, sessionToken } : null;
+  // Neither a bearer token nor static keys: fall back to the AWS default chain so pods
+  // with an IAM role (EKS, ECS, EC2) work without long-lived keys.
+  const resolveCredentials = async (): Promise<AwsCredentials> => {
+    if (staticCredentials) return staticCredentials;
+    try {
+      return await (deps.defaultCredentials ?? resolveDefaultChainCredentials)();
+    } catch (error) {
+      throw new Error(
+        "AWS Bedrock requires AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, " +
+          `or credentials from the AWS default chain (IAM role, web identity, profile): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+      );
+    }
+  };
 
   const endpointBase = (
     env.AWS_BEDROCK_ENDPOINT?.trim() || `https://bedrock-runtime.${region}.amazonaws.com`
@@ -406,7 +450,9 @@ export async function generateWithBedrock(
     }
 
     const inferenceConfig: Record<string, unknown> = {};
-    if (options.temperature !== undefined) inferenceConfig.temperature = options.temperature;
+    if (options.temperature !== undefined && !claudeModelRejectsTemperature(modelName)) {
+      inferenceConfig.temperature = options.temperature;
+    }
     if (options.maxTokens !== undefined) inferenceConfig.maxTokens = options.maxTokens;
 
     const payload: Record<string, unknown> = {
@@ -422,17 +468,20 @@ export async function generateWithBedrock(
           "Content-Type": "application/json",
           Authorization: `Bearer ${bearerToken}`,
         }
-      : signAwsV4Request({
-          method: "POST",
-          url,
-          body: bodyStr,
-          region,
-          service: "bedrock",
-          accessKeyId: accessKeyId!,
-          secretAccessKey: secretAccessKey!,
-          sessionToken,
-          now: deps.now?.(),
-        });
+      : await (async () => {
+          const credentials = await resolveCredentials();
+          return signAwsV4Request({
+            method: "POST",
+            url,
+            body: bodyStr,
+            region,
+            service: "bedrock",
+            accessKeyId: credentials.accessKeyId,
+            secretAccessKey: credentials.secretAccessKey,
+            sessionToken: credentials.sessionToken,
+            now: deps.now?.(),
+          });
+        })();
 
     const response = await fetchImpl(url, {
       method: "POST",
@@ -458,9 +507,15 @@ export async function generateWithBedrock(
     finishReason = data.stopReason ?? "end_turn";
 
     const assistantBlocks = data.output?.message?.content ?? [];
+    // Replay the model's own tool calls with names Bedrock accepts; an invalid name
+    // (e.g. a hallucinated "functions.shell") would otherwise fail every later step.
     bedrockMessages.push({
       role: "assistant",
-      content: assistantBlocks,
+      content: assistantBlocks.map((block) =>
+        "toolUse" in block && block.toolUse
+          ? { toolUse: { ...block.toolUse, name: sanitizeBedrockToolName(block.toolUse.name) } }
+          : block,
+      ),
     });
 
     const textParts: string[] = [];
