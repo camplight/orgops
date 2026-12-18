@@ -5573,3 +5573,81 @@ button {
   display: none;
 }
 
+
+/* Folders in the collapsed icon rail: render each folder as a 40px tile like the channel avatars,
+   so folder names, nesting indents and hints can't widen the rail and push the avatars out of view. */
+@media (min-width: 761px) {
+  .sidebar-collapsed .channel-list {
+    overflow-x: hidden;
+  }
+
+  .sidebar-collapsed .sidebar-folder-node,
+  .sidebar-collapsed .sidebar-folder-children {
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding-left: 0;
+  }
+
+  .sidebar-collapsed .sidebar-folder-row,
+  .sidebar-collapsed .sidebar-folder-row:hover {
+    justify-content: center;
+    padding: 0;
+    background: transparent;
+  }
+
+  .sidebar-collapsed .sidebar-folder-toggle {
+    position: relative;
+    flex: 0 0 auto;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 12px;
+    background: #1e293b;
+    color: #cbd5e1;
+    transition:
+      border-radius 0.15s ease,
+      background 0.15s ease;
+  }
+
+  .sidebar-collapsed .sidebar-folder-toggle:hover {
+    border-radius: 14px;
+    background: #334155;
+  }
+
+  /* An open folder gets an outline so its channels below read as its contents. */
+  .sidebar-collapsed .sidebar-folder-toggle[aria-expanded="true"] {
+    box-shadow: inset 0 0 0 1.5px rgba(148, 163, 184, 0.45);
+  }
+
+  .sidebar-collapsed .sidebar-folder-icon {
+    width: 18px;
+    height: 18px;
+  }
+
+  .sidebar-collapsed .sidebar-folder-toggle em {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 18px;
+    height: 18px;
+    margin: 0;
+    padding: 0 4px;
+    border: 2px solid #0f172a;
+    border-radius: 999px;
+    background: #475569;
+    color: #f8fafc;
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 14px;
+    text-align: center;
+  }
+
+  .sidebar-collapsed .sidebar-folder-caret,
+  .sidebar-collapsed .sidebar-folder-name,
+  .sidebar-collapsed .sidebar-folder-empty,
+  .sidebar-collapsed .sidebar-folder-inline-form {
+    display: none;
+  }
+}
