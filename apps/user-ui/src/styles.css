@@ -801,34 +801,54 @@ button {
   gap: 8px;
   width: 100%;
   min-width: 0;
-  padding: 2px 2px 3px;
+  padding: 2px 2px 3px 4px;
   border: 0;
   background: transparent;
   color: #94a3b8;
   text-align: left;
+  justify-content: flex-start;
 }
 
-.channel-group-toggle span {
+.channel-group-toggle:hover {
+  color: #e2e8f0;
+}
+
+.channel-group-label {
   min-width: 0;
-  flex: 1;
   overflow: hidden;
   font-size: 11px;
-  font-weight: 900;
-  letter-spacing: 0.1em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-align: left;
   text-overflow: ellipsis;
   text-transform: uppercase;
   white-space: nowrap;
 }
 
-.channel-group-toggle strong {
-  display: grid;
+.channel-group-toggle .channel-group-count {
   flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
-  place-items: center;
-  color: #cbd5e1;
-  font-size: 14px;
-  line-height: 1;
+  min-width: 18px;
+  height: 16px;
+  margin-right: auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  color: #94a3b8;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.channel-group-chevron {
+  flex: 0 0 auto;
+  color: #64748b;
+  transition: transform 0.12s ease;
+}
+
+.channel-group-toggle[aria-expanded="false"] .channel-group-chevron {
+  transform: rotate(-90deg);
 }
 
 .channel-group-items {
@@ -5196,6 +5216,7 @@ button {
 
 /* Reorderable sidebar groups */
 .channel-group-header {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -5206,16 +5227,21 @@ button {
   min-width: 0;
 }
 
+/* Grip sits in the gutter so it never shifts the label off the left edge. */
 .channel-group-drag-grip {
+  position: absolute;
+  left: -12px;
+  top: 50%;
+  transform: translateY(-50%);
   font-size: 10px;
-  opacity: 0.35;
+  opacity: 0;
   cursor: grab;
   letter-spacing: -1px;
-  margin-right: 2px;
+  transition: opacity 0.12s ease;
 }
 
 .channel-group-header:hover .channel-group-drag-grip {
-  opacity: 0.75;
+  opacity: 0.6;
 }
 
 .channel-group-controls {
@@ -5537,7 +5563,13 @@ button {
 
 .sidebar-collapsed .channel-group-controls,
 .sidebar-collapsed .channel-folder-picker-wrap,
-.sidebar-collapsed .sidebar-folder-actions {
+.sidebar-collapsed .sidebar-folder-actions,
+.sidebar-collapsed .sidebar-folder-empty-cta {
+  display: none;
+}
+
+/* In the icon rail, drop groups that have nothing to show instead of leaving empty dividers. */
+.sidebar-collapsed .channel-group:not(:has(.channel-list-row, .sidebar-folder-node)) {
   display: none;
 }
 

@@ -1134,6 +1134,9 @@ export default function App() {
   const messagesPanelRef = useRef<HTMLElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  // Set when a navigation (e.g. CMD+K select/create) should land the caret in the composer once it renders.
+  const pendingComposerFocusRef = useRef(false);
+  const [composerFocusRequest, setComposerFocusRequest] = useState(0);
   const composerUserHeightRef = useRef<number | null>(readStoredComposerHeight());
   const composerDragDepthRef = useRef(0);
   const [composerResizing, setComposerResizing] = useState(false);
@@ -3088,6 +3091,22 @@ export default function App() {
     window.requestAnimationFrame(() => conversationNameInputRef.current?.focus());
   }, [showConversationDialog]);
 
+  function requestComposerFocus() {
+    pendingComposerFocusRef.current = true;
+    setComposerFocusRequest((current) => current + 1);
+  }
+
+  useEffect(() => {
+    if (!pendingComposerFocusRef.current || showConversationDialog || showCommandPalette) return;
+    const frame = window.requestAnimationFrame(() => {
+      const textarea = composerTextareaRef.current;
+      if (!textarea) return;
+      pendingComposerFocusRef.current = false;
+      if (!textarea.disabled) textarea.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [composerFocusRequest, activeChannelId, showConversationDialog, showCommandPalette]);
+
   useEffect(() => {
     if (!authenticated || mustChangePassword) return;
     function handlePopState() {
@@ -3595,6 +3614,7 @@ export default function App() {
         setCollapsedChannelGroups((current) => ({ ...current, channels: false }));
         await refreshChannels(created.id);
       }
+      requestComposerFocus();
       setConversationName("");
       setConversationDescription("");
       setSelectedConversationAgents([]);
@@ -6086,6 +6106,7 @@ export default function App() {
           onSelectChannel={(channelId) => {
             setShowCommandPalette(false);
             selectChannel(channelId);
+            requestComposerFocus();
           }}
           onNewConversation={(name) => {
             setShowCommandPalette(false);
