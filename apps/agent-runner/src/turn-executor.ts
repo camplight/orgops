@@ -691,6 +691,21 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       }
     };
     const emitTurnEvent = async (type: string, payload: Record<string, unknown>) => {
+      if (type === "agent.turn.completed" && payload.noReply === true) {
+        await bestEffort("runner.response_skipped.telemetry_failed", async () => {
+          await input.api.emitEvent({
+            type: "telemetry.response.skipped",
+            source: `agent:${agent.name}`,
+            channelId,
+            status: "DELIVERED",
+            payload: {
+              triggerEventId: triggerEvent.id,
+              eventType: triggerEvent.type,
+              reason: payload.noReplyReason ?? "no_reply",
+            },
+          });
+        });
+      }
       await bestEffort("runner.turn.telemetry_failed", async () => {
         await input.api.emitEvent({
           type,
@@ -1555,7 +1570,12 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         replyDraft?.discard("noop");
         const postedEvents = await flushMessages();
         if (await continueForLateEvents(postedEvents, attempt)) continue;
-        await emitTurnEvent("agent.turn.completed", { noReply: postedEvents.length === 0 });
+        await emitTurnEvent("agent.turn.completed", {
+          noReply: postedEvents.length === 0,
+          ...(postedEvents.length === 0
+            ? { noReplyReason: explicitNoop ? "explicit_noop_tool" : "explicit_no_reply" }
+            : {}),
+        });
         return done();
       }
 
@@ -1837,7 +1857,10 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       }
 
       if (!humanRequest && !responseText.trim() && generateUsedTools(result)) {
-        await emitTurnEvent("agent.turn.completed", { noReply: true });
+        await emitTurnEvent("agent.turn.completed", {
+          noReply: true,
+          noReplyReason: "tools_without_final_response",
+        });
         return done();
       }
 
@@ -1895,6 +1918,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       await emitTurnEvent("agent.turn.completed", {
         completedWithFallback: true,
         noReply: !humanRequest && currentScheduledCompletionAttempt === 0,
+        ...(!humanRequest && currentScheduledCompletionAttempt === 0
+          ? { noReplyReason: "completion_protocol_error" }
+          : {}),
         turnCompletionError: true,
       });
       return done();
@@ -1906,7 +1932,10 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       return done();
     }
     if (!lastResponseText.trim()) {
-      await emitTurnEvent("agent.turn.completed", { noReply: true });
+      await emitTurnEvent("agent.turn.completed", {
+        noReply: true,
+        noReplyReason: "empty_response",
+      });
       return done();
     }
     await emitTurnEvent("agent.turn.phase", {
@@ -1918,6 +1947,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     await emitTurnEvent("agent.turn.completed", {
       completedWithFallback: true,
       noReply: true,
+      noReplyReason: "response_format_error",
       responseFormatError: true,
     });
     return done();
@@ -1958,6 +1988,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             ...(mode === "WRAPPED" ? { runtime: "wrapped" } : {}),
             cancelled: true,
             noReply: true,
+            noReplyReason: "cancelled",
           },
         });
       } catch (emitError) {

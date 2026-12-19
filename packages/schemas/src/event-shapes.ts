@@ -521,6 +521,7 @@ const coreEventShapes: EventShapeDefinition[] = [
           eventCount: z.number().int().positive().optional(),
           completedWithFallback: z.boolean().optional(),
           noReply: z.boolean().optional(),
+          noReplyReason: z.string().min(1).optional(),
           cancelled: z.boolean().optional(),
         })
         .passthrough(),
@@ -829,7 +830,7 @@ const coreEventShapes: EventShapeDefinition[] = [
   },
   {
     type: "telemetry.response.skipped",
-    description: "Runner skipped final text response by agent directive.",
+    description: "Runner ended a turn without a final text response, with an explicit reason.",
     source: "core",
     eventSchema: z.object({
       channelId: z.string().min(1),
