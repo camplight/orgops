@@ -1072,6 +1072,13 @@ undefined array entries become null, and string results remain text. This preser
 valid tool history when a correction or finalization call reuses it; the original
 tool result is not mutated.
 
+CLASSIC completions with `noReply: true` include `noReplyReason` and emit a
+terminal `telemetry.response.skipped` record, even when audit telemetry is off.
+Reasons distinguish explicit no-op/no-reply directives, tool-only turns without a
+final response, empty output, and completion/format errors. This telemetry does
+not retry completed side effects or manufacture a chat reply. Cancellation remains
+identified by `cancelled: true` and `noReplyReason: "cancelled"` on completion.
+
 ## Runner Tooling
 
 Current tool families exposed to models:

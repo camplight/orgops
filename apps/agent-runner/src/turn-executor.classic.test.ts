@@ -1402,12 +1402,39 @@ describe("human tool-only final summaries", () => {
     expect(ctx.emitted.filter(event=>event.type === "message.created")).toHaveLength(0);
   });
 
-  it("keeps non-human tool-only turns silent", async () => {
-    const ctx = setup({source:"system:timer"});
+  it.each(["message.created", "agent.scheduled.trigger"])("records why a non-human tool-only %s turn has no reply", async (type) => {
+    const ctx = setup({ source: "system:timer", trigger: { type } });
     vi.mocked(generate).mockResolvedValueOnce(exhausted);
     await ctx.run();
     expect(generate).toHaveBeenCalledTimes(1);
-    expect(ctx.emitted.filter(event=>event.type === "message.created")).toHaveLength(0);
+    expect(ctx.emitted.filter(event => event.type === "message.created")).toHaveLength(0);
+    expect(ctx.emitted.filter(event => event.type === "telemetry.response.skipped")).toEqual([
+      expect.objectContaining({
+        status: "DELIVERED",
+        payload: { triggerEventId: "trigger", eventType: type, reason: "tools_without_final_response" },
+      }),
+    ]);
+    expect(ctx.emitted.at(-1)).toMatchObject({
+      type: "agent.turn.completed",
+      payload: { noReply: true, noReplyReason: "tools_without_final_response" },
+    });
+  });
+
+  it("distinguishes an explicit noop from a tool-only turn", async () => {
+    const ctx = setup();
+    vi.mocked(generate).mockResolvedValueOnce({ text: "", toolCalls: [{ toolName: "noop" }] });
+    await ctx.run();
+    expect(ctx.emitted.filter(event => event.type === "telemetry.response.skipped")).toEqual([
+      expect.objectContaining({ payload: { triggerEventId: "trigger", eventType: "message.created", reason: "explicit_noop_tool" } }),
+    ]);
+  });
+
+  it("does not report a skipped response after posting a final answer", async () => {
+    const ctx = setup();
+    vi.mocked(generate).mockResolvedValueOnce({ text: '{"turnStatus":"WORK_FULLY_COMPLETE","message":"Done"}' });
+    await ctx.run();
+    expect(ctx.emitted.filter(event => event.type === "message.created")).toHaveLength(1);
+    expect(ctx.emitted.filter(event => event.type === "telemetry.response.skipped")).toHaveLength(0);
   });
 });
 
