@@ -1,10 +1,9 @@
-import { pathToFileURL } from "node:url";
-
 import {
   TRELLO_CLI_RUNTIME,
   buildCustomFieldPayload,
   extractTrelloId,
   formatCustomFieldValues,
+  isMainModule,
   parseFlags,
   resolveCustomFieldDefinition,
   resolveListFromArray,
@@ -677,11 +676,7 @@ export async function runTrelloCli(
   );
 }
 
-const isMain =
-  Boolean(process.argv[1]) &&
-  pathToFileURL(process.argv[1]!).href === import.meta.url;
-
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   runTrelloCli(process.argv.slice(2))
     .then((result) => {
       console.log(JSON.stringify(result, null, 2));
