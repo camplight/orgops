@@ -1,7 +1,6 @@
-import { pathToFileURL } from "node:url";
-
 import {
   TRELLO_CLI_RUNTIME,
+  isMainModule,
   parseFlags,
   trelloRequest,
   type FetchLike,
@@ -88,11 +87,7 @@ export async function buildEnsureReport(
   }
 }
 
-const isMain =
-  Boolean(process.argv[1]) &&
-  pathToFileURL(process.argv[1]!).href === import.meta.url;
-
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   const { flags } = parseFlags(process.argv.slice(2));
   buildEnsureReport({ offline: flags.offline === "true" })
     .then((report) => {

@@ -1,4 +1,10 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { canCreateSymlinks } from "../../../test-support/symlinks";
 
 import {
   buildCustomFieldPayload,
@@ -6,6 +12,7 @@ import {
   extractTrelloId,
   formatCustomFieldValues,
   getTrelloCredentials,
+  isMainModule,
   parseFlags,
   redactTrelloSecrets,
   resolveListFromArray,
@@ -456,4 +463,58 @@ describe("trello-cli run.ts", () => {
       }),
     ).rejects.toThrow(/relative path/);
   });
+
+  it.runIf(canCreateSymlinks)(
+    "executes run.ts and ensure.ts when invoked through a symlinked release path",
+    () => {
+      const assetsDir = path.dirname(fileURLToPath(import.meta.url));
+      const skillDir = path.resolve(assetsDir, "..");
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "orgops-trello-symlink-"));
+      try {
+        const linkedSkillDir = path.join(tmpDir, "current-trello-cli");
+        fs.symlinkSync(skillDir, linkedSkillDir, "dir");
+
+        const linkedRun = path.join(linkedSkillDir, "assets", "run.ts");
+        const realRun = fs.realpathSync(path.join(assetsDir, "run.ts"));
+        expect(isMainModule(pathToFileURL(realRun).href, linkedRun)).toBe(true);
+        expect(
+          isMainModule(
+            pathToFileURL(realRun).href,
+            path.join(linkedSkillDir, "assets", "ensure.ts"),
+          ),
+        ).toBe(false);
+
+        const res = spawnSync(
+          process.execPath,
+          ["--import", "tsx", linkedRun, "--", "--version"],
+          { encoding: "utf8" },
+        );
+        expect(res.status).toBe(0);
+        const parsed = JSON.parse(res.stdout) as { ok: boolean; runtime: string };
+        expect(parsed.ok).toBe(true);
+        expect(parsed.runtime).toBe("orgops-direct-rest-v1");
+
+        const linkedEnsure = path.join(linkedSkillDir, "assets", "ensure.ts");
+        const ensureRes = spawnSync(
+          process.execPath,
+          ["--import", "tsx", linkedEnsure, "--", "--offline"],
+          {
+            encoding: "utf8",
+            env: { ...process.env, TRELLO_API_KEY: "k", TRELLO_TOKEN: "t" },
+          },
+        );
+        expect(ensureRes.status).toBe(0);
+        const ensureParsed = JSON.parse(ensureRes.stdout) as {
+          ok: boolean;
+          hasApiKey: boolean;
+          hasToken: boolean;
+        };
+        expect(ensureParsed.ok).toBe(true);
+        expect(ensureParsed.hasApiKey).toBe(true);
+        expect(ensureParsed.hasToken).toBe(true);
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

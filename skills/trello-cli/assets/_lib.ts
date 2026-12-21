@@ -1,5 +1,24 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 export const TRELLO_API_BASE = "https://api.trello.com/1";
 export const TRELLO_CLI_RUNTIME = "orgops-direct-rest-v1";
+
+export function isMainModule(
+  metaUrl: string,
+  argv1: string | undefined = process.argv[1],
+): boolean {
+  if (typeof argv1 !== "string" || !argv1.trim()) return false;
+  const resolveReal = (filePath: string) => {
+    try {
+      return fs.realpathSync(filePath);
+    } catch {
+      return path.resolve(filePath);
+    }
+  };
+  return resolveReal(fileURLToPath(metaUrl)) === resolveReal(argv1);
+}
 
 export type TrelloCredentials = {
   apiKey: string;
