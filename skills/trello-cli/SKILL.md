@@ -1,17 +1,13 @@
 ---
 name: trello-cli
-description: "Use Trello CLI in orgops agents for Trello board/list/card operations with non-interactive command patterns."
+description: "Read and write Trello boards, lists, cards, checklists, comments, attachments, and custom fields directly via Trello REST API v1."
 ---
 
 # Trello CLI skill
 
-Use this skill as a lightweight wrapper around the local Trello CLI.
+Use this skill for Trello board, list, card, comment, checklist, attachment, and custom-field operations.
 
-## Scope
-
-- Use Trello CLI commands for Trello board/list/card operations.
-- Prefer non-interactive commands and structured output when available.
-- Start with read operations, then run mutations only when requested.
+Do **not** invoke a bare `trello-cli` shell binary — always run `{baseDir}/assets/ensure.ts` and `{baseDir}/assets/run.ts` via `node --import tsx`. The scripts call Trello REST API v1 directly using Node's built-in `fetch` with zero external CLI downloads.
 
 ## Secrets / auth
 
@@ -29,46 +25,88 @@ node --import tsx skills/secrets/assets/set.ts -- TRELLO_TOKEN <value>
 
 The runner injects secrets as environment variables, and this skill's scripts use those env vars automatically.
 
-## Ensure runtime
+## Ensure runtime & auth
 
-Run this first:
-
-```bash
-node --import tsx skills/trello-cli/assets/ensure.ts
-```
-
-What it checks:
-
-- `npx` is available
-- Trello CLI can be executed (`@trello-cli/cli`)
-- auth env visibility (`TRELLO_API_KEY` and `TRELLO_TOKEN`)
-
-## Run Trello CLI commands
-
-Use the wrapper script:
+Run this first to verify credentials and live Trello authentication:
 
 ```bash
-node --import tsx skills/trello-cli/assets/run.ts -- --help
+node --import tsx {baseDir}/assets/ensure.ts
 ```
 
-Examples:
+## Read operations
 
 ```bash
-node --import tsx skills/trello-cli/assets/run.ts -- boards
-node --import tsx skills/trello-cli/assets/run.ts -- cards --help
+# Show all commands
+node --import tsx {baseDir}/assets/run.ts -- --help
+
+# Verify authenticated member
+node --import tsx {baseDir}/assets/run.ts -- me
+
+# List accessible boards (--filter open|all|closed)
+node --import tsx {baseDir}/assets/run.ts -- boards --filter open
+
+# Inspect board details, lists, labels, members, and custom field definitions
+node --import tsx {baseDir}/assets/run.ts -- board <boardIdOrUrl>
+
+# List lists on a board
+node --import tsx {baseDir}/assets/run.ts -- lists <boardIdOrUrl>
+
+# List cards on a board (optionally filtered by list ID/name, search substring, and custom fields)
+node --import tsx {baseDir}/assets/run.ts -- cards <boardIdOrUrl> --custom-fields
+node --import tsx {baseDir}/assets/run.ts -- cards <boardIdOrUrl> --list "In Progress" --custom-fields
+node --import tsx {baseDir}/assets/run.ts -- cards <boardIdOrUrl> --search "invoice" --custom-fields
+
+# Inspect full card details (list, labels, members, custom fields, checklists, attachments, comments)
+node --import tsx {baseDir}/assets/run.ts -- card <cardIdOrUrl>
+
+# Search Trello cards and boards
+node --import tsx {baseDir}/assets/run.ts -- search "renewal" --board <boardIdOrUrl> --limit 20
 ```
 
-If your command supports JSON output, pass its JSON flag so downstream agents can parse results deterministically.
+You may pass raw Trello IDs, shortLinks, or full `https://trello.com/b/...` / `https://trello.com/c/...` URLs.
+
+## Write operations (confirm before mutating)
+
+```bash
+# Create a card in a board list (accepts list ID or exact list name)
+node --import tsx {baseDir}/assets/run.ts -- create-card \
+  --board <boardIdOrUrl> \
+  --list "To Do" \
+  --name "Card title" \
+  --desc "Optional description"
+
+# Update card fields (name, desc, list, due, due-complete, closed/archive, pos)
+node --import tsx {baseDir}/assets/run.ts -- update-card <cardIdOrUrl> \
+  --name "Updated title" \
+  --due "2026-12-31T12:00:00Z"
+
+# Move a card to another list on the same (or another) board
+node --import tsx {baseDir}/assets/run.ts -- move-card <cardIdOrUrl> --list "Done"
+
+# Add a comment to a card
+node --import tsx {baseDir}/assets/run.ts -- comment <cardIdOrUrl> --text "Status update"
+
+# Set or clear a card custom field (resolves field name & dropdown option text automatically)
+node --import tsx {baseDir}/assets/run.ts -- set-custom-field <cardIdOrUrl> --field "Total per month" --value 480
+node --import tsx {baseDir}/assets/run.ts -- set-custom-field <cardIdOrUrl> --field "Currency" --value "EUR"
+node --import tsx {baseDir}/assets/run.ts -- set-custom-field <cardIdOrUrl> --field "Total per year" --clear
+
+# Add a checklist or URL attachment
+node --import tsx {baseDir}/assets/run.ts -- add-checklist <cardIdOrUrl> --name "Checks" --items "Step 1,Step 2"
+node --import tsx {baseDir}/assets/run.ts -- add-attachment <cardIdOrUrl> --url "https://example.com/file.pdf" --name "File"
+
+# Escape hatch for any other Trello REST API v1 endpoint
+node --import tsx {baseDir}/assets/run.ts -- raw GET /boards/<boardId>/actions --query limit=10
+```
 
 ## Execution rules
 
-- Always run `skills/trello-cli/assets/ensure.ts` before real work.
-- Prefer explicit IDs (board/list/card IDs) over fuzzy names when possible.
-- Keep commands non-interactive for reproducible agent behavior.
-- Never print raw credentials in logs or responses.
+- Start with read operations (`ensure.ts`, `boards`, `board`, `cards`, `card`, `search`) before proposing writes.
+- Confirm before mutating Trello (creating, editing, moving, archiving cards, modifying custom fields, or commenting) unless explicitly instructed.
+- Prefer explicit IDs or shortLinks when available.
+- Never print raw `TRELLO_API_KEY` or `TRELLO_TOKEN` values in logs or responses.
 
 ## Failure handling
 
-- If Trello CLI cannot be executed, return the exact error and stop.
-- If credentials are missing, ask for `TRELLO_API_KEY` and `TRELLO_TOKEN` setup.
-- If Trello API returns permission errors, report required access and stop.
+- If credentials are missing or return `401`, report the exact error and ask for `TRELLO_API_KEY` / `TRELLO_TOKEN` setup.
+- If Trello API returns `404` or permission errors, report required board/card access and stop.
