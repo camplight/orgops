@@ -1,5 +1,16 @@
 import { z } from "zod";
 
+export const NoReplyReasonSchema = z.enum([
+  "explicit_noop_tool",
+  "explicit_no_reply",
+  "tools_without_final_response",
+  "empty_response",
+  "completion_protocol_error",
+  "response_format_error",
+  "cancelled",
+]);
+export type NoReplyReason = z.infer<typeof NoReplyReasonSchema>;
+
 export type EventDraft = {
   type: string;
   payload: unknown;
@@ -521,7 +532,7 @@ const coreEventShapes: EventShapeDefinition[] = [
           eventCount: z.number().int().positive().optional(),
           completedWithFallback: z.boolean().optional(),
           noReply: z.boolean().optional(),
-          noReplyReason: z.string().min(1).optional(),
+          noReplyReason: NoReplyReasonSchema.optional(),
           cancelled: z.boolean().optional(),
         })
         .passthrough(),
@@ -830,7 +841,7 @@ const coreEventShapes: EventShapeDefinition[] = [
   },
   {
     type: "telemetry.response.skipped",
-    description: "Runner ended a turn without a final text response, with an explicit reason.",
+    description: "Runner skipped final text response by agent directive.",
     source: "core",
     eventSchema: z.object({
       channelId: z.string().min(1),

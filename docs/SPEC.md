@@ -1072,12 +1072,15 @@ undefined array entries become null, and string results remain text. This preser
 valid tool history when a correction or finalization call reuses it; the original
 tool result is not mutated.
 
-CLASSIC completions with `noReply: true` include `noReplyReason` and emit a
-terminal `telemetry.response.skipped` record, even when audit telemetry is off.
-Reasons distinguish explicit no-op/no-reply directives, tool-only turns without a
-final response, empty output, and completion/format errors. This telemetry does
-not retry completed side effects or manufacture a chat reply. Cancellation remains
-identified by `cancelled: true` and `noReplyReason: "cancelled"` on completion.
+Turn completions with `noReply: true` include a `noReplyReason`
+(`NoReplyReasonSchema` in `@orgops/schemas`); `agent.turn.completed` is the single
+source of truth for why a turn ended silently. Reasons distinguish explicit
+no-op/no-reply directives (`explicit_noop_tool`, `explicit_no_reply`), tool-only
+turns without a final response (`tools_without_final_response`), empty output
+(`empty_response`), completion/format errors (`completion_protocol_error`,
+`response_format_error`), and stopped turns (`cancelled`, alongside
+`cancelled: true`). Recording the reason does not retry completed side effects or
+manufacture a chat reply.
 
 ## Runner Tooling
 

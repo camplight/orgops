@@ -18,6 +18,7 @@ import {
   type EventTypeSummary,
   getCoreEventShapes,
   inferModelCapabilities,
+  type NoReplyReason,
   resolveReplyContract,
   serializeEventShapes,
   validateEventAgainstShapes,
@@ -638,6 +639,9 @@ type TurnScope = { replyDraft?: ReplyDraftStreamer };
 // How long a provider's rejection of image input is trusted before images are tried again.
 const IMAGE_REJECTION_TTL_MS = 6 * 60 * 60 * 1_000;
 
+// agent.turn.completed is the single record of why a turn ended without a reply.
+const noReplyReason = (reason: NoReplyReason) => ({ noReplyReason: reason });
+
 export function createTurnExecutor(input: CreateTurnExecutorInput) {
   // Models whose provider rejected image input, so later turns leave images out up front
   // instead of paying for a rejected request first. Keyed by model id, valid for a while.
@@ -691,21 +695,6 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       }
     };
     const emitTurnEvent = async (type: string, payload: Record<string, unknown>) => {
-      if (type === "agent.turn.completed" && payload.noReply === true) {
-        await bestEffort("runner.response_skipped.telemetry_failed", async () => {
-          await input.api.emitEvent({
-            type: "telemetry.response.skipped",
-            source: `agent:${agent.name}`,
-            channelId,
-            status: "DELIVERED",
-            payload: {
-              triggerEventId: triggerEvent.id,
-              eventType: triggerEvent.type,
-              reason: payload.noReplyReason ?? "no_reply",
-            },
-          });
-        });
-      }
       await bestEffort("runner.turn.telemetry_failed", async () => {
         await input.api.emitEvent({
           type,
@@ -1573,7 +1562,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         await emitTurnEvent("agent.turn.completed", {
           noReply: postedEvents.length === 0,
           ...(postedEvents.length === 0
-            ? { noReplyReason: explicitNoop ? "explicit_noop_tool" : "explicit_no_reply" }
+            ? noReplyReason(explicitNoop ? "explicit_noop_tool" : "explicit_no_reply")
             : {}),
         });
         return done();
@@ -1859,7 +1848,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       if (!humanRequest && !responseText.trim() && generateUsedTools(result)) {
         await emitTurnEvent("agent.turn.completed", {
           noReply: true,
-          noReplyReason: "tools_without_final_response",
+          ...noReplyReason("tools_without_final_response"),
         });
         return done();
       }
@@ -1919,7 +1908,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         completedWithFallback: true,
         noReply: !humanRequest && currentScheduledCompletionAttempt === 0,
         ...(!humanRequest && currentScheduledCompletionAttempt === 0
-          ? { noReplyReason: "completion_protocol_error" }
+          ? noReplyReason("completion_protocol_error")
           : {}),
         turnCompletionError: true,
       });
@@ -1934,7 +1923,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     if (!lastResponseText.trim()) {
       await emitTurnEvent("agent.turn.completed", {
         noReply: true,
-        noReplyReason: "empty_response",
+        ...noReplyReason("empty_response"),
       });
       return done();
     }
@@ -1947,7 +1936,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     await emitTurnEvent("agent.turn.completed", {
       completedWithFallback: true,
       noReply: true,
-      noReplyReason: "response_format_error",
+      ...noReplyReason("response_format_error"),
       responseFormatError: true,
     });
     return done();
@@ -1988,7 +1977,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             ...(mode === "WRAPPED" ? { runtime: "wrapped" } : {}),
             cancelled: true,
             noReply: true,
-            noReplyReason: "cancelled",
+            ...noReplyReason("cancelled"),
           },
         });
       } catch (emitError) {
