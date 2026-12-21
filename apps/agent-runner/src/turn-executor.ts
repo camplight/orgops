@@ -18,6 +18,7 @@ import {
   type EventTypeSummary,
   getCoreEventShapes,
   inferModelCapabilities,
+  type NoReplyReason,
   resolveReplyContract,
   serializeEventShapes,
   validateEventAgainstShapes,
@@ -637,6 +638,9 @@ type TurnScope = { replyDraft?: ReplyDraftStreamer };
 
 // How long a provider's rejection of image input is trusted before images are tried again.
 const IMAGE_REJECTION_TTL_MS = 6 * 60 * 60 * 1_000;
+
+// agent.turn.completed is the single record of why a turn ended without a reply.
+const noReplyReason = (reason: NoReplyReason) => ({ noReplyReason: reason });
 
 export function createTurnExecutor(input: CreateTurnExecutorInput) {
   // Models whose provider rejected image input, so later turns leave images out up front
@@ -1555,7 +1559,12 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
         replyDraft?.discard("noop");
         const postedEvents = await flushMessages();
         if (await continueForLateEvents(postedEvents, attempt)) continue;
-        await emitTurnEvent("agent.turn.completed", { noReply: postedEvents.length === 0 });
+        await emitTurnEvent("agent.turn.completed", {
+          noReply: postedEvents.length === 0,
+          ...(postedEvents.length === 0
+            ? noReplyReason(explicitNoop ? "explicit_noop_tool" : "explicit_no_reply")
+            : {}),
+        });
         return done();
       }
 
@@ -1837,7 +1846,10 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       }
 
       if (!humanRequest && !responseText.trim() && generateUsedTools(result)) {
-        await emitTurnEvent("agent.turn.completed", { noReply: true });
+        await emitTurnEvent("agent.turn.completed", {
+          noReply: true,
+          ...noReplyReason("tools_without_final_response"),
+        });
         return done();
       }
 
@@ -1895,6 +1907,9 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       await emitTurnEvent("agent.turn.completed", {
         completedWithFallback: true,
         noReply: !humanRequest && currentScheduledCompletionAttempt === 0,
+        ...(!humanRequest && currentScheduledCompletionAttempt === 0
+          ? noReplyReason("completion_protocol_error")
+          : {}),
         turnCompletionError: true,
       });
       return done();
@@ -1906,7 +1921,10 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
       return done();
     }
     if (!lastResponseText.trim()) {
-      await emitTurnEvent("agent.turn.completed", { noReply: true });
+      await emitTurnEvent("agent.turn.completed", {
+        noReply: true,
+        ...noReplyReason("empty_response"),
+      });
       return done();
     }
     await emitTurnEvent("agent.turn.phase", {
@@ -1918,6 +1936,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
     await emitTurnEvent("agent.turn.completed", {
       completedWithFallback: true,
       noReply: true,
+      ...noReplyReason("response_format_error"),
       responseFormatError: true,
     });
     return done();
@@ -1958,6 +1977,7 @@ export function createTurnExecutor(input: CreateTurnExecutorInput) {
             ...(mode === "WRAPPED" ? { runtime: "wrapped" } : {}),
             cancelled: true,
             noReply: true,
+            ...noReplyReason("cancelled"),
           },
         });
       } catch (emitError) {

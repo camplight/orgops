@@ -1072,6 +1072,16 @@ undefined array entries become null, and string results remain text. This preser
 valid tool history when a correction or finalization call reuses it; the original
 tool result is not mutated.
 
+Turn completions with `noReply: true` include a `noReplyReason`
+(`NoReplyReasonSchema` in `@orgops/schemas`); `agent.turn.completed` is the single
+source of truth for why a turn ended silently. Reasons distinguish explicit
+no-op/no-reply directives (`explicit_noop_tool`, `explicit_no_reply`), tool-only
+turns without a final response (`tools_without_final_response`), empty output
+(`empty_response`), completion/format errors (`completion_protocol_error`,
+`response_format_error`), and stopped turns (`cancelled`, alongside
+`cancelled: true`). Recording the reason does not retry completed side effects or
+manufacture a chat reply.
+
 ## Runner Tooling
 
 Current tool families exposed to models:
