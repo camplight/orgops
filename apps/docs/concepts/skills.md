@@ -66,6 +66,7 @@ run their assets.
 | `agent-management` | Create, list and configure agents from other agents, including wrapped agents |
 | `browser-use-lightpanda` | Browser automation with Playwright connected to a local Lightpanda CDP endpoint |
 | `claude-code` | Run Claude Code as a `WRAPPED` agent with live streaming and one session per channel |
+| `codex` | Run OpenAI Codex CLI (`codex exec`) as a `WRAPPED` agent with live streaming and one thread per channel |
 | `coordination` | Etiquette for multi-agent channels: when to respond, how to delegate |
 | `cursor` | Run Cursor CLI (`cursor-agent` / `agent`) as a `WRAPPED` agent with live streaming and per-channel sessions |
 | `gcli` | Google Cloud CLI (`gcloud`) operations |

@@ -80,6 +80,7 @@ tool calls (`tool.started` / `tool.executed` / `tool.failed`) and narration into
 channel, redact secrets, and handle large prompts and timeouts cleanly:
 
 - **Claude Code** (`claude`): [`skills/claude-code/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/claude-code/SKILL.md)
+- **Codex CLI** (`codex`): [`skills/codex/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/codex/SKILL.md)
 - **Cursor CLI** (`cursor-agent` / `agent`): [`skills/cursor/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/cursor/SKILL.md)
 - **Grok Build** (`grok`, unified successor to Cursor CLI): [`skills/grok-build/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/grok-build/SKILL.md)
 
