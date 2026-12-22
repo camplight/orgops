@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { generateWithBedrock, toolParametersJsonSchema } from "./index";
-import { sanitizeBedrockToolName } from "./bedrock";
+import { buildBedrockToolNames, sanitizeBedrockToolName } from "./bedrock";
 
 type Captured = { headers: Record<string, string>; body: any };
 
@@ -138,6 +138,68 @@ describe("Bedrock provider hardening", () => {
       body.messages.flatMap((m: any) => m.content).filter((b: any) => b.toolUse).map((b: any) => b.toolUse.name);
     expect(toolNames(captured[0]!.body)).toEqual(["functions_lookup_status"]);
     expect(toolNames(captured[1]!.body)).toEqual(["functions_lookup_status", "functions_lookup_status"]);
+  });
+
+  it("offers tools with names Bedrock rejects and runs them under their own name", async () => {
+    const captured: Captured[] = [];
+    const calls: unknown[] = [];
+    const result = await generateWithBedrock(
+      "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+      [
+        { role: "user", content: "review" },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: "old-1", toolName: "forge.review", input: {} }],
+        } as any,
+        {
+          role: "tool",
+          content: [
+            { type: "tool-result", toolCallId: "old-1", toolName: "forge.review", output: { type: "text", value: "x" } },
+          ],
+        } as any,
+        { role: "user", content: "again" },
+      ],
+      {
+        tools: {
+          "forge.review": {
+            description: "Review",
+            parameters: z.object({}),
+            execute: async (input: unknown) => {
+              calls.push(input);
+              return { ok: true };
+            },
+          },
+        },
+      },
+      { AWS_BEARER_TOKEN_BEDROCK: "br_test" },
+      {
+        toolJsonSchema: toolParametersJsonSchema,
+        fetchImpl: capturingFetch(
+          [
+            converseResponse([{ toolUse: { toolUseId: "tu-1", name: "forge_review", input: { pr: 1 } } }], "tool_use"),
+            converseResponse([{ text: "done" }]),
+          ],
+          captured,
+        ),
+      },
+    );
+    expect(captured[0]!.body.toolConfig.tools.map((tool: any) => tool.toolSpec.name)).toEqual(["forge_review"]);
+    const replayed = (body: any) =>
+      body.messages.flatMap((m: any) => m.content).filter((b: any) => b.toolUse).map((b: any) => b.toolUse.name);
+    expect(replayed(captured[0]!.body)).toEqual(["forge_review"]);
+    expect(calls).toEqual([{ pr: 1 }]);
+    expect(result.toolCalls?.map((call: any) => call.toolName)).toEqual(["forge.review"]);
+    expect(result.text).toBe("done");
+  });
+
+  it("keeps valid tool names and suffixes rewritten names that collide", () => {
+    const names = buildBedrockToolNames(["forge.review", "forge_review", "forge review"]);
+    expect(names.toWire("forge_review")).toBe("forge_review");
+    expect(names.toWire("forge.review")).toBe("forge_review_2");
+    expect(names.toWire("forge review")).toBe("forge_review_3");
+    expect(names.toOriginal("forge_review_2")).toBe("forge.review");
+    expect(names.toOriginal("hallucinated_tool")).toBe("hallucinated_tool");
+    expect(names.toWire("x".repeat(80))).toHaveLength(64);
   });
 
   it("limits sanitized names to Bedrock's 64 allowed characters", () => {

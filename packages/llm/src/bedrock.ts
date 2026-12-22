@@ -41,6 +41,40 @@ export function sanitizeBedrockToolName(name: string): string {
   return cleaned || "tool";
 }
 
+export type BedrockToolNames = {
+  /** Name sent to Bedrock for an OrgOps tool name (tool specs and replayed tool calls). */
+  toWire: (name: string) => string;
+  /** OrgOps tool name for a name Bedrock returned; unknown names pass through unchanged. */
+  toOriginal: (wireName: string) => string;
+};
+
+/**
+ * Maps the request's tool names to names Bedrock accepts and back, so a tool whose
+ * name Bedrock would reject (e.g. a plugin's `forge.review`) is still offered and the
+ * model's call still runs the original tool. Valid names keep their spelling; rewritten
+ * names that collide get a numeric suffix.
+ */
+export function buildBedrockToolNames(names: string[]): BedrockToolNames {
+  const toWire = new Map<string, string>();
+  const toOriginal = new Map<string, string>();
+  const isValid = (name: string) => sanitizeBedrockToolName(name) === name;
+  const ordered = [...names.filter(isValid), ...names.filter((name) => !isValid(name))];
+  for (const name of ordered) {
+    const base = sanitizeBedrockToolName(name);
+    let wire = base;
+    for (let n = 2; toOriginal.has(wire); n++) {
+      const suffix = `_${n}`;
+      wire = `${base.slice(0, BEDROCK_TOOL_NAME_MAX - suffix.length)}${suffix}`;
+    }
+    toWire.set(name, wire);
+    toOriginal.set(wire, name);
+  }
+  return {
+    toWire: (name) => toWire.get(name) ?? sanitizeBedrockToolName(name),
+    toOriginal: (wireName) => toOriginal.get(wireName) ?? wireName,
+  };
+}
+
 type BedrockContentBlock =
   | { text: string }
   | { image: { format: "png" | "jpeg" | "gif" | "webp"; source: { bytes: string } } }
@@ -212,7 +246,10 @@ function encodeImageToBase64(image: unknown, mediaType?: string): {
   return null;
 }
 
-function toBedrockMessages(messages: LlmMessage[]): {
+function toBedrockMessages(
+  messages: LlmMessage[],
+  toWireName: (name: string) => string = sanitizeBedrockToolName,
+): {
   system: Array<{ text: string }>;
   bedrockMessages: BedrockMessage[];
 } {
@@ -286,7 +323,7 @@ function toBedrockMessages(messages: LlmMessage[]): {
             blocks.push({
               toolUse: {
                 toolUseId: String(part.toolCallId ?? ""),
-                name: sanitizeBedrockToolName(String(part.toolName ?? "")),
+                name: toWireName(String(part.toolName ?? "")),
                 input,
               },
             });
@@ -400,16 +437,17 @@ export async function generateWithBedrock(
   const url = `${endpointBase}/model/${encodeURIComponent(modelName)}/converse`;
   const fetchImpl = deps.fetchImpl ?? fetch;
 
-  const { system, bedrockMessages } = toBedrockMessages(messages);
   const toolsRecord = options.tools ?? {};
   const toolEntries = Object.entries(toolsRecord);
+  const toolNames = buildBedrockToolNames(toolEntries.map(([name]) => name));
+  const { system, bedrockMessages } = toBedrockMessages(messages, toolNames.toWire);
   const toolConfig =
     toolEntries.length > 0
       ? {
           tools: await Promise.all(
             toolEntries.map(async ([name, tool]) => ({
               toolSpec: {
-                name,
+                name: toolNames.toWire(name),
                 description: tool.description || name,
                 inputSchema: {
                   json: await deps.toolJsonSchema(tool),
@@ -436,7 +474,7 @@ export async function generateWithBedrock(
     if (step > 0 && options.pullMessages) {
       const injected = await options.pullMessages();
       if (injected && injected.length > 0) {
-        const converted = toBedrockMessages(injected);
+        const converted = toBedrockMessages(injected, toolNames.toWire);
         for (const s of converted.system) system.push(s);
         for (const m of converted.bedrockMessages) {
           const prev = bedrockMessages[bedrockMessages.length - 1];
@@ -527,11 +565,13 @@ export async function generateWithBedrock(
         textParts.push(block.text);
         responseAssistantContent.push({ type: "text", text: block.text });
       } else if ("toolUse" in block && block.toolUse) {
-        stepToolUses.push(block.toolUse);
+        // Report and execute the call under the OrgOps tool name, not Bedrock's wire name.
+        const toolName = toolNames.toOriginal(block.toolUse.name);
+        stepToolUses.push({ ...block.toolUse, name: toolName });
         responseAssistantContent.push({
           type: "tool-call",
           toolCallId: block.toolUse.toolUseId,
-          toolName: block.toolUse.name,
+          toolName,
           input: block.toolUse.input ?? {},
         });
       }

@@ -12,6 +12,9 @@ import type { Agent } from "./types";
 
 type ApiFetch = (path: string, init?: RequestInit) => Promise<Response>;
 
+// One blob upload may take far longer than the default runner API deadline on a slow link.
+const BLOB_UPLOAD_TIMEOUT_MS = 10 * 60_000;
+
 type WorkspacePublicationSyncDeps = {
   apiFetch: ApiFetch;
   getRunnerId: () => string | null;
@@ -183,6 +186,9 @@ export function createWorkspacePublicationSync(deps: WorkspacePublicationSyncDep
         {
           method: "PUT",
           body: bytes,
+          // The runner API deadline covers the request until the response headers arrive,
+          // which for an upload includes sending the whole file; allow large files more time.
+          signal: AbortSignal.timeout(BLOB_UPLOAD_TIMEOUT_MS),
         },
       );
     }

@@ -94,11 +94,30 @@ export function createRunnerApi(deps: RunnerApiDeps) {
     const url = `${deps.apiUrl}${path}`;
     const requestId = `${Date.now()}-${++apiFetchRequestCounter}`;
     const startedAt = Date.now();
+    // Without a deadline one stuck request (e.g. a heartbeat) stalls the runner and
+    // blocks the shutdown drain. The deadline covers sending the request and waiting for
+    // the response headers only; once the API answers, reading the body (a file download,
+    // a large event page) is not cut off. A caller-provided signal takes precedence.
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let signal = init?.signal ?? undefined;
+    if (!signal && timeoutMs > 0) {
+      const controller = new AbortController();
+      deadline = setTimeout(
+        () =>
+          controller.abort(
+            new DOMException(`Runner API request timed out after ${timeoutMs} ms`, "TimeoutError"),
+          ),
+        timeoutMs,
+      );
+      signal = controller.signal;
+    }
     try {
-      // Without a deadline one stuck request (e.g. a heartbeat) stalls the runner and
-      // blocks the shutdown drain. A caller-provided signal takes precedence.
-      const signal = init?.signal ?? (timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined);
-      const res = await fetch(url, { ...init, headers, ...(signal ? { signal } : {}) });
+      let res: Response;
+      try {
+        res = await fetch(url, { ...init, headers, ...(signal ? { signal } : {}) });
+      } finally {
+        clearTimeout(deadline);
+      }
       if (!res.ok) {
         const text = await res.text();
         const elapsedMs = Date.now() - startedAt;

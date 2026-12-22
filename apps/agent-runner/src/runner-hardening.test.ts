@@ -135,7 +135,35 @@ describe("runner API deadline", () => {
       runnerState: createRunnerState(),
       apiTimeoutMs: 30,
     });
-    await expect(api.apiFetch("/api/runners/heartbeat")).rejects.toThrow(/timeout|aborted/i);
+    await expect(api.apiFetch("/api/runners/heartbeat")).rejects.toThrow(/timed out|timeout|aborted/i);
+  });
+
+  it("does not cut off a response body that streams past the deadline", async () => {
+    let fetchSignal: AbortSignal | undefined;
+    globalThis.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      fetchSignal = init?.signal ?? undefined;
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(encoder.encode("part-1,"));
+          await sleep(80);
+          controller.enqueue(encoder.encode("part-2"));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200 });
+    }) as unknown as typeof fetch;
+    const api = createRunnerApi({
+      apiUrl: "http://localhost:8787",
+      runnerToken: "test-token",
+      heartbeatIntervalMs: 5_000,
+      runnerIdFile: "/tmp/orgops-runner-id-test",
+      runnerState: createRunnerState(),
+      apiTimeoutMs: 30,
+    });
+    const res = await api.apiFetch("/api/files/large");
+    expect(await res.text()).toBe("part-1,part-2");
+    expect(fetchSignal?.aborted).toBe(false);
   });
 
   it("keeps a caller-provided signal", async () => {
