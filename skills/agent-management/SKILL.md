@@ -1,6 +1,6 @@
 ---
 name: agent-management
-description: Create, list, and configure OrgOps agents from native agents. Use when the user asks an agent to create agents, list agents, set up WRAPPED agents, OpenClaw wrappers, sidecars, Codex CLI agents, Cursor coding harnesses, Grok Build agents, or Claude Code agents.
+description: Create, list, and configure OrgOps agents from native agents. Use when the user asks an agent to create agents, list agents, set up WRAPPED agents, OpenClaw wrappers, sidecars, Codex CLI agents, Cursor coding harnesses, Grok Build agents, Antigravity CLI agents, or Claude Code agents.
 ---
 
 # Agent Management
@@ -64,6 +64,7 @@ For bundled CLI coding harnesses, follow the dedicated skill — each ships a te
 - **Codex CLI** (`codex`): `codex` skill
 - **Cursor CLI** (`cursor-agent` / `agent`): `cursor` skill
 - **Grok Build** (`grok`, unified successor to Cursor CLI): `grok-build` skill
+- **Antigravity CLI** (`agy`, Google Gemini coding harness): `antigravity` skill
 
 ## Update Existing Agents
 
@@ -157,10 +158,11 @@ Example `agents_create` arguments (Cursor CLI):
 ```
 
 For Grok Build (`grok`), use `"kind": "grok-build"` and `"command": "exec node \"$ORGOPS_PROJECT_ROOT/skills/grok-build/assets/grok-build.mjs\""`.
+For Antigravity CLI (`agy`), use `"kind": "antigravity"` and `"command": "exec node \"$ORGOPS_PROJECT_ROOT/skills/antigravity/assets/antigravity.mjs\""` (with `args: ["--model", "gemini-4-neon-high"]`).
 
 Setup notes:
 
-- Store `CURSOR_API_KEY` (Cursor CLI) or `XAI_API_KEY` / `GROK_BUILD_API_KEY` (Grok Build) as a private OrgOps secret for the agent, or sign in on the runner host (`agent login` / `grok login --device-auth`).
+- Store `CURSOR_API_KEY` (Cursor CLI), `XAI_API_KEY` / `GROK_BUILD_API_KEY` (Grok Build), or `GOOGLE_API_KEY` / `GEMINI_API_KEY` (Antigravity CLI) as an OrgOps secret, or sign in on the runner host (`agent login` / `grok login --device-auth` / `agy login --no-browser`).
 - Configure filesystem and permission policy in the CLI's own settings; OrgOps `allowOutsideWorkspace` does not apply to wrapped agents.
 - Prefer `session.scope: "per-channel"` so channels do not collide on a single session.
 - Ask before creating or modifying repositories outside the configured workspace.
