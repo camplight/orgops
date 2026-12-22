@@ -1,6 +1,6 @@
 ---
 name: agent-management
-description: Create, list, and configure OrgOps agents from native agents. Use when the user asks an agent to create agents, list agents, set up WRAPPED agents, OpenClaw wrappers, sidecars, Cursor coding harnesses, or Claude Code agents.
+description: Create, list, and configure OrgOps agents from native agents. Use when the user asks an agent to create agents, list agents, set up WRAPPED agents, OpenClaw wrappers, sidecars, Cursor coding harnesses, Grok Build agents, or Claude Code agents.
 ---
 
 # Agent Management
@@ -58,7 +58,11 @@ For a wrapped agent, set:
 
 Wrapped agents do not use OrgOps model calls, prompts, memory, skills, or `allowOutsideWorkspace` for turns. The external runtime owns its session, tools, memory, prompt behavior, and filesystem policy through its own settings.
 
-For Claude Code (the `claude` CLI), follow the `claude-code` skill: it ships the glue script and the recipe. Enable it on the agent doing the setup, not on the wrapped agent.
+For bundled CLI coding harnesses, follow the dedicated skill — each ships a tested glue script with per-channel sessions, live channel progress streaming, and secret redaction. Enable the skill on the native agent doing the setup, not on the wrapped agent:
+
+- **Claude Code** (`claude`): `claude-code` skill
+- **Cursor CLI** (`cursor-agent` / `agent`): `cursor` skill
+- **Grok Build** (`grok`, unified successor to Cursor CLI): `grok-build` skill
 
 ## Update Existing Agents
 
@@ -127,34 +131,35 @@ OpenClaw setup notes:
 - Configure OpenClaw's gateway, agents, model allowlist, channel bridges, sandbox, and filesystem policy in OpenClaw itself.
 - Keep the gateway sidecar idempotent and restartable.
 
-## Cursor Coding Harness
+## Cursor CLI & Grok Build Coding Harnesses
 
-Use Cursor wrapped mode when the agent should delegate coding work to Cursor tooling rather than the OrgOps LLM loop. Treat it as a high-power coding harness: give it an isolated workspace, a narrow prompt/message bridge, and a long turn timeout.
+Use the dedicated `cursor` skill (for `cursor-agent` / `agent`) or `grok-build` skill (for the unified `grok` CLI, successor to Cursor CLI) instead of inline `cursor-agent -p "$ORGOPS_WRAPPED_MESSAGE"` commands. The bundled glue scripts handle per-channel session resume, live `tool.started` / `tool.executed` / `tool.failed` progress streaming into the channel, large messages (`ORGOPS_WRAPPED_MESSAGE_FILE`), flag-safe prompt passing, secret redaction, and `SIGTERM` propagation.
 
-Example `agents_create` arguments:
+Example `agents_create` arguments (Cursor CLI):
 
 ```json
 {
   "name": "CursorCoder",
   "mode": "WRAPPED",
-  "workspacePath": ".orgops-data/workspaces/CursorCoder",
   "wrappedConfig": {
     "kind": "cursor",
     "harness": "command",
-    "session": { "scope": "per-agent" },
+    "session": { "scope": "per-channel" },
     "runtime": {
-      "command": "cursor-agent -p \"$ORGOPS_WRAPPED_MESSAGE\" --output-format text",
-      "cwd": ".",
+      "command": "exec node \"$ORGOPS_PROJECT_ROOT/skills/cursor/assets/cursor.mjs\"",
       "parse": "text",
       "timeoutMs": 1800000
     }
-  }
+  },
+  "joinCurrentChannel": true
 }
 ```
 
-Cursor setup notes:
+For Grok Build (`grok`), use `"kind": "grok-build"` and `"command": "exec node \"$ORGOPS_PROJECT_ROOT/skills/grok-build/assets/grok-build.mjs\""`.
 
-- Configure `CURSOR_API_KEY` as an OrgOps secret in package `cursor`.
-- Configure Cursor's filesystem and permission policy in the Cursor harness settings; OrgOps `allowOutsideWorkspace` does not apply to wrapped agents.
-- Prefer `session.scope: "per-agent"` for coding continuity across channels; use `per-channel` when channel isolation matters.
+Setup notes:
+
+- Store `CURSOR_API_KEY` (Cursor CLI) or `XAI_API_KEY` / `GROK_BUILD_API_KEY` (Grok Build) as a private OrgOps secret for the agent, or sign in on the runner host (`agent login` / `grok login --device-auth`).
+- Configure filesystem and permission policy in the CLI's own settings; OrgOps `allowOutsideWorkspace` does not apply to wrapped agents.
+- Prefer `session.scope: "per-channel"` so channels do not collide on a single session.
 - Ask before creating or modifying repositories outside the configured workspace.

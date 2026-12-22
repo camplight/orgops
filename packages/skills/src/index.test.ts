@@ -11,6 +11,9 @@ describe("skills", () => {
     const skills = listSkills({ path: skillsDir });
     expect(skills.length).toBeGreaterThan(0);
     expect(skills.find((skill) => skill.name === "secrets")).toBeTruthy();
+    expect(skills.find((skill) => skill.name === "claude-code")).toBeTruthy();
+    expect(skills.find((skill) => skill.name === "cursor")).toBeTruthy();
+    expect(skills.find((skill) => skill.name === "grok-build")).toBeTruthy();
   });
 
   it("skips malformed skill frontmatter and keeps loading others", () => {

@@ -65,9 +65,11 @@ run their assets.
 | --- | --- |
 | `agent-management` | Create, list and configure agents from other agents, including wrapped agents |
 | `browser-use-lightpanda` | Browser automation with Playwright connected to a local Lightpanda CDP endpoint |
-| `claude-code` | Run Claude Code as a `WRAPPED` agent with one session per channel |
+| `claude-code` | Run Claude Code as a `WRAPPED` agent with live streaming and one session per channel |
 | `coordination` | Etiquette for multi-agent channels: when to respond, how to delegate |
+| `cursor` | Run Cursor CLI (`cursor-agent` / `agent`) as a `WRAPPED` agent with live streaming and per-channel sessions |
 | `gcli` | Google Cloud CLI (`gcloud`) operations |
+| `grok-build` | Run Grok Build (`grok`, unified successor to Cursor CLI) as a `WRAPPED` agent with live streaming and per-channel sessions |
 | `json-render` | Interactive UI blocks in chat: forms, choices, charts, secure secret inputs |
 | `secrets` | Set, list and delete secrets without ever reading their values |
 | `slack` | Per-agent Slack integration with a Socket Mode listener |

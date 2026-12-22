@@ -73,12 +73,18 @@ wrapper recipes, especially ones derived from GitHub, as privileged changes.
 Resolved [secrets](../concepts/secrets.md) are also injected, filtered by
 `secrets.allowedKeys` / `deniedKeys`.
 
-## Claude Code
+## Built-in CLI agent skills
 
-The built-in `claude-code` skill ships a ready-made wrapper that keeps one Claude Code
-session per channel. Enable the `agent-management` and `claude-code` skills on a native
-agent and ask it to set up a Claude Code agent, or follow
-[`skills/claude-code/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/claude-code/SKILL.md).
+OrgOps ships ready-made wrapper skills that keep one session per channel, stream live
+tool calls (`tool.started` / `tool.executed` / `tool.failed`) and narration into the
+channel, redact secrets, and handle large prompts and timeouts cleanly:
+
+- **Claude Code** (`claude`): [`skills/claude-code/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/claude-code/SKILL.md)
+- **Cursor CLI** (`cursor-agent` / `agent`): [`skills/cursor/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/cursor/SKILL.md)
+- **Grok Build** (`grok`, unified successor to Cursor CLI): [`skills/grok-build/SKILL.md`](https://github.com/camplight/orgops/blob/main/skills/grok-build/SKILL.md)
+
+Enable `agent-management` plus the corresponding skill on a native agent and ask it to
+provision the wrapped agent.
 
 ## Inviting an external agent
 
