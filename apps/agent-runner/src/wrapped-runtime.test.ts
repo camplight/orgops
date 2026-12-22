@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -766,6 +766,57 @@ describe("wrapped runtime", () => {
     expect(failedEvent?.payload?.timedOut).toBe(true);
     expect(String(failedEvent?.payload?.terminationReason ?? "")).toContain("timed out");
   });
+
+  it("waits killGraceMs between SIGTERM and SIGKILL so a command can clean up", async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), "orgops-wrapped-kill-grace-"));
+    const savedFile = join(workspacePath, "saved.txt");
+    const scriptFile = join(workspacePath, "slow-shutdown.cjs");
+    // Cleanup takes 2.5 s, longer than the old fixed 2 s grace.
+    writeFileSync(
+      scriptFile,
+      `process.on("SIGTERM", () => setTimeout(() => { require("fs").writeFileSync(${JSON.stringify(savedFile)}, "saved"); process.exit(0); }, 2500));\nsetInterval(() => {}, 1000);\n`,
+    );
+    const agent: Agent = {
+      name: "wrapped-kill-grace-test",
+      workspacePath,
+      modelId: "wrapped:none",
+      desiredState: "RUNNING",
+      runtimeState: "RUNNING",
+      mode: "WRAPPED",
+      wrappedConfig: {
+        kind: "test",
+        runtime: {
+          command: `node ${JSON.stringify(scriptFile)}`,
+          parse: "text",
+          timeoutMs: 300,
+          killGraceMs: 4000,
+        },
+      },
+    };
+    const event: Event = {
+      id: "evt-kill-grace",
+      type: "message.created",
+      payload: { text: "kill grace test" },
+      source: "human:alice",
+      channelId: "chan-kill-grace",
+      createdAt: Date.now(),
+    };
+    try {
+      await expect(
+        runWrappedAgentTurn(
+          {
+            projectRoot: workspacePath,
+            api: { emitEvent: async () => {}, getPackageSecretsEnv: async () => ({}) },
+          },
+          agent,
+          [event],
+        ),
+      ).rejects.toThrow(/timed out/);
+      expect(existsSync(savedFile)).toBe(true);
+    } finally {
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   it("delivers large wrapped messages via ORGOPS_WRAPPED_MESSAGE_FILE without overflowing env", async () => {
     const workspacePath = mkdtempSync(join(tmpdir(), "orgops-wrapped-big-"));

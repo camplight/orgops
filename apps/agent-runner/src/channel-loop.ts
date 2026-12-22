@@ -1,3 +1,4 @@
+import { isRunnerDraining } from "./drain";
 import type { Agent, Event } from "./types";
 
 type WorkerState = {
@@ -19,6 +20,8 @@ type CreateChannelLoopManagerInput = {
     events: Event[],
     error: unknown,
   ) => Promise<void>;
+  /** While the runner drains on shutdown no new batch starts. Defaults to the drain state. */
+  isDraining?: () => boolean;
 };
 
 export type InFlightBatch = {
@@ -80,6 +83,16 @@ export function createChannelLoopManager(input: CreateChannelLoopManagerInput) {
     workerStartCounts.set(key, (workerStartCounts.get(key) ?? 0) + 1);
     void (async () => {
       while (true) {
+        if ((input.isDraining ?? isRunnerDraining)()) {
+          // Leave queued events PENDING on the API; the next runner instance picks them up.
+          if (state.queue.size > 0) {
+            console.warn(
+              `runner.drain.skip_queued ${state.agent.name} ${state.channelId} ${state.queue.size} event(s)`,
+            );
+          }
+          state.queue.clear();
+          break;
+        }
         const batch = popNextBatch(state);
         if (batch.length === 0) break;
         state.currentBatch = batch;
@@ -87,7 +100,15 @@ export function createChannelLoopManager(input: CreateChannelLoopManagerInput) {
           await input.processBatch(state.agent, state.channelId, batch);
         } catch (error) {
           if (input.onBatchError) {
-            await input.onBatchError(state.agent, state.channelId, batch, error);
+            try {
+              await input.onBatchError(state.agent, state.channelId, batch, error);
+            } catch (handlerError) {
+              // The runner has no unhandledRejection handler; a throw here would kill the process.
+              console.error(
+                `runner.batch_error_handler_failed ${state.agent.name} ${state.channelId}`,
+                handlerError,
+              );
+            }
           }
         } finally {
           state.currentBatch = null;

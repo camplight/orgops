@@ -12,6 +12,7 @@ a runner there and assign agents to it.
   heartbeats. A runner counts as online for `ORGOPS_RUNNER_ONLINE_THRESHOLD_MS`
   (default 15 s) after its last heartbeat.
 - `ORGOPS_RUNNER_NAME` sets the display name shown in the admin UI.
+- `ORGOPS_RUNNER_API_TIMEOUT_MS` is the deadline for each request the runner makes to the API to get a response (default `60000`, `0` disables it). A stuck request then fails instead of stalling the runner and its shutdown drain. Once the API answers, reading the body (for example a file download) is not cut off; workspace publication uploads get their own 10-minute deadline.
 
 ## Add a runner with an invite (recommended)
 

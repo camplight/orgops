@@ -12,11 +12,23 @@ type RunnerApiDeps = {
   heartbeatIntervalMs: number;
   runnerIdFile: string;
   runnerState: RunnerState;
+  /** Overrides ORGOPS_RUNNER_API_TIMEOUT_MS. */
+  apiTimeoutMs?: number;
 };
 
 type RunnerIdentityPayload = { runner?: { id?: string } };
 
 let apiFetchRequestCounter = 0;
+
+const DEFAULT_RUNNER_API_TIMEOUT_MS = 60_000;
+
+/** Deadline for one runner -> API request (ORGOPS_RUNNER_API_TIMEOUT_MS, default 60 s; 0 disables). */
+export function runnerApiTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.ORGOPS_RUNNER_API_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_RUNNER_API_TIMEOUT_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_RUNNER_API_TIMEOUT_MS;
+}
 
 function getErrorSummary(error: unknown) {
   const err = error as
@@ -74,6 +86,7 @@ function writeRunnerIdToDisk(filePath: string, runnerId: string) {
 
 export function createRunnerApi(deps: RunnerApiDeps) {
   const runnerSessionId = randomUUID();
+  const timeoutMs = deps.apiTimeoutMs ?? runnerApiTimeoutMs();
   async function apiFetch(path: string, init?: RequestInit) {
     const headers = new Headers(init?.headers);
     if (deps.runnerToken) headers.set("x-orgops-runner-token", deps.runnerToken);
@@ -81,8 +94,30 @@ export function createRunnerApi(deps: RunnerApiDeps) {
     const url = `${deps.apiUrl}${path}`;
     const requestId = `${Date.now()}-${++apiFetchRequestCounter}`;
     const startedAt = Date.now();
+    // Without a deadline one stuck request (e.g. a heartbeat) stalls the runner and
+    // blocks the shutdown drain. The deadline covers sending the request and waiting for
+    // the response headers only; once the API answers, reading the body (a file download,
+    // a large event page) is not cut off. A caller-provided signal takes precedence.
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let signal = init?.signal ?? undefined;
+    if (!signal && timeoutMs > 0) {
+      const controller = new AbortController();
+      deadline = setTimeout(
+        () =>
+          controller.abort(
+            new DOMException(`Runner API request timed out after ${timeoutMs} ms`, "TimeoutError"),
+          ),
+        timeoutMs,
+      );
+      signal = controller.signal;
+    }
     try {
-      const res = await fetch(url, { ...init, headers });
+      let res: Response;
+      try {
+        res = await fetch(url, { ...init, headers, ...(signal ? { signal } : {}) });
+      } finally {
+        clearTimeout(deadline);
+      }
       if (!res.ok) {
         const text = await res.text();
         const elapsedMs = Date.now() - startedAt;

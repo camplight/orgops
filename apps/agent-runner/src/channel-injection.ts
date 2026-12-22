@@ -1,4 +1,5 @@
 import type { LlmMessage } from "@orgops/llm";
+import { getRegisteredOrgOpsPlugins } from "@orgops/schemas";
 import { hydrateEventPayload } from "./channel-events";
 import { toHistoryMessage } from "./prompt-composer";
 import { boundCurrentEventMessages } from "./current-event-budget";
@@ -14,7 +15,13 @@ type PullInjectedEventsInput = {
   // Leaves these events out of this pull (and out of the turn's handled events); a separate read takes them.
   excludeTypePrefix?: string;
   maxChars?: number;
+  /** Events that must run in a turn of their own. Defaults to asking the registered plugins. */
+  shouldIsolate?: (event: Event) => boolean;
 };
+
+function isolatedByPlugins(event: Event): boolean {
+  return getRegisteredOrgOpsPlugins().some((plugin) => Boolean(plugin.shouldIsolateTurn?.(event)));
+}
 
 export async function pullInjectedEventMessages(
   input: PullInjectedEventsInput,
@@ -33,11 +40,19 @@ export async function pullInjectedEventMessages(
   const res = await input.apiFetch(`/api/events?${query}`);
   const raw = await res.json();
   const events = Array.isArray(raw) ? (raw as Event[]) : [];
+  const shouldIsolate = input.shouldIsolate ?? isolatedByPlugins;
   const fresh: Event[] = [];
+  const isolated = new Set<string>();
   for (const event of [...events].sort(
     (left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0),
   )) {
     if (input.seenEventIds.has(event.id)) continue;
+    // An isolated event gets its own turn from the channel loop; pulling it into this
+    // turn would handle it twice (here and again in its own batch).
+    if (shouldIsolate(event)) {
+      isolated.add(event.id);
+      continue;
+    }
     if (input.shouldSuppress?.(input.agent, event)) continue;
     // Hydrate before include checks: truncated payloads are intentionally
     // excluded by routing until their complete body is available.
@@ -46,7 +61,7 @@ export async function pullInjectedEventMessages(
     fresh.push(hydrated);
   }
   for (const event of events) {
-    input.seenEventIds.add(event.id);
+    if (!isolated.has(event.id)) input.seenEventIds.add(event.id);
   }
   if (fresh.length === 0) return null;
   const unbounded = await Promise.all(

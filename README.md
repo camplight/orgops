@@ -193,6 +193,7 @@ chmod +x ./opscli-macos
 - `ORGOPS_API_URL` (agent-runner API base URL)
 - `ORGOPS_RUNNER_ID_FILE` (optional path for persisted runner identity; default: `.agent-runner-id`)
 - `ORGOPS_RUNNER_NAME` (optional runner display name used on registration)
+- `ORGOPS_RUNNER_API_TIMEOUT_MS` (optional deadline for each runner → API request to get a response, default `60000`; `0` disables it; reading the response body is not limited)
 - `ORGOPS_EVENT_MAX_FAILURES` (default: 25)
 - `ORGOPS_EVENT_SHAPES_CACHE_TTL_MS` (API event-shapes cache TTL, default: `3000`)
 - `ORGOPS_RUNNER_ONLINE_THRESHOLD_MS` (runner online threshold, default: `15000`)

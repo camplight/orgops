@@ -57,6 +57,7 @@ wrapper recipes, especially ones derived from GitHub, as privileged changes.
 | `runtime.command` | **Required.** Handles one turn |
 | `runtime.parse` | `json-payloads` (OpenClaw-style `payloads[].text`), `text` (stdout), or omitted to try JSON then text |
 | `runtime.timeoutMs` | Turn timeout; `0` disables the hard timeout |
+| `runtime.killGraceMs` | Time between SIGTERM and SIGKILL when the command is stopped (timeout, cancel). Default `2000`, max `300000`. Raise it when the command must close something remote before it exits |
 | `secrets.allowedKeys` / `deniedKeys` | Which resolved secrets reach the runtime (exact keys or `*` patterns) |
 | `session.scope` | `per-channel` (default) or `per-agent` |
 
