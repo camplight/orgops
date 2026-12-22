@@ -1,6 +1,6 @@
 ---
 name: agent-management
-description: Create, list, and configure OrgOps agents from native agents. Use when the user asks an agent to create agents, list agents, set up WRAPPED agents, OpenClaw wrappers, sidecars, Cursor coding harnesses, Grok Build agents, Antigravity CLI agents, or Claude Code agents.
+description: Create, list, and configure OrgOps agents from native agents. Use when the user asks an agent to create agents, list agents, set up WRAPPED agents, OpenClaw wrappers, sidecars, Codex CLI agents, Cursor coding harnesses, Grok Build agents, Antigravity CLI agents, or Claude Code agents.
 ---
 
 # Agent Management
@@ -61,6 +61,7 @@ Wrapped agents do not use OrgOps model calls, prompts, memory, skills, or `allow
 For bundled CLI coding harnesses, follow the dedicated skill — each ships a tested glue script with per-channel sessions, live channel progress streaming, and secret redaction. Enable the skill on the native agent doing the setup, not on the wrapped agent:
 
 - **Claude Code** (`claude`): `claude-code` skill
+- **Codex CLI** (`codex`): `codex` skill
 - **Cursor CLI** (`cursor-agent` / `agent`): `cursor` skill
 - **Grok Build** (`grok`, unified successor to Cursor CLI): `grok-build` skill
 - **Antigravity CLI** (`agy`, Google Gemini coding harness): `antigravity` skill
