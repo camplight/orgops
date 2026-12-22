@@ -14,6 +14,7 @@ describe("skills", () => {
     expect(skills.find((skill) => skill.name === "claude-code")).toBeTruthy();
     expect(skills.find((skill) => skill.name === "cursor")).toBeTruthy();
     expect(skills.find((skill) => skill.name === "grok-build")).toBeTruthy();
+    expect(skills.find((skill) => skill.name === "antigravity")).toBeTruthy();
   });
 
   it("skips malformed skill frontmatter and keeps loading others", () => {

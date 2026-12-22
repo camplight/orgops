@@ -64,6 +64,7 @@ run their assets.
 | Skill | What it does |
 | --- | --- |
 | `agent-management` | Create, list and configure agents from other agents, including wrapped agents |
+| `antigravity` | Run Google Antigravity CLI (`agy`) as a `WRAPPED` agent with live streaming and per-channel sessions |
 | `browser-use-lightpanda` | Browser automation with Playwright connected to a local Lightpanda CDP endpoint |
 | `claude-code` | Run Claude Code as a `WRAPPED` agent with live streaming and one session per channel |
 | `coordination` | Etiquette for multi-agent channels: when to respond, how to delegate |
