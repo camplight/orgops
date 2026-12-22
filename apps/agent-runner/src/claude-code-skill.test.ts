@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +60,48 @@ if (resume && !existsSync(file)) {
     process.stdout.write("Error: Reached max turns (1)\\n");
     process.exit(1);
   }
+  if (message === "stream-tools") {
+    const secret = process.env.FAKE_SECRET_TOKEN || "";
+    const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+    emit({ type: "system", subtype: "init", model: "claude-sonnet-4-6", session_id: id });
+    emit({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking with " + secret },
+          { type: "tool_use", id: "tu_1", name: "Bash", input: { command: "echo " + secret } },
+        ],
+      },
+    });
+    emit({
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu_1", content: "ok " + secret, is_error: false }],
+      },
+    });
+    emit({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "tu_2", name: "Read", input: { file_path: "nope.txt" } }],
+      },
+    });
+    emit({
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu_2", content: "ENOENT", is_error: true }],
+      },
+    });
+    emit({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Clean Claude answer." }] },
+    });
+    emit({ type: "result", subtype: "success", is_error: false, result: "Clean Claude answer.", session_id: id });
+    process.exit(0);
+  }
   process.stdout.write("turn " + history.length + ": " + message + "\\n");
 }
 `;
@@ -77,8 +120,8 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function agentFrom(config: any, runtime: Record<string, unknown> = {}): Agent {
-  const env = { CLAUDE_CODE_BIN: join(dir, "claude"), FAKE_CLAUDE_STATE: join(dir, "state") };
+function agentFrom(config: any, runtime: Record<string, unknown> = {}, extraEnv: Record<string, string> = {}): Agent {
+  const env = { CLAUDE_CODE_BIN: join(dir, "claude"), FAKE_CLAUDE_STATE: join(dir, "state"), ...extraEnv };
   return {
     name: "ClaudeCoder",
     workspacePath: join(dir, "workspace"),
@@ -211,4 +254,62 @@ describe.skipIf(process.platform === "win32")("claude-code skill recipe", () => 
     await settle();
     expect(calls().at(-1)).toEqual({ terminated: true });
   }, 15_000);
+
+  it("streams Claude Code stream-json tool events and redacts secrets", async () => {
+    const postedEvents: any[] = [];
+    const server: Server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.method === "POST" && req.url === "/api/events") {
+          postedEvents.push({ headers: req.headers, body: JSON.parse(body) });
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const apiUrl = typeof addr === "object" && addr ? `http://127.0.0.1:${addr.port}` : "";
+
+    try {
+      const secret = "sk-ant-secret-token-1234567890";
+      const agent = agentFrom(documentedConfig(), {}, {
+        ORGOPS_API_URL: apiUrl,
+        ORGOPS_RUNNER_TOKEN: "runner-token-claude-9999",
+        FAKE_SECRET_TOKEN: secret,
+      });
+
+      const { reply, error } = await turn(agent, "chan-stream", "stream-tools");
+
+      expect(error).toBeUndefined();
+      expect(reply).toBe("Clean Claude answer.");
+      expect(calls()[1].argv).toEqual(expect.arrayContaining(["--output-format", "stream-json", "--verbose"]));
+      expect(postedEvents.map((e) => e.body.type)).toEqual([
+        "tool.started",
+        "tool.executed",
+        "tool.started",
+        "tool.failed",
+      ]);
+      expect(postedEvents[0].body.payload.tool).toBe("Bash");
+      expect(postedEvents[0].body.payload.args.command).toContain("[REDACTED]");
+      expect(postedEvents[1].body.payload.output).toContain("[REDACTED]");
+      expect(postedEvents[3].body.payload.tool).toBe("Read");
+      expect(postedEvents[3].body.payload.error).toContain("ENOENT");
+      expect(JSON.stringify(postedEvents)).not.toContain(secret);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("reads full prompt from ORGOPS_WRAPPED_MESSAGE_FILE when truncated", async () => {
+    const big = "A".repeat(40_000);
+    const agent = agentFrom(documentedConfig());
+
+    const { reply, error } = await turn(agent, "chan-big", big);
+
+    expect(error).toBeUndefined();
+    expect(reply).toBe(`turn 1: ${big}`);
+    expect(calls()[1].message).toBe(big);
+  });
 });

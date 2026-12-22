@@ -4,7 +4,7 @@ description: Run Claude Code (Anthropic's claude CLI) as an OrgOps WRAPPED agent
 ---
 # Claude Code wrapped agent
 
-Claude Code runs as a WRAPPED agent through the generic `command` harness. The glue is `assets/claude-code.mjs` in this skill: every turn it resumes the channel's Claude Code session (creating it on the first turn), runs `claude -p` with permission prompts bypassed, and prints Claude Code's final answer as the reply.
+Claude Code runs as a WRAPPED agent through the generic `command` harness. The glue is `assets/claude-code.mjs` in this skill: every turn it resumes the channel's Claude Code session (creating it on the first turn), runs `claude -p --dangerously-skip-permissions --output-format stream-json --verbose`, streams live tool calls and narration into the OrgOps channel, redacts secrets, and prints Claude Code's final answer as the reply.
 
 Use the shipped glue as is. Do not write a per-agent bridge script or copy it into a workspace.
 
@@ -12,7 +12,7 @@ Use the shipped glue as is. Do not write a per-agent bridge script or copy it in
 
 The agent runs on its assigned runner as the runner's OS user. `agents_create` assigns your own runner unless you pass `assignedRunnerId`; pass it when Claude Code must run on another machine.
 
-- Install Claude Code once on that machine, for that user: `npm install -g @anthropic-ai/claude-code`. Check with `shell_run` (`claude --version`). If the runner is a service whose PATH misses the install, set `CLAUDE_CODE_BIN` in `runtime.env` to the absolute path from `command -v claude`.
+- Install Claude Code once on that machine, for that user: `curl -fsSL https://claude.ai/install.sh | bash` (native installer) or `npm install -g @anthropic-ai/claude-code`. Check with `shell_run` (`claude --version`). If the runner is a service whose PATH misses the install, set `CLAUDE_CODE_BIN` in `runtime.env` to the absolute path from `command -v claude`.
 - Credential, one of:
   - A subscription token: a human runs `claude setup-token` (it opens a browser) and stores the printed token as described below. Prefer this on servers and service-managed runners.
   - The machine's own login: when the runner's user has signed in with `claude`, no secret is needed.
@@ -44,7 +44,8 @@ Example `agents_create` arguments:
 - Leave out `workspacePath` and `modelId`; they default correctly. Claude Code works in the agent workspace; put standing instructions in `CLAUDE.md` there, since WRAPPED agents ignore `soulContents`.
 - `deniedKeys` keeps a shared `ANTHROPIC_API_KEY` secret from moving Claude Code to API billing. Every other secret the agent can see (for example `GH_TOKEN`) reaches Claude Code and its commands as environment variables.
 - Claude Code runs with permission prompts bypassed and receives `ORGOPS_RUNNER_TOKEN`: treat the agent as having the runner's API access.
-- `runtime.args` reaches `claude` through the shell unquoted: use single words only, such as `["--model", "sonnet"]`. Do not pass session, `-p` or output-format flags; the glue owns them.
+- `runtime.args` reaches `claude` through the shell unquoted: use single words only, such as `["--model", "sonnet"]`. Do not pass session, `-p`, `--verbose`, or output-format flags; the glue owns them.
+- `claude-code.mjs` reads `ORGOPS_WRAPPED_MESSAGE_FILE` automatically for large prompts, streams `tool_use` / `tool_result` blocks live to `$ORGOPS_API_URL/api/events` (`tool.started` / `tool.executed` / `tool.failed`), streams init and intermediate narration to `stderr`, and redacts secrets before emission. Set `CLAUDE_CODE_STREAM_JSON=0` in `runtime.env` only if you need legacy plain-text output without live progress.
 - If `agents_create` is refused, ask an instance operator: wrapped runtime configuration runs host commands.
 - If this skill is installed in an `ORGOPS_SKILL_ROOTS` root, use that path instead of `$ORGOPS_PROJECT_ROOT/skills`.
 
