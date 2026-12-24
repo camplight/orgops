@@ -85,6 +85,31 @@ async function postMessage(app: any, cookie: string) {
 }
 
 describe("durable event receipts", () => {
+  it("finalizes only unscheduled global wrapper lifecycle bookkeeping", async () => {
+    const { app, orm } = await setup();
+    for (const [extra, expected] of [
+      [{}, "DELIVERED"],
+      [{ channelId: "channel-1" }, "PENDING"],
+      [{ deliverAt: Date.now() + 60_000 }, "PENDING"],
+    ] as const) {
+      const response = await app.request("http://localhost/api/events", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-orgops-runner-token": "global-runner" },
+        body: JSON.stringify({
+          type: "wrapper.lifecycle.started", source: "system:runner:wrapper",
+          payload: { targetAgentName: "agent-a", kind: "COMMAND", harness: "command" }, ...extra,
+        }),
+      });
+      expect(response.status).toBe(201);
+      const event = await response.json() as { id: string; status: string };
+      expect(event.status).toBe(expected);
+      const receipts = orm.select().from(schema.eventReceipts)
+        .where(eq(schema.eventReceipts.event_id, event.id)).all();
+      expect(receipts).toHaveLength("channelId" in extra ? 2 : 0);
+      for (const receipt of receipts) expect(receipt.status).toBe("PENDING");
+    }
+  });
+
   it("keeps polling non-destructive and acknowledges only the caller's receipt", async () => {
     const { app, orm, cookie } = await setup();
     const event = await postMessage(app, cookie);

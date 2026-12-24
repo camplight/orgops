@@ -1355,6 +1355,13 @@ Agent list/detail responses include nullable `lastStartedAt`, the engine event
 `createdAt` of the latest trusted `agent.lifecycle.started` /
 `agent.lifecycle.restarted` (`system:runner`) or
 `wrapper.lifecycle.started` (`system:runner:wrapper`) record targeting that agent.
+Unscheduled, channel-less `wrapper.lifecycle.started` records from
+`system:runner:wrapper` are inserted as `DELIVERED` when they have no recipients:
+there is no agent receipt that can acknowledge this bookkeeping. Migration 070
+finalizes matching legacy PENDING rows only when they have no receipts, failure
+count or error. Channel-bound, scheduled, receipt-backed and other event types
+keep their existing delivery semantics. Lifecycle history remains available for
+restart-boundary lookups.
 Legacy agents with no readable valid record return null. This is derived from
 durable engine history, never heartbeats, settings updates or caller timestamps.
 The 64 KiB metadata guard ignores malformed/oversized lifecycle payloads; only

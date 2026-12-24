@@ -668,6 +668,12 @@ export function createApp(config: AppConfig = {}) {
     if (recipientAgents.length > 0 && input.status === undefined) {
       row.status = "PENDING";
     }
+    // Global wrapper startup records have no consumer to acknowledge them.
+    if (input.status === undefined && input.type === "wrapper.lifecycle.started" &&
+        input.source === "system:runner:wrapper" && row.channel_id === null &&
+        row.deliver_at === null && recipientAgents.length === 0) {
+      row.status = "DELIVERED";
+    }
     try {
       const writeRows = db.transaction(() => {
         // Commit related changes with the event before notifying any listeners.
