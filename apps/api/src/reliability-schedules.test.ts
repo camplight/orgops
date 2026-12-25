@@ -85,7 +85,10 @@ async function postMessage(app: any, cookie: string) {
 }
 
 describe("durable event receipts", () => {
-  it("finalizes only unscheduled global wrapper lifecycle bookkeeping", async () => {
+  it.each([
+    "wrapper.lifecycle.started", "wrapper.setup.started", "wrapper.setup.completed",
+    "wrapper.setup.skipped", "wrapper.setup.failed",
+  ])("finalizes only unscheduled global %s bookkeeping", async (type) => {
     const { app, orm } = await setup();
     for (const [extra, expected] of [
       [{}, "DELIVERED"],
@@ -96,7 +99,7 @@ describe("durable event receipts", () => {
         method: "POST",
         headers: { "content-type": "application/json", "x-orgops-runner-token": "global-runner" },
         body: JSON.stringify({
-          type: "wrapper.lifecycle.started", source: "system:runner:wrapper",
+          type, source: "system:runner:wrapper",
           payload: { targetAgentName: "agent-a", kind: "COMMAND", harness: "command" }, ...extra,
         }),
       });

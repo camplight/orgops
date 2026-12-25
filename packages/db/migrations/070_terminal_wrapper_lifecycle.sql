@@ -1,8 +1,9 @@
--- Finalize recipient-free, unscheduled wrapper startup bookkeeping only.
+-- Finalize recipient-free, unscheduled wrapper lifecycle/setup bookkeeping only.
 -- Preserve event identity/payload and every receipt-backed or channel-bound event.
 UPDATE events
 SET status = 'DELIVERED'
-WHERE type = 'wrapper.lifecycle.started'
+WHERE type IN ('wrapper.lifecycle.started', 'wrapper.setup.started',
+               'wrapper.setup.completed', 'wrapper.setup.skipped', 'wrapper.setup.failed')
   AND source = 'system:runner:wrapper'
   AND status = 'PENDING'
   AND channel_id IS NULL

@@ -668,8 +668,11 @@ export function createApp(config: AppConfig = {}) {
     if (recipientAgents.length > 0 && input.status === undefined) {
       row.status = "PENDING";
     }
-    // Global wrapper startup records have no consumer to acknowledge them.
-    if (input.status === undefined && input.type === "wrapper.lifecycle.started" &&
+    // Global wrapper lifecycle/setup records have no consumer to acknowledge them.
+    if (input.status === undefined && [
+          "wrapper.lifecycle.started", "wrapper.setup.started", "wrapper.setup.completed",
+          "wrapper.setup.skipped", "wrapper.setup.failed",
+        ].includes(input.type) &&
         input.source === "system:runner:wrapper" && row.channel_id === null &&
         row.deliver_at === null && recipientAgents.length === 0) {
       row.status = "DELIVERED";
