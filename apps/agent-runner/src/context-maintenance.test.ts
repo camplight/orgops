@@ -466,7 +466,7 @@ describe("context-boundary memory maintenance", () => {
       apiFetch,
       getEnv: async () => ({}),
     });
-    expect(generateMock.mock.calls[0]?.[2]).toMatchObject({ maxTokens: 12288 });
+    expect(generateMock.mock.calls[0]?.[2]).not.toHaveProperty("maxTokens");
 
     vi.stubEnv("ORGOPS_MEMORY_SUMMARY_MAX_TOKENS", "2048");
     try {
@@ -674,7 +674,7 @@ describe("context-boundary memory maintenance", () => {
     expect(capturedPrompt).toContain("[truncated ");
   });
 
-  it("chunks cross-channel memory inputs by character budget and preserves existing summary on empty output", async () => {
+  it("accumulates checkpointed deltas across cross-channel chunks, reconciles once, resumes after failure, and merges single-channel updates incrementally", async () => {
     vi.stubEnv("ORGOPS_CROSS_CHANNEL_CHUNK_MAX_CHARS", "500");
     try {
       const channelRecords = [
@@ -706,22 +706,39 @@ describe("context-boundary memory maintenance", () => {
           updatedAt: 300,
         },
       ];
-      generateMock
-        .mockResolvedValueOnce({ text: "partial-1" })
-        .mockResolvedValueOnce({ text: "partial-2" })
-        .mockResolvedValueOnce({ text: "final-cross-summary" });
-      let writtenBody: Record<string, unknown> | null = null;
+      let storedCross: Record<string, unknown> | null = null;
+      const writes: Record<string, unknown>[] = [];
       const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
-        if (path.startsWith("/api/memory/cross/full?")) return Response.json({ record: null });
-        if (path.startsWith("/api/memory/channel/full?")) return Response.json({ records: channelRecords });
+        if (path.startsWith("/api/memory/cross/full?")) {
+          return Response.json({ record: storedCross });
+        }
+        if (path.startsWith("/api/memory/channel/full?")) {
+          return Response.json({ records: channelRecords });
+        }
         if (path.includes("typePrefix=agent.context.")) return Response.json([]);
         if (path === "/api/billing/usage") return Response.json({ ok: true });
         if (path === "/api/memory/cross/full" && init?.method === "PUT") {
-          writtenBody = JSON.parse(String(init.body));
-          return Response.json({ record: { ...writtenBody, version: 1, createdAt: 400, updatedAt: 400 } });
+          const body = JSON.parse(String(init.body));
+          writes.push(body);
+          const nextVersion = ((storedCross?.version as number | undefined) ?? 0) + 1;
+          storedCross = {
+            ...body,
+            version: nextVersion,
+            createdAt: (storedCross?.createdAt as number | undefined) ?? 400,
+            updatedAt: 400 + nextVersion,
+          };
+          return Response.json({ record: storedCross });
         }
         throw new Error(`Unexpected API call ${init?.method ?? "GET"} ${path}`);
       });
+
+      // Cold start: 3 chunks -> 3 delta calls (each checkpointed) + 1 final reconcile = 4 calls.
+      // Default maxTokens is omitted unless ORGOPS_MEMORY_SUMMARY_MAX_TOKENS is configured.
+      generateMock
+        .mockResolvedValueOnce({ text: "delta-1" })
+        .mockResolvedValueOnce({ text: "delta-2" })
+        .mockResolvedValueOnce({ text: "delta-3" })
+        .mockResolvedValueOnce({ text: "reconciled-v1" });
 
       const saved = await refreshCrossChannelFullMemory({
         agent,
@@ -730,23 +747,85 @@ describe("context-boundary memory maintenance", () => {
         getEnv: async () => ({}),
       });
 
-      expect(generateMock).toHaveBeenCalledTimes(3);
+      expect(generateMock).toHaveBeenCalledTimes(4);
+      expect(generateMock.mock.calls[0]?.[2]).not.toHaveProperty("maxTokens");
       expect(JSON.stringify(generateMock.mock.calls[0]?.[1])).toContain("CHAN1_");
       expect(JSON.stringify(generateMock.mock.calls[0]?.[1])).not.toContain("CHAN2_");
-      expect(JSON.stringify(generateMock.mock.calls[1]?.[1])).toContain("partial-1");
+      expect(JSON.stringify(generateMock.mock.calls[1]?.[1])).toContain("delta-1");
       expect(JSON.stringify(generateMock.mock.calls[1]?.[1])).toContain("CHAN2_");
-      expect(JSON.stringify(generateMock.mock.calls[2]?.[1])).toContain("partial-2");
+      expect(JSON.stringify(generateMock.mock.calls[2]?.[1])).toContain("delta-2");
       expect(JSON.stringify(generateMock.mock.calls[2]?.[1])).toContain("CHAN3_");
-      expect(saved?.summaryText).toBe("final-cross-summary");
-
-      // If summarization returns empty text on reasoning exhaustion, reject without overwriting.
-      generateMock.mockReset();
-      generateMock.mockResolvedValueOnce({
-        text: "",
-        finishReason: "length",
-        usage: { inputTokens: 25000, outputTokens: 12288, reasoningTokens: 12288 },
+      expect(JSON.stringify(generateMock.mock.calls[3]?.[1])).toContain("delta-3");
+      // Checkpoints kept committed summaryText frozen ("") while saving pending deltas.
+      expect(writes).toHaveLength(4);
+      expect(writes[0]).toMatchObject({ summaryText: "", pendingDeltaText: "delta-1" });
+      expect(writes[1]).toMatchObject({ summaryText: "", pendingDeltaText: "delta-2" });
+      expect(writes[2]).toMatchObject({ summaryText: "", pendingDeltaText: "delta-3" });
+      expect(writes[3]).toMatchObject({
+        summaryText: "reconciled-v1",
+        pendingDeltaText: "",
+        pendingWatermarks: {},
       });
-      writtenBody = null;
+      expect(saved?.summaryText).toBe("reconciled-v1");
+      expect(Object.keys((saved?.channelWatermarks as Record<string, unknown>) ?? {}).sort()).toEqual([
+        "chan-1",
+        "chan-2",
+        "chan-3",
+      ]);
+
+      // Steady state: only chan-2 changes -> single fast-path call with ONLY chan-2.
+      generateMock.mockReset();
+      writes.length = 0;
+      channelRecords[1] = {
+        ...channelRecords[1]!,
+        summaryText: `CHAN2_UPDATED_${"b".repeat(300)}`,
+        lastProcessedAt: 500,
+        version: 2,
+        updatedAt: 500,
+      };
+      generateMock.mockResolvedValueOnce({ text: "reconciled-v2" });
+
+      const updated = await refreshCrossChannelFullMemory({
+        agent,
+        channelIds: ["chan-1", "chan-2", "chan-3"],
+        apiFetch,
+        getEnv: async () => ({}),
+      });
+      expect(generateMock).toHaveBeenCalledTimes(1);
+      const fastPrompt = JSON.stringify(generateMock.mock.calls[0]?.[1]);
+      expect(fastPrompt).toContain("reconciled-v1");
+      expect(fastPrompt).toContain("CHAN2_UPDATED_");
+      expect(fastPrompt).not.toContain("CHAN1_");
+      expect(fastPrompt).not.toContain("CHAN3_");
+      expect(updated?.summaryText).toBe("reconciled-v2");
+      expect(writes).toHaveLength(1);
+
+      // Failure mid-batch: chan-1 and chan-3 update; chunk 1 checkpoints, chunk 2 returns empty ->
+      // throws MEMORY_SUMMARY_EMPTY without touching committed summaryText, then next run resumes at chan-3.
+      generateMock.mockReset();
+      writes.length = 0;
+      channelRecords[0] = {
+        ...channelRecords[0]!,
+        summaryText: `CHAN1_V2_${"a".repeat(300)}`,
+        lastProcessedAt: 600,
+        version: 2,
+        updatedAt: 600,
+      };
+      channelRecords[2] = {
+        ...channelRecords[2]!,
+        summaryText: `CHAN3_V2_${"c".repeat(300)}`,
+        lastProcessedAt: 700,
+        version: 2,
+        updatedAt: 700,
+      };
+      generateMock
+        .mockResolvedValueOnce({ text: "delta-chan1-v2" })
+        .mockResolvedValueOnce({
+          text: "",
+          finishReason: "length",
+          usage: { inputTokens: 25000, outputTokens: 12288, reasoningTokens: 12288 },
+        });
+
       await expect(
         refreshCrossChannelFullMemory({
           agent,
@@ -762,7 +841,131 @@ describe("context-boundary memory maintenance", () => {
           reasoningTokens: 12288,
         },
       });
-      expect(writtenBody).toBeNull();
+      // Chunk 1 checkpoint was saved while committed summaryText stayed "reconciled-v2".
+      expect(writes).toHaveLength(1);
+      const checkpointed = storedCross as Record<string, unknown> | null;
+      expect(checkpointed?.summaryText).toBe("reconciled-v2");
+      expect(checkpointed?.pendingDeltaText).toBe("delta-chan1-v2");
+
+      // Resume pass: skips chan-1 (already checkpointed in pendingWatermarks), processes only chan-3, reconciles.
+      generateMock.mockReset();
+      writes.length = 0;
+      generateMock
+        .mockResolvedValueOnce({ text: "delta-chan1-and-chan3" })
+        .mockResolvedValueOnce({ text: "reconciled-v3" });
+
+      const resumed = await refreshCrossChannelFullMemory({
+        agent,
+        channelIds: ["chan-1", "chan-2", "chan-3"],
+        apiFetch,
+        getEnv: async () => ({}),
+      });
+      expect(generateMock).toHaveBeenCalledTimes(2);
+      const resumePrompt = JSON.stringify(generateMock.mock.calls[0]?.[1]);
+      expect(resumePrompt).toContain("delta-chan1-v2");
+      expect(resumePrompt).toContain("CHAN3_V2_");
+      expect(resumePrompt).not.toContain("CHAN1_V2_");
+      expect(resumed?.summaryText).toBe("reconciled-v3");
+      expect(resumed?.pendingDeltaText).toBe("");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("bootstraps legacy cross-channel rows by updatedAt and flushes oversized pending deltas mid-loop", async () => {
+    vi.stubEnv("ORGOPS_CROSS_CHANNEL_CHUNK_MAX_CHARS", "500");
+    vi.stubEnv("ORGOPS_CROSS_CHANNEL_DELTA_FLUSH_CHARS", "20");
+    try {
+      const channelRecords = [
+        {
+          agentName: "worker",
+          channelId: "chan-old",
+          summaryText: `OLD_${"a".repeat(300)}`,
+          lastProcessedAt: 100,
+          version: 1,
+          createdAt: 100,
+          updatedAt: 100,
+        },
+        {
+          agentName: "worker",
+          channelId: "chan-new-1",
+          summaryText: `NEW1_${"b".repeat(300)}`,
+          lastProcessedAt: 300,
+          version: 2,
+          createdAt: 100,
+          updatedAt: 300,
+        },
+        {
+          agentName: "worker",
+          channelId: "chan-new-2",
+          summaryText: `NEW2_${"c".repeat(300)}`,
+          lastProcessedAt: 400,
+          version: 2,
+          createdAt: 100,
+          updatedAt: 400,
+        },
+      ];
+      let storedCross: Record<string, unknown> = {
+        agentName: "worker",
+        summaryText: "legacy-base-summary",
+        lastProcessedAt: 200,
+        inputSignature: "legacy-sig",
+        channelWatermarks: {},
+        pendingDeltaText: "",
+        pendingWatermarks: {},
+        version: 10,
+        createdAt: 100,
+        updatedAt: 200,
+      };
+      const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+        if (path.startsWith("/api/memory/cross/full?")) {
+          return Response.json({ record: storedCross });
+        }
+        if (path.startsWith("/api/memory/channel/full?")) {
+          return Response.json({ records: channelRecords });
+        }
+        if (path.includes("typePrefix=agent.context.")) return Response.json([]);
+        if (path === "/api/billing/usage") return Response.json({ ok: true });
+        if (path === "/api/memory/cross/full" && init?.method === "PUT") {
+          const body = JSON.parse(String(init.body));
+          storedCross = {
+            ...body,
+            version: (storedCross.version as number) + 1,
+            createdAt: 100,
+            updatedAt: 500,
+          };
+          return Response.json({ record: storedCross });
+        }
+        throw new Error(`Unexpected API call ${init?.method ?? "GET"} ${path}`);
+      });
+
+      // chan-old (updatedAt=100 <= 200) is bootstrapped; only chan-new-1 and chan-new-2 run.
+      // Delta 1 (>20 chars) triggers an intermediate reconcile flush into baseSummary before chan-new-2!
+      generateMock
+        .mockResolvedValueOnce({ text: "delta-one-exceeds-flush-limit" })
+        .mockResolvedValueOnce({ text: "flushed-base-after-new-1" })
+        .mockResolvedValueOnce({ text: "delta-two" })
+        .mockResolvedValueOnce({ text: "final-reconciled-after-flush" });
+
+      const saved = await refreshCrossChannelFullMemory({
+        agent,
+        channelIds: ["chan-old", "chan-new-1", "chan-new-2"],
+        apiFetch,
+        getEnv: async () => ({}),
+      });
+
+      expect(generateMock).toHaveBeenCalledTimes(4);
+      const allPrompts = generateMock.mock.calls.map((c) => JSON.stringify(c[1])).join("\n");
+      expect(allPrompts).not.toContain("OLD_");
+      expect(JSON.stringify(generateMock.mock.calls[0]?.[1])).toContain("NEW1_");
+      expect(JSON.stringify(generateMock.mock.calls[2]?.[1])).toContain("flushed-base-after-new-1");
+      expect(JSON.stringify(generateMock.mock.calls[2]?.[1])).toContain("NEW2_");
+      expect(saved?.summaryText).toBe("final-reconciled-after-flush");
+      expect(Object.keys((saved?.channelWatermarks as Record<string, unknown>) ?? {}).sort()).toEqual([
+        "chan-new-1",
+        "chan-new-2",
+        "chan-old",
+      ]);
     } finally {
       vi.unstubAllEnvs();
     }

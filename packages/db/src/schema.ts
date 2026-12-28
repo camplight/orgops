@@ -805,6 +805,9 @@ export const crossChannelMemoryFull = sqliteTable(
     last_processed_at: integer("last_processed_at").notNull().default(0),
     last_processed_event_id: text("last_processed_event_id"),
     input_signature: text("input_signature").notNull().default(""),
+    channel_watermarks_json: text("channel_watermarks_json").notNull().default("{}"),
+    pending_delta_text: text("pending_delta_text").notNull().default(""),
+    pending_watermarks_json: text("pending_watermarks_json").notNull().default("{}"),
     version: integer("version").notNull().default(0),
     created_at: integer("created_at").notNull(),
     updated_at: integer("updated_at").notNull()
