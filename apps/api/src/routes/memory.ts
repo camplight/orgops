@@ -34,6 +34,23 @@ const MEMORY_SUMMARY_MAX_CHARS = readPositiveIntEnv(
   DEFAULT_MEMORY_SUMMARY_MAX_CHARS,
 );
 
+function parseJsonObject(value: unknown): Record<string, unknown> {
+  if (typeof value !== "string" || !value.trim()) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function serializeJsonObject(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "{}";
+  return JSON.stringify(value);
+}
+
 function clampSummaryText(value: unknown): string {
   const text = typeof value === "string" ? value.trim() : "";
   if (text.length <= MEMORY_SUMMARY_MAX_CHARS) return text;
@@ -86,6 +103,13 @@ export function registerMemoryRoutes(app: Hono<any>, deps: MemoryDeps) {
         ? { lastProcessedEventId: row.last_processed_event_id }
         : {}),
       inputSignature: row.input_signature ?? "",
+      ...(mode === "full"
+        ? {
+            channelWatermarks: parseJsonObject(row.channel_watermarks_json),
+            pendingDeltaText: row.pending_delta_text ?? "",
+            pendingWatermarks: parseJsonObject(row.pending_watermarks_json),
+          }
+        : {}),
       version: asInt(row.version, 0),
       createdAt: asInt(row.created_at, 0),
       updatedAt: asInt(row.updated_at, 0),
@@ -323,6 +347,18 @@ export function registerMemoryRoutes(app: Hono<any>, deps: MemoryDeps) {
           409,
         );
       }
+      const hasChannelWatermarks = Object.prototype.hasOwnProperty.call(
+        body,
+        "channelWatermarks",
+      );
+      const hasPendingDeltaText = Object.prototype.hasOwnProperty.call(
+        body,
+        "pendingDeltaText",
+      );
+      const hasPendingWatermarks = Object.prototype.hasOwnProperty.call(
+        body,
+        "pendingWatermarks",
+      );
       const now = Date.now();
       const patch = {
         summary_text: clampSummaryText(body.summaryText),
@@ -330,6 +366,19 @@ export function registerMemoryRoutes(app: Hono<any>, deps: MemoryDeps) {
         last_processed_at: asInt(body.lastProcessedAt, 0),
         last_processed_event_id: asNonEmptyString(body.lastProcessedEventId),
         input_signature: inputSignature,
+        ...(mode === "full"
+          ? {
+              channel_watermarks_json: hasChannelWatermarks
+                ? serializeJsonObject(body.channelWatermarks)
+                : (existing?.channel_watermarks_json ?? "{}"),
+              pending_delta_text: hasPendingDeltaText
+                ? clampSummaryText(body.pendingDeltaText)
+                : (existing?.pending_delta_text ?? ""),
+              pending_watermarks_json: hasPendingWatermarks
+                ? serializeJsonObject(body.pendingWatermarks)
+                : (existing?.pending_watermarks_json ?? "{}"),
+            }
+          : {}),
         version: asInt(existing?.version, 0) + 1,
         updated_at: now,
       };

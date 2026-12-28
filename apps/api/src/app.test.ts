@@ -6779,11 +6779,83 @@ describe("api app", () => {
     );
     expect(getRes.status).toBe(200);
     const getBody = (await getRes.json()) as {
-      record?: { summaryText?: string; lastProcessedAt?: number; version?: number };
+      record?: {
+        summaryText?: string;
+        lastProcessedAt?: number;
+        version?: number;
+        channelWatermarks?: Record<string, unknown>;
+        pendingDeltaText?: string;
+        pendingWatermarks?: Record<string, unknown>;
+      };
     };
     expect(getBody.record?.summaryText).toBe("global summary");
     expect(getBody.record?.lastProcessedAt).toBe(5000);
     expect(getBody.record?.version).toBe(1);
+    expect(getBody.record?.channelWatermarks).toEqual({});
+    expect(getBody.record?.pendingDeltaText).toBe("");
+    expect(getBody.record?.pendingWatermarks).toEqual({});
+
+    const checkpointRes = await app.request("http://localhost/api/memory/cross/full", {
+      method: "PUT",
+      headers: runnerHeaders,
+      body: JSON.stringify({
+        agentName: "memory-agent",
+        summaryText: "global summary",
+        lastProcessedAt: 5100,
+        inputSignature: "in-progress:abc",
+        channelWatermarks: { "chan-1": { version: 1, lastProcessedAt: 5000, summaryHash: "h1" } },
+        pendingDeltaText: "delta from chan-2",
+        pendingWatermarks: { "chan-2": { version: 2, lastProcessedAt: 5100, summaryHash: "h2" } },
+        expectedVersion: 1,
+      }),
+    });
+    expect(checkpointRes.status).toBe(200);
+    const checkpointBody = (await checkpointRes.json()) as {
+      record?: {
+        version?: number;
+        channelWatermarks?: Record<string, unknown>;
+        pendingDeltaText?: string;
+        pendingWatermarks?: Record<string, unknown>;
+      };
+    };
+    expect(checkpointBody.record?.version).toBe(2);
+    expect(checkpointBody.record?.channelWatermarks).toEqual({
+      "chan-1": { version: 1, lastProcessedAt: 5000, summaryHash: "h1" },
+    });
+    expect(checkpointBody.record?.pendingDeltaText).toBe("delta from chan-2");
+    expect(checkpointBody.record?.pendingWatermarks).toEqual({
+      "chan-2": { version: 2, lastProcessedAt: 5100, summaryHash: "h2" },
+    });
+
+    // Updating summaryText without passing watermark fields preserves existing incremental state.
+    const preserveRes = await app.request("http://localhost/api/memory/cross/full", {
+      method: "PUT",
+      headers: runnerHeaders,
+      body: JSON.stringify({
+        agentName: "memory-agent",
+        summaryText: "manually edited summary",
+        lastProcessedAt: 5100,
+        inputSignature: "in-progress:abc",
+        expectedVersion: 2,
+      }),
+    });
+    expect(preserveRes.status).toBe(200);
+    const preserveBody = (await preserveRes.json()) as {
+      record?: {
+        summaryText?: string;
+        channelWatermarks?: Record<string, unknown>;
+        pendingDeltaText?: string;
+        pendingWatermarks?: Record<string, unknown>;
+      };
+    };
+    expect(preserveBody.record?.summaryText).toBe("manually edited summary");
+    expect(preserveBody.record?.channelWatermarks).toEqual({
+      "chan-1": { version: 1, lastProcessedAt: 5000, summaryHash: "h1" },
+    });
+    expect(preserveBody.record?.pendingDeltaText).toBe("delta from chan-2");
+    expect(preserveBody.record?.pendingWatermarks).toEqual({
+      "chan-2": { version: 2, lastProcessedAt: 5100, summaryHash: "h2" },
+    });
 
     rmSync(dataDir, { recursive: true, force: true });
   });

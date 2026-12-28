@@ -158,7 +158,9 @@ export function createMaintenanceLoop(deps: Dependencies) {
             ...(emptyDetails
               ? {
                   errorCode: "MEMORY_SUMMARY_EMPTY",
-                  maxTokens: emptyDetails.maxTokens,
+                  ...(emptyDetails.maxTokens !== undefined
+                    ? { maxTokens: emptyDetails.maxTokens }
+                    : {}),
                   ...(emptyDetails.finishReason
                     ? { finishReason: emptyDetails.finishReason }
                     : {}),
