@@ -63,6 +63,7 @@ const DEFAULT_CHANNEL_RECENT_MEMORY_INTERVAL_MS = 10_000;
 const DEFAULT_CHANNEL_FULL_MEMORY_INTERVAL_MS = 60_000;
 const DEFAULT_CROSS_RECENT_MEMORY_INTERVAL_MS = 15_000;
 const DEFAULT_CROSS_FULL_MEMORY_INTERVAL_MS = 120_000;
+const DEFAULT_MEMORY_MAX_CONSECUTIVE_FAILURES = 3;
 const DEFAULT_LLM_CALL_TIMEOUT_MS = 10_800_000;
 const DEFAULT_AGENT_INTENT_TIMEOUT_MS = 45_000;
 const DEFAULT_AGENT_INTENT_MAX_TIMEOUTS = 3;
@@ -93,6 +94,10 @@ const CROSS_RECENT_MEMORY_INTERVAL_MS = readPositiveIntEnv(
 const CROSS_FULL_MEMORY_INTERVAL_MS = readPositiveIntEnv(
   process.env.ORGOPS_CROSS_FULL_MEMORY_INTERVAL_MS,
   DEFAULT_CROSS_FULL_MEMORY_INTERVAL_MS,
+);
+const MEMORY_MAX_CONSECUTIVE_FAILURES = readPositiveIntEnv(
+  process.env.ORGOPS_MEMORY_MAX_CONSECUTIVE_FAILURES,
+  DEFAULT_MEMORY_MAX_CONSECUTIVE_FAILURES,
 );
 const AGENT_INTENT_TIMEOUT_MS = readPositiveIntEnv(
   process.env.ORGOPS_AGENT_INTENT_TIMEOUT_MS,
@@ -191,10 +196,14 @@ const maintenanceLoop = createMaintenanceLoop({
   listChannels: api.listChannels,
   getPackageSecretsEnv: api.getPackageSecretsEnv,
   apiFetch: api.apiFetch,
+  emitEvent: api.emitEvent,
+  stopAgent: api.stopAgent,
+  ensureLifecycleChannel: api.ensureLifecycleChannel,
   channelRecentMemoryIntervalMs: CHANNEL_RECENT_MEMORY_INTERVAL_MS,
   channelFullMemoryIntervalMs: CHANNEL_FULL_MEMORY_INTERVAL_MS,
   crossRecentMemoryIntervalMs: CROSS_RECENT_MEMORY_INTERVAL_MS,
   crossFullMemoryIntervalMs: CROSS_FULL_MEMORY_INTERVAL_MS,
+  maxConsecutiveFailures: MEMORY_MAX_CONSECUTIVE_FAILURES,
 });
 const realtimeVoice = createRealtimeVoiceManager({
   api: {

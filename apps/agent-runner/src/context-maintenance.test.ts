@@ -130,8 +130,12 @@ describe("context-boundary memory maintenance", () => {
     });
   });
 
-  it("does not advance full memory when summarization returns empty output", async () => {
-    generateMock.mockResolvedValue({ text: "   " });
+  it("throws MemorySummaryEmptyError and does not advance full memory when summarization returns empty output", async () => {
+    generateMock.mockResolvedValue({
+      text: "   ",
+      finishReason: "length",
+      usage: { inputTokens: 1200, outputTokens: 12288, reasoningTokens: 12288 },
+    });
     let wrote = false;
     const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
       if (path.startsWith("/api/channels/")) {
@@ -156,12 +160,23 @@ describe("context-boundary memory maintenance", () => {
       throw new Error(`Unexpected API call ${init?.method ?? "GET"} ${path}`);
     });
 
-    expect(await refreshChannelFullMemory({
-      agent,
-      channelId: "channel",
-      apiFetch,
-      getEnv: async () => ({}),
-    })).toBeNull();
+    await expect(
+      refreshChannelFullMemory({
+        agent,
+        channelId: "channel",
+        apiFetch,
+        getEnv: async () => ({}),
+      }),
+    ).rejects.toMatchObject({
+      code: "MEMORY_SUMMARY_EMPTY",
+      details: {
+        purpose: "memory.channel.full",
+        channelId: "channel",
+        outputTokens: 12288,
+        reasoningTokens: 12288,
+        finishReason: "length",
+      },
+    });
     expect(wrote).toBe(false);
   });
 
@@ -451,7 +466,7 @@ describe("context-boundary memory maintenance", () => {
       apiFetch,
       getEnv: async () => ({}),
     });
-    expect(generateMock.mock.calls[0]?.[2]).toMatchObject({ maxTokens: 4096 });
+    expect(generateMock.mock.calls[0]?.[2]).toMatchObject({ maxTokens: 12288 });
 
     vi.stubEnv("ORGOPS_MEMORY_SUMMARY_MAX_TOKENS", "2048");
     try {
@@ -657,5 +672,164 @@ describe("context-boundary memory maintenance", () => {
     expect(capturedPrompt).toContain("HEAD_MARKER_");
     expect(capturedPrompt).toContain("_TAIL_MARKER");
     expect(capturedPrompt).toContain("[truncated ");
+  });
+
+  it("chunks cross-channel memory inputs by character budget and preserves existing summary on empty output", async () => {
+    vi.stubEnv("ORGOPS_CROSS_CHANNEL_CHUNK_MAX_CHARS", "500");
+    try {
+      const channelRecords = [
+        {
+          agentName: "worker",
+          channelId: "chan-1",
+          summaryText: `CHAN1_${"a".repeat(300)}`,
+          lastProcessedAt: 100,
+          version: 1,
+          createdAt: 100,
+          updatedAt: 100,
+        },
+        {
+          agentName: "worker",
+          channelId: "chan-2",
+          summaryText: `CHAN2_${"b".repeat(300)}`,
+          lastProcessedAt: 200,
+          version: 1,
+          createdAt: 200,
+          updatedAt: 200,
+        },
+        {
+          agentName: "worker",
+          channelId: "chan-3",
+          summaryText: `CHAN3_${"c".repeat(300)}`,
+          lastProcessedAt: 300,
+          version: 1,
+          createdAt: 300,
+          updatedAt: 300,
+        },
+      ];
+      generateMock
+        .mockResolvedValueOnce({ text: "partial-1" })
+        .mockResolvedValueOnce({ text: "partial-2" })
+        .mockResolvedValueOnce({ text: "final-cross-summary" });
+      let writtenBody: Record<string, unknown> | null = null;
+      const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+        if (path.startsWith("/api/memory/cross/full?")) return Response.json({ record: null });
+        if (path.startsWith("/api/memory/channel/full?")) return Response.json({ records: channelRecords });
+        if (path.includes("typePrefix=agent.context.")) return Response.json([]);
+        if (path === "/api/billing/usage") return Response.json({ ok: true });
+        if (path === "/api/memory/cross/full" && init?.method === "PUT") {
+          writtenBody = JSON.parse(String(init.body));
+          return Response.json({ record: { ...writtenBody, version: 1, createdAt: 400, updatedAt: 400 } });
+        }
+        throw new Error(`Unexpected API call ${init?.method ?? "GET"} ${path}`);
+      });
+
+      const saved = await refreshCrossChannelFullMemory({
+        agent,
+        channelIds: ["chan-1", "chan-2", "chan-3"],
+        apiFetch,
+        getEnv: async () => ({}),
+      });
+
+      expect(generateMock).toHaveBeenCalledTimes(3);
+      expect(JSON.stringify(generateMock.mock.calls[0]?.[1])).toContain("CHAN1_");
+      expect(JSON.stringify(generateMock.mock.calls[0]?.[1])).not.toContain("CHAN2_");
+      expect(JSON.stringify(generateMock.mock.calls[1]?.[1])).toContain("partial-1");
+      expect(JSON.stringify(generateMock.mock.calls[1]?.[1])).toContain("CHAN2_");
+      expect(JSON.stringify(generateMock.mock.calls[2]?.[1])).toContain("partial-2");
+      expect(JSON.stringify(generateMock.mock.calls[2]?.[1])).toContain("CHAN3_");
+      expect(saved?.summaryText).toBe("final-cross-summary");
+
+      // If summarization returns empty text on reasoning exhaustion, reject without overwriting.
+      generateMock.mockReset();
+      generateMock.mockResolvedValueOnce({
+        text: "",
+        finishReason: "length",
+        usage: { inputTokens: 25000, outputTokens: 12288, reasoningTokens: 12288 },
+      });
+      writtenBody = null;
+      await expect(
+        refreshCrossChannelFullMemory({
+          agent,
+          channelIds: ["chan-1", "chan-2", "chan-3"],
+          apiFetch,
+          getEnv: async () => ({}),
+        }),
+      ).rejects.toMatchObject({
+        code: "MEMORY_SUMMARY_EMPTY",
+        details: {
+          purpose: "memory.cross.full",
+          outputTokens: 12288,
+          reasoningTokens: 12288,
+        },
+      });
+      expect(writtenBody).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("uses the stored full-memory version when a context boundary invalidates its contents and new events exist", async () => {
+    const writes: Record<string, unknown>[] = [];
+    generateMock.mockResolvedValue({ text: "rebuilt full memory after clear" });
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/api/channels/")) return Response.json({ id: "boundary-full", archivedAt: null });
+      if (path.startsWith("/api/memory/channel/full?")) {
+        return Response.json({
+          record: {
+            agentName: "worker",
+            channelId: "boundary-full",
+            summaryText: "stale",
+            lastProcessedAt: 10,
+            version: 17,
+          },
+        });
+      }
+      if (path.includes("typePrefix=agent.context.")) {
+        return Response.json([
+          {
+            id: "clear",
+            type: "agent.context.cleared",
+            source: "agent:worker",
+            channelId: "boundary-full",
+            payload: { targetAgentName: "worker", cutoffAt: 50 },
+            createdAt: 60,
+          },
+        ]);
+      }
+      if (path.startsWith("/api/events?")) {
+        return Response.json([
+          {
+            id: "msg-after-clear",
+            type: "message.created",
+            source: "human:admin",
+            channelId: "boundary-full",
+            payload: { text: "fresh context" },
+            createdAt: 70,
+          },
+        ]);
+      }
+      if (path === "/api/billing/usage") return Response.json({ ok: true });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        return Response.json({ record: { ...body, version: 18 } });
+      }
+      throw new Error(`Unexpected API call ${path}`);
+    });
+
+    await refreshChannelFullMemory({
+      agent,
+      channelId: "boundary-full",
+      apiFetch,
+      getEnv: async () => ({}),
+    });
+
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({
+      expectedVersion: 17,
+      summaryText: "rebuilt full memory after clear",
+      lastProcessedAt: 70,
+      lastProcessedEventId: "msg-after-clear",
+    });
   });
 });

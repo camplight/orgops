@@ -1022,6 +1022,13 @@ const coreEventShapes: EventShapeDefinition[] = [
     payloadSchema: z.record(z.string(), z.unknown()),
   })),
   {
+    type: "audit.memory.maintenance.failed",
+    description:
+      "Audit record for failed background memory maintenance and automatic agent stop.",
+    source: "core",
+    payloadSchema: z.record(z.string(), z.unknown()),
+  },
+  {
     type: "audit.workspace.cleaned",
     description: "Audit record for workspace cleanup.",
     source: "core",
