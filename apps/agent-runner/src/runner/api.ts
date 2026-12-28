@@ -216,6 +216,12 @@ export function createRunnerApi(deps: RunnerApiDeps) {
     });
   }
 
+  async function stopAgent(agentName: string) {
+    await apiFetch(`/api/agents/${encodeURIComponent(agentName)}/stop`, {
+      method: "POST",
+    });
+  }
+
   async function emitEvent(event: unknown) {
     await apiFetch("/api/events", {
       method: "POST",
@@ -349,6 +355,7 @@ export function createRunnerApi(deps: RunnerApiDeps) {
     acknowledgeEvent,
     failEvent,
     patchAgentState,
+    stopAgent,
     emitEvent,
     listChannels,
     getChannelRecord,

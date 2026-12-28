@@ -208,4 +208,180 @@ describe("maintenance loop", () => {
     });
     expect(getPackageSecretsEnv).toHaveBeenCalledWith("worker", "lifecycle-id");
   });
+
+  it("records memory maintenance failures, applies backoff, and stops the agent after consecutive failures", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-28T12:00:00Z"));
+      refreshMocks.refreshChannelRecentMemory.mockResolvedValue(null);
+      refreshMocks.refreshChannelFullMemory.mockResolvedValue(null);
+      refreshMocks.refreshCrossChannelRecentMemory.mockResolvedValue(null);
+      const emptyError = Object.assign(
+        new Error("Memory summarization (memory.cross.full) for worker returned empty text"),
+        {
+          code: "MEMORY_SUMMARY_EMPTY",
+          details: {
+            agentName: "worker",
+            modelId: "openrouter:moonshotai/kimi-k3",
+            purpose: "memory.cross.full",
+            maxTokens: 12288,
+            finishReason: "length",
+            inputTokens: 28000,
+            outputTokens: 12288,
+            reasoningTokens: 12288,
+          },
+        },
+      );
+      refreshMocks.refreshCrossChannelFullMemory.mockRejectedValue(emptyError);
+
+      const emitEvent = vi.fn<(event: unknown) => Promise<void>>(async () => undefined);
+      const stopAgent = vi.fn<(agentName: string) => Promise<void>>(async () => undefined);
+      const loop = createMaintenanceLoop({
+        listChannels: async () => [
+          {
+            id: "lifecycle-id",
+            name: "agent.lifecycle.worker",
+            participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+          },
+          {
+            id: "work-id",
+            name: "general",
+            participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+          },
+        ],
+        getPackageSecretsEnv: vi.fn(async () => ({})),
+        apiFetch: vi.fn(),
+        emitEvent,
+        stopAgent,
+        channelRecentMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+        channelFullMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+        crossRecentMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+        crossFullMemoryIntervalMs: 1_000,
+        maxConsecutiveFailures: 3,
+        failureBackoffBaseMs: 10_000,
+      });
+      const agent = { name: "worker", modelId: "openrouter:moonshotai/kimi-k3" } as Agent;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      // Attempt 1 fails -> recorded, backoff = 10s, agent NOT stopped yet
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+      expect(refreshMocks.refreshCrossChannelFullMemory).toHaveBeenCalledTimes(1);
+      expect(stopAgent).not.toHaveBeenCalled();
+      expect(emitEvent).toHaveBeenCalledTimes(1);
+      expect(emitEvent.mock.calls[0]?.[0]).toMatchObject({
+        type: "audit.memory.maintenance.failed",
+        channelId: "lifecycle-id",
+        payload: {
+          agentName: "worker",
+          purpose: "memory.cross.full",
+          errorCode: "MEMORY_SUMMARY_EMPTY",
+          outputTokens: 12288,
+          reasoningTokens: 12288,
+          consecutiveFailures: 1,
+          stoppedAgent: false,
+        },
+      });
+
+      // Within 10s backoff -> skipped even though interval (1s) passed
+      vi.advanceTimersByTime(5_000);
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+      expect(refreshMocks.refreshCrossChannelFullMemory).toHaveBeenCalledTimes(1);
+
+      // After 10s backoff -> Attempt 2 fails, backoff = 20s, agent still NOT stopped
+      vi.advanceTimersByTime(6_000);
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+      expect(refreshMocks.refreshCrossChannelFullMemory).toHaveBeenCalledTimes(2);
+      expect(stopAgent).not.toHaveBeenCalled();
+
+      // After 20s backoff -> Attempt 3 fails -> hits threshold, stops agent & records stoppedAgent=true
+      vi.advanceTimersByTime(21_000);
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+      expect(refreshMocks.refreshCrossChannelFullMemory).toHaveBeenCalledTimes(3);
+      expect(stopAgent).toHaveBeenCalledTimes(1);
+      expect(stopAgent).toHaveBeenCalledWith("worker");
+      expect(emitEvent).toHaveBeenCalledTimes(3);
+      expect(emitEvent.mock.calls[2]?.[0]).toMatchObject({
+        type: "audit.memory.maintenance.failed",
+        payload: {
+          consecutiveFailures: 3,
+          maxConsecutiveFailures: 3,
+          stoppedAgent: true,
+        },
+      });
+
+      warn.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resets consecutive failure count after a successful refresh or agent restart", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-28T12:00:00Z"));
+      refreshMocks.refreshCrossChannelFullMemory
+        .mockRejectedValueOnce(new Error("transient 502"))
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error("transient 503"));
+
+      const emitEvent = vi.fn<(event: unknown) => Promise<void>>(async () => undefined);
+      const stopAgent = vi.fn<(agentName: string) => Promise<void>>(async () => undefined);
+      const loop = createMaintenanceLoop({
+        listChannels: async () => [
+          {
+            id: "work-id",
+            name: "general",
+            participants: [{ subscriberType: "AGENT", subscriberId: "worker" }],
+          },
+        ],
+        getPackageSecretsEnv: vi.fn(async () => ({})),
+        apiFetch: vi.fn(),
+        emitEvent,
+        stopAgent,
+        channelRecentMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+        channelFullMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+        crossRecentMemoryIntervalMs: Number.MAX_SAFE_INTEGER,
+        crossFullMemoryIntervalMs: 1_000,
+        maxConsecutiveFailures: 2,
+        failureBackoffBaseMs: 5_000,
+      });
+      const agent = { name: "worker" } as Agent;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      // Fail once (count = 1)
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+      expect(stopAgent).not.toHaveBeenCalled();
+
+      // Succeed after backoff (resets count to 0)
+      vi.advanceTimersByTime(6_000);
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+
+      // Fail once again -> count is 1 (not 2), so agent is NOT stopped
+      vi.advanceTimersByTime(2_000);
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+      expect(stopAgent).not.toHaveBeenCalled();
+      expect(emitEvent).toHaveBeenCalledTimes(2);
+      expect(emitEvent.mock.calls[1]?.[0]).toMatchObject({
+        payload: { consecutiveFailures: 1, stoppedAgent: false },
+      });
+
+      // clearAgent resets backoff & failure count when an agent restarts
+      loop.clearAgent("worker");
+      refreshMocks.refreshCrossChannelFullMemory.mockResolvedValueOnce(null);
+      loop.schedule(agent);
+      await loop.awaitInFlight();
+      expect(refreshMocks.refreshCrossChannelFullMemory).toHaveBeenCalledTimes(4);
+
+      warn.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1423,8 +1423,18 @@ it on a host.
   the runner with an unhandled promise rejection.
 - Background memory maintenance skips `agent.lifecycle.*` channels, skips
   redundant `channel.recent` summarizations when the 10-minute window's
-  meaningful event set is unchanged, and caps summarization output tokens via
-  `ORGOPS_MEMORY_SUMMARY_MAX_TOKENS` (default `4096`).
+  meaningful event set is unchanged, chunks cross-channel inputs by character
+  budget (`ORGOPS_CROSS_CHANNEL_CHUNK_MAX_CHARS`, default `32000`) as well as
+  count, and caps summarization output tokens via
+  `ORGOPS_MEMORY_SUMMARY_MAX_TOKENS` (default `12288`).
+- Empty memory summarization responses (for example, reasoning models exhausting
+  `maxTokens` before emitting visible text) throw `MemorySummaryEmptyError`
+  without overwriting existing summaries or advancing watermarks. Background
+  memory maintenance records failures as `audit.memory.maintenance.failed`
+  events on `agent.lifecycle.<agentName>`, applies exponential backoff per task,
+  and automatically stops the agent (`POST /api/agents/:name/stop`) after
+  `ORGOPS_MEMORY_MAX_CONSECUTIVE_FAILURES` consecutive failures (default `3`) so
+  operators can investigate without unbounded billing loops.
 
 ## Agent Policies, Model Routing, Plugins, ACP, Bedrock, Notifications & Meetings
 

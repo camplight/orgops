@@ -10,9 +10,10 @@ type ApiFetch = (path: string, init?: RequestInit) => Promise<Response>;
 export const RECENT_MEMORY_WINDOW_MS = 600_000;
 const MAX_EVENTS_PER_PROMPT = 120;
 const MAX_CROSS_CHANNEL_INPUTS = 80;
+const DEFAULT_CROSS_CHANNEL_CHUNK_MAX_CHARS = 32_000;
 const DEFAULT_MEMORY_SUMMARY_MAX_CHARS = 24_000;
 const DEFAULT_MEMORY_PROMPT_SUMMARY_MAX_CHARS = 16_000;
-const DEFAULT_MEMORY_SUMMARY_MAX_TOKENS = 4_096;
+const DEFAULT_MEMORY_SUMMARY_MAX_TOKENS = 12_288;
 const DEFAULT_MEMORY_EVENT_PAYLOAD_MAX_CHARS = 12_000;
 const MEMORY_EVENT_STRING_KEEP_EACH = 1_000;
 
@@ -277,11 +278,63 @@ async function upsertCrossMemoryRecord(
   return payload.record;
 }
 
+export type MemorySummaryEmptyErrorDetails = {
+  agentName: string;
+  modelId: string;
+  channelId?: string;
+  purpose: string;
+  maxTokens: number;
+  finishReason?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+};
+
+export type MemorySummaryEmptyError = Error & {
+  code: "MEMORY_SUMMARY_EMPTY";
+  details: MemorySummaryEmptyErrorDetails;
+};
+
+export function createMemorySummaryEmptyError(
+  details: MemorySummaryEmptyErrorDetails,
+): MemorySummaryEmptyError {
+  const outputTokens = details.outputTokens ?? 0;
+  const reasoningTokens = details.reasoningTokens ?? 0;
+  const finishReason = details.finishReason ?? "unknown";
+  const reason =
+    reasoningTokens > 0 && outputTokens > 0 && reasoningTokens >= outputTokens
+      ? `after spending ${reasoningTokens}/${outputTokens} output tokens on reasoning`
+      : `(outputTokens=${outputTokens}, reasoningTokens=${reasoningTokens})`;
+  const error = new Error(
+    `Memory summarization (${details.purpose}) for ${details.agentName} returned empty text ${reason} (maxTokens=${details.maxTokens}, finishReason=${finishReason}).`,
+  ) as MemorySummaryEmptyError;
+  error.name = "MemorySummaryEmptyError";
+  error.code = "MEMORY_SUMMARY_EMPTY";
+  error.details = details;
+  return error;
+}
+
+export function isMemorySummaryEmptyError(
+  error: unknown,
+): error is MemorySummaryEmptyError {
+  return (
+    error instanceof Error &&
+    (error as { code?: unknown }).code === "MEMORY_SUMMARY_EMPTY"
+  );
+}
+
 function resolveMemorySummaryMaxTokens(): number {
   const parsed = Number(process.env.ORGOPS_MEMORY_SUMMARY_MAX_TOKENS);
   return Number.isSafeInteger(parsed) && parsed > 0
     ? parsed
     : DEFAULT_MEMORY_SUMMARY_MAX_TOKENS;
+}
+
+function resolveCrossChannelChunkMaxChars(): number {
+  const parsed = Number(process.env.ORGOPS_CROSS_CHANNEL_CHUNK_MAX_CHARS);
+  return Number.isSafeInteger(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_CROSS_CHANNEL_CHUNK_MAX_CHARS;
 }
 
 async function summarizeText(
@@ -293,6 +346,7 @@ async function summarizeText(
   systemPrompt: string,
   userPrompt: string,
 ): Promise<string> {
+  const maxTokens = resolveMemorySummaryMaxTokens();
   const result = await generate(
     agent.modelId,
     [
@@ -301,7 +355,7 @@ async function summarizeText(
     ],
     {
       temperature: 0.2,
-      maxTokens: resolveMemorySummaryMaxTokens(),
+      maxTokens,
       openaiCompatibleReasoningEffort:
         agent.openaiCompatibleReasoningEffort ?? undefined,
       env,
@@ -315,7 +369,27 @@ async function summarizeText(
     purpose,
     usage: result.usage,
   });
-  return trimText(result.text ?? "");
+  const text = trimText(result.text ?? "");
+  if (!text) {
+    throw createMemorySummaryEmptyError({
+      agentName: agent.name,
+      modelId: agent.modelId,
+      ...(channelId ? { channelId } : {}),
+      purpose,
+      maxTokens,
+      ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+      ...(result.usage?.inputTokens !== undefined
+        ? { inputTokens: result.usage.inputTokens }
+        : {}),
+      ...(result.usage?.outputTokens !== undefined
+        ? { outputTokens: result.usage.outputTokens }
+        : {}),
+      ...(result.usage?.reasoningTokens !== undefined
+        ? { reasoningTokens: result.usage.reasoningTokens }
+        : {}),
+    });
+  }
+  return text;
 }
 
 function maxEventTimestamp(events: Event[]): number {
@@ -479,7 +553,6 @@ export async function refreshChannelRecentMemory(input: {
         JSON.stringify(chunk.map(compactEvent), null, 2),
       ].join("\n"),
     );
-    if (!summary) return existing;
     summaryText = clampSummaryText(summary, MEMORY_SUMMARY_MAX_CHARS);
     processedEvents = processedEvents.concat(chunk);
   }
@@ -645,7 +718,6 @@ export async function refreshChannelFullMemory(input: {
         JSON.stringify(chunk.map(compactEvent), null, 2),
       ].join("\n"),
     );
-    if (!nextSummary) break;
     summaryText = clampSummaryText(nextSummary, MEMORY_SUMMARY_MAX_CHARS);
     processedEvents.push(...chunk);
   }
@@ -678,7 +750,7 @@ export async function refreshChannelFullMemory(input: {
         ...(getLastEventId(processedEvents)
           ? { lastProcessedEventId: getLastEventId(processedEvents) }
           : {}),
-        expectedVersion: existing?.version ?? null,
+        expectedVersion: storedExisting?.version ?? null,
       }),
     () => getChannelMemoryRecord(input.apiFetch, "full", input.agent.name, input.channelId),
   );
@@ -691,6 +763,32 @@ function compactChannelMemoryInput(record: ChannelMemoryRecord) {
     lastProcessedAt: normalizeTimestamp(record.lastProcessedAt),
     updatedAt: normalizeTimestamp(record.updatedAt),
   };
+}
+
+function chunkCrossChannelInputs(
+  records: ChannelMemoryRecord[],
+  maxItems: number,
+  maxChars: number,
+): ChannelMemoryRecord[][] {
+  if (records.length === 0) return [];
+  const chunks: ChannelMemoryRecord[][] = [];
+  let current: ChannelMemoryRecord[] = [];
+  let currentChars = 0;
+  for (const record of records) {
+    const itemChars = JSON.stringify(compactChannelMemoryInput(record)).length;
+    if (
+      current.length > 0 &&
+      (current.length >= maxItems || currentChars + itemChars > maxChars)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(record);
+    currentChars += itemChars;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
 }
 
 function buildCrossInputSignature(
@@ -810,7 +908,11 @@ async function refreshCrossChannelMemory(input: {
     input.mode === "full"
       ? clampSummaryText(existing?.summaryText ?? "", MEMORY_SUMMARY_MAX_CHARS)
       : "";
-  for (const chunk of chunkEvents(usable, MAX_CROSS_CHANNEL_INPUTS)) {
+  for (const chunk of chunkCrossChannelInputs(
+    usable,
+    MAX_CROSS_CHANNEL_INPUTS,
+    resolveCrossChannelChunkMaxChars(),
+  )) {
     const summaryText = await summarizeText(
       input.agent,
       await input.getEnv(),
@@ -836,7 +938,6 @@ async function refreshCrossChannelMemory(input: {
         JSON.stringify(chunk.map(compactChannelMemoryInput), null, 2),
       ].join("\n"),
     );
-    if (!summaryText) return existing;
     finalSummary = clampSummaryText(summaryText, MEMORY_SUMMARY_MAX_CHARS);
   }
   const currentBoundarySignature = await getContextBoundarySignature(
